@@ -3104,6 +3104,18 @@ def test_impedance_section_from_a_long_pads_edge_is_on_that_pad(tmp_path, monkey
     assert checks._pad_land(p, "RF", 65400, -149125) == ""
 
 
+def test_solver_refusal_is_said_first_not_cut_off_mid_word():
+    """operacake's em_hops: the summary showed 'rder elements (EMerge.ElementOrder: 1), which move...', the start of the
+    log's last 800 characters, and the reason the solver wrote nothing was cut off the end."""
+    log = ("[0] Meshing (EMerge)\n" + "x" * 2000 + "\nwarning: python reached 9.7 GB\nRefused: EMerge was stopped while solving: it "
+           "reached 10.8 GB, this machine's memory limit for a solver (10.8 GB). Nothing was written. The problem is larger than this machine "
+           "can solve without swapping; in order of effect: first-order elements\n")
+    lead = checks._solver_refusal(log)
+    assert lead.startswith("Refused: EMerge was stopped while solving: it reached 10.8 GB") and "Nothing was written" in lead
+    assert lead.endswith("Log: ")
+    assert checks._solver_refusal("[0] Meshing\nTraceback: boom\n") == ""
+
+
 def test_released_kicad_file_is_read_before_any_upgrade(tmp_path):
     from edaloop import evaluate
 

@@ -1044,6 +1044,16 @@ def _coupon_cache_dir(cfg: dict, board: Board) -> Path:
     return base / _digest([geometry, board.stackup_digest()])[:16]
 
 
+def _solver_refusal(text: str) -> str:
+    """circuitRF's own reason for writing nothing, its last `Refused:` line, said first. The log's tail, which follows, starts
+    wherever 800 characters back falls, often mid-word, and a summary cut short keeps only its start."""
+    line = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip().startswith("Refused:")), "")
+    if not line:
+        return ""
+    head = ". ".join(line.split(". ")[:2]).rstrip(".")
+    return f"{head[:300]}. Log: "
+
+
 def _em_run(p: Project, cfg: dict, ws: Path, label: str, layout: str, s: dict, cache_dir: Path | None = None) -> tuple[Path, float | None]:
     """One solver setup. A finished result (local or cached globally for identical coupons) is reused."""
     tp = toolchain.paths()
@@ -1073,7 +1083,7 @@ def _em_run(p: Project, cfg: dict, ws: Path, label: str, layout: str, s: dict, c
         text = r.stdout + r.stderr
         # Said first, since the tail of the log is mid-solve and doesn't say why it stopped. Code 137 is SIGKILL, most often the kernel out of memory.
         why = "the solver was killed by the system (code 137), most likely out of memory. " if r.returncode == 137 or "exited with code 137" in text else ""
-        raise RuntimeError(f"{label}: solver produced no result: {why}{text.strip()[-800:]}")
+        raise RuntimeError(f"{label}: solver produced no result: {why}{_solver_refusal(text)}{text.strip()[-800:]}")
     if cached is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp = cache_dir / f".{label}.{os.getpid()}.tmp"
