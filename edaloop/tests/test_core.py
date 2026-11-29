@@ -1416,6 +1416,70 @@ def test_a_tap_beside_a_folded_line_tries_the_other_side_of_the_next_pad(tmp_pat
     assert critique.metrics["rf_hops_over"] == 0, critique.findings
 
 
+def _fold_placer(monkeypatch):
+    """kicad_ops on fpmodel's footprints, as KiCad 11's placement runs it, imported for this test alone."""
+    import importlib
+    import sys
+    fm = _fpmodel()
+    monkeypatch.setitem(sys.modules, "pcbnew", fm)
+    monkeypatch.delitem(sys.modules, "kicad_ops", raising=False)
+    ops = importlib.import_module("kicad_ops")
+    monkeypatch.delitem(sys.modules, "kicad_ops")
+    return fm, ops
+
+
+def _box_fp(fm, name, half_w, half_h, pads, at, rot=0.0):
+    """A footprint with a rectangular courtyard and square 0.4 mm pads at `pads` {number: (x, y)}, placed at `at`."""
+    text = (f'(footprint "{name}" (layer "F.Cu")\n'
+            f'  (fp_rect (start {-half_w} {-half_h}) (end {half_w} {half_h}) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd"))\n'
+            + "".join(f'  (pad "{n}" smd rect (at {x} {y}) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))\n' for n, (x, y) in pads.items()) + ")\n")
+    fp = fm.FOOTPRINT("T", name, text)
+    fp.SetReference(name)
+    fp.SetPosition(fm.VECTOR2I(fm.FromMM(at[0]), fm.FromMM(at[1])))
+    fp.SetOrientationDegrees(rot)
+    return fp
+
+
+def test_a_fold_takes_a_part_after_a_tap_back_along_its_hop(monkeypatch):
+    """On the straight row a tap's stack can push the next part on, as lna915's C10 pushed U3 2.3 mm past C8; a fold hangs the
+    tap at that part's input pad instead, so the hop it lays from is the shortest that clears the part before and still lets the
+    tap hang there, on either side of the line. Without that, every fold kept the straight row's hop."""
+    fm, ops = _fold_placer(monkeypatch)
+    cap = {"1": (-0.5, 0), "2": (0.5, 0)}
+    a = _box_fp(fm, "A", 0.9, 0.45, cap, (2.0, 0.0))
+    tap = _box_fp(fm, "T", 0.45, 0.9, {"1": (0, 0.5), "2": (0, -0.5)}, (3.0, -2.6))
+    stack = _box_fp(fm, "S", 0.9, 0.45, cap, (4.4, -1.0))
+    b = _box_fp(fm, "B", 1.0, 1.5, {"1": (-0.75, 0), "2": (0.75, 0)}, (6.45, 0.0))
+    records = [{"ref": "A", "main": a, "units": [a], "in": (1.5, 0.0), "out": (2.5, 0.0), "beside": False},
+               {"ref": "T", "main": tap, "units": [stack, tap], "in": (3.0, 0.0), "out": (3.0, 0.0), "beside": True, "pad": "1"},
+               {"ref": "B", "main": b, "units": [b], "in": (5.7, 0.0), "out": (7.2, 0.0), "beside": False}]
+    before = [(fp.GetPosition().x, fp.GetPosition().y, fp.GetOrientationDegrees()) for fp in (a, tap, stack, b)]
+    hops, s_in, s_out = ops._fold_hops(records, (0.5, 0.0), (1.0, 0.0), 0.1, [])
+    assert hops[0] == pytest.approx(1.0) and hops[2] == pytest.approx(0.8, abs=0.06), hops
+    # The tap takes no length: B starts its hop where A ends.
+    assert s_in[1] == s_out[1] == pytest.approx(2.5) and s_in[2] == pytest.approx(2.5 + hops[2])
+    # Nothing moved, and without compacting the hop is the straight row's.
+    assert [(fp.GetPosition().x, fp.GetPosition().y, fp.GetOrientationDegrees()) for fp in (a, tap, stack, b)] == before
+    assert ops._fold_hops(records, (0.5, 0.0), (1.0, 0.0), 0.1, [], compact=False)[0][2] == pytest.approx(3.2)
+
+
+def test_a_taps_pads_keep_off_a_folded_line(monkeypatch):
+    """A choke hung at one part's input pad sat with its ground pad across the next hop of a fold, between two parts whose
+    courtyards it cleared. Its pads, but for the one its stub joins to the line, keep half the line and the clearance off every
+    segment, straight or not."""
+    fm, ops = _fold_placer(monkeypatch)
+    tap = _box_fp(fm, "L1", 0.45, 0.9, {"1": (0, 0.5), "2": (0, -0.5)}, (3.0, -0.6))
+    r = {"ref": "L1", "main": tap, "units": [tap], "pad": "1", "band": 0.35}
+    # Pad 1, at (3.0, -0.1), is on the line along x and is let be; pad 2, at (3.0, -1.1), is clear of it by 0.9 mm less half a pad.
+    assert not ops._pads_on_line(r, [((0.0, 0.0), (6.0, 0.0))])
+    # A hop up x = 3.2 runs past pad 2's edge, at 3.2: on the line.
+    assert ops._pads_on_line(r, [((3.2, 5.0), (3.2, -5.0))])
+    assert not ops._pads_on_line(r, [((3.6, 5.0), (3.6, -5.0))])
+    # A slanting hop that cuts across pad 2 is caught too, where its ends are far from the pad.
+    assert ops._pads_on_line(r, [((1.0, -3.1), (5.0, 0.9))])
+    assert not ops._pads_on_line({**r, "band": 0.0}, [((3.0, 5.0), (3.0, -5.0))])
+
+
 def _outline_bench(tmp_path, outline):
     import yaml
 
