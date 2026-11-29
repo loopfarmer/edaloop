@@ -1151,6 +1151,28 @@ def test_schematic_draws_a_chain_that_ends_on_a_two_pin_part():
     assert f'(reference "{ref}")' in sheet and f'"{far}"' in sheet
 
 
+def test_schematic_starts_a_row_of_boxes_below_the_tallest_box_above_it():
+    import re
+
+    import yaml
+
+    from edaloop import schematic, testbench
+    # HackRF One's processor, 144 pins, sat first in a row of boxes, and the next row started below the row's last box, a 3-pin part.
+    # Its pins then landed on the processor's, so a drawn net joined two of the description's: SPIFI_COPI read as SCL.
+    bench = yaml.safe_load((testbench.BENCHES / "gain_block_demo.yaml").read_text())
+    extra = {"U90": 60, **{f"U{91 + i}": 3 for i in range(12)}}
+    for ref, count in extra.items():
+        bench["parts"][ref] = {"value": "IC"}
+        bench["layout"]["footprints"][ref] = "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
+        for pin in range(1, count + 1):
+            bench["nets"][f"{ref}_N{pin}"] = [f"{ref}.{pin}"]
+    sheet = schematic.schematic(bench, "x")
+    at: dict[tuple, set] = {}
+    for net, x, y in re.findall(r'\(global_label "([^"]+)" \(shape bidirectional\) \(at ([\d.-]+) ([\d.-]+)', sheet):
+        at.setdefault((float(x), float(y)), set()).add(net)
+    assert not {k: v for k, v in at.items() if len(v) > 1}
+
+
 def test_netlist_check_catches_a_moved_pin(tmp_path):
     from edaloop import schematic
     out = tmp_path / "n.xml"
@@ -2170,6 +2192,13 @@ def test_describe_reads_a_board_saved_before_kicad_8(tmp_path):
     parts, nets = describe.read_board(f)
     assert parts == {"J1": {"value": "SMA", "footprint": "Lib:SMA"}, "C1": {"value": "100nF", "footprint": "Lib:C0402"}}
     assert nets["A"] == ["J1.1", "C1.1"]
+
+
+def test_regenerate_with_no_description_doesnt_say_the_board_has_no_rf_path(tmp_path):
+    from edaloop import evaluate
+    # describe can stop short of a path, as when its search runs out, so no description isn't a board with no RF on it.
+    row, = evaluate.regenerate({}, tmp_path / "b.kicad_pcb", None, {}, tmp_path, "b")
+    assert row["result"] == "gap" and "no RF path was described" in row["text"] and "board has none" not in row["text"]
 
 
 def test_chain_oip3_is_unknown_when_a_stage_gives_none():

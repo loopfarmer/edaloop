@@ -486,7 +486,8 @@ def regenerate(sample: dict, board: Path, d: dict | None, eagle: dict, out: Path
     from . import compare as comparing
     from .project import Project
     if not d or not d.get("chain"):
-        return [_row("regen.layout", False, "the placer only handles RF rows, and this board has none")]
+        # Not "the board has none": describe may have stopped short of finding one, and its row says which.
+        return [_row("regen.layout", False, "the placer only handles RF rows, and no RF path was described to place. describe.rf_path says why")]
     from . import describe as described
     try:
         described.export_board_footprints(board, out)
