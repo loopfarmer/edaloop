@@ -4513,7 +4513,7 @@ def test_shipped_testbenches_find_their_land_patterns_with_nothing_fetched():
                 f = boardgen.BUNDLED_FOOTPRINTS / f"{lib}.pretty" / f"{name}.kicad_mod"
                 assert f.is_file(), f"{bench} {ref}: no bundled {fp}"
                 text = f.read_text()
-                assert text.startswith(f'(footprint "{name}"') and "From KiCad" in text
+                assert text.startswith(f'(footprint "{name}"') and "edaloop stand-in. From " in text
     # The FV1206's plated ground holes keep a 0.178 mm ring on their 0.61 mm pads.
     fv = (boardgen.BUNDLED_FOOTPRINTS / "RFLib_FP.pretty" / "LFCN_FV1206.kicad_mod").read_text()
     assert re.findall(r"\(drill ([0-9.]+)\)", fv) == ["0.254", "0.254"]
