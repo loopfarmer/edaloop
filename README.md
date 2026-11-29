@@ -240,6 +240,8 @@ They need a running Docker daemon. Two settings change what they do:
 
 Each call starts a container, so a full `make` takes longer than with KiCad installed.
 
+KiCad's own footprint libraries stay inside the image, but the placer runs outside it. So the first build copies them out once, to `~/.cache/edaloop/kicad-docker/`, and searches that copy.
+
 ## Getting started
 
 Install what the steps you want need: see [Requirements](#requirements). `doctor` checks each tool and tells you how to get the ones that are missing.
