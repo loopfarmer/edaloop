@@ -77,7 +77,32 @@ def read_netlist(path: Path) -> tuple[dict, dict]:
     for net in root.find("nets"):
         members = [f"{n.get('ref')}.{n.get('pin')}" for n in net]
         nets[kicad_name(net.get("name").lstrip("/"))] = members
+        for n in net:
+            role = pin_role(n.get("pinfunction"), n.get("pintype"))
+            if role and n.get("ref") in parts:
+                parts[n.get("ref")].setdefault(PIN_ROLES, {})[str(n.get("pin"))] = role
     return parts, nets
+
+
+PIN_ROLES = "pin_roles"     # a part's input and output pins, as its symbol names them, for the search only: taken off before a description is written
+# A pin a signal enters by: an input, a mixer's LO or a reference input. Or one it leaves by: an output. A synthesiser's two outputs
+# and a mixer's RF and LO inputs are each a pair of ports a signal doesn't go between.
+_IN_PIN = re.compile(r"^(?:RF_?|IF_?)?IN(?:[+-]|_?[PNAB]|\d)?$|^LO(?:_?IN)?(?:[+-]|_?[PN])?$|^REF_?IN(?:[+-]|_?[PN])?$", re.I)
+_OUT_PIN = re.compile(r"^(?:RF_?|IF_?)?OUT[A-D]?(?:[+-]|_?[PN]|\d)?$", re.I)
+
+
+def pin_role(function: str | None, pintype: str | None) -> str | None:
+    """"in" or "out" for a pin whose symbol says which it is, by its electrical type or its name. None for a bidirectional or passive pin
+    whose name says nothing, such as a switch's RF1."""
+    kind = str(pintype or "").split("+")[0]
+    if kind in ("input", "output"):
+        return "in" if kind == "input" else "out"
+    name = str(function or "").strip()
+    if _IN_PIN.match(name):
+        return "in"
+    if _OUT_PIN.match(name):
+        return "out"
+    return None
 
 
 def read_board(path: Path, shared: dict | None = None) -> tuple[dict, dict]:
@@ -124,6 +149,10 @@ def read_board(path: Path, shared: dict | None = None) -> tuple[dict, dict]:
             if not number or number in seen or not any(str(lyr).endswith(".Cu") for lyr in (layers[1:] if layers else [])):
                 continue
             seen.add(number)
+            function, kind = _child(pad, "pinfunction"), _child(pad, "pintype")
+            role = pin_role(function[1] if function and len(function) > 1 else None, kind[1] if kind and len(kind) > 1 else None)
+            if role:
+                entry.setdefault(PIN_ROLES, {})[number] = role
             n = _child(pad, "net")
             name = kicad_name(str(numbered.get(n[-1], n[-1]))) if n else ""
             nets.setdefault(name or f"unconnected-({ref}-Pad{number})", []).append(f"{ref}.{number}")
@@ -254,9 +283,37 @@ def _blocks_rf(ref: str, part: dict, pins: dict[str, str], passes: set | frozens
     if _digital_part(ref, part, pins):
         return True
     if RESISTOR_REF.match(ref):
-        value = (str(part.get("value", "")).split() or [""])[0].upper()
-        return value not in ("0R", "0", "0R0", "0OHM")
+        value = str(part.get("value", ""))
+        ohms = resistance_ohm(value)
+        if ohms is None:
+            # Not a resistance: an attenuator chip, a pi or T pad drawn as one part with its ground pin, passes RF. Anything else is unknown.
+            return not (ATTENUATOR.search(value) or (len(set(named)) == 2 and len(named) < len(pins)))
+        # A resistor this low between two signal nets is a link, a pad's or a splitter's arm, a bridge's arm or a stability resistor, and
+        # the signal goes through it. A bias feed's resistor is higher, or hangs from a rail, which the path never reaches.
+        return ohms > SERIES_RF_MAX_OHM
     return False
+
+
+# The highest series resistor taken to carry the signal. An assumption: a 50 ohm system's resistive parts (a splitter's 16.7 or 50 ohm
+# arm, a bridge's 49.9, an attenuator's series arm, a stability resistor of 10 to 50 ohm) sit at or below it, and bias resistors above.
+SERIES_RF_MAX_OHM = 100.0
+# A part that says it's an attenuator: "3dB", "ATT", "attenuator".
+ATTENUATOR = re.compile(r"(?<![A-Z0-9.])\d+(?:\.\d+)?\s?DB(?![A-Z])|ATTENUAT|(?<![A-Z])ATT(?![A-Z])", re.I)
+_OHMS = re.compile(r"^(\d+(?:\.\d+)?)\s*([RKM]|OHMS?|Ω)?(\d*)$", re.I)
+
+
+def resistance_ohm(value: str) -> float | None:
+    """A resistor's value in ohm, from "49.9R", "4k7", "1 k", "100", "0R" or "10 ohm", with a tolerance or a size after it ignored.
+    None for anything else, such as a part number."""
+    words = str(value or "").replace("Ω", "R").split()
+    text = "".join(words[:2]) if len(words) > 1 and re.fullmatch(r"[KkMmRr]|ohms?", words[1], re.I) else (words or [""])[0]
+    m = _OHMS.match(text.strip().rstrip("%"))
+    if not m or (m[3] and "." in m[1]):
+        return None
+    unit = (m[2] or "R").upper()
+    scale = {"R": 1, "K": 1e3, "M": 1e6}.get(unit[0], 1)
+    number = float(f"{m[1]}.{m[3]}") if m[3] else float(m[1])
+    return number * scale
 
 
 def _digital_part(ref: str, part: dict, pins: dict[str, str]) -> bool:
@@ -406,6 +463,12 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
     direct: set = set()     # the (start, end) of each path that is a shortest route, not the longest
     to_radio = [False]      # no path joins two connectors, so each may end at the radio it reaches
 
+    def crosses(ref: str, pin_in: str | None, pin_out: str) -> bool:
+        """Whether a signal that entered `ref` at `pin_in` can leave at `pin_out`. Not between two inputs, as from a mixer's RF port
+        to its LO port, or between two outputs, as from one of a synthesiser's outputs to another, where the symbol says which they are."""
+        roles = (parts[ref].get(PIN_ROLES) or {}) if pin_in is not None else {}
+        return not roles.get(pin_in) or roles.get(pin_in) != roles.get(pin_out)
+
     def shortest(a: str, b: str) -> list:
         """The route from a to b through the fewest parts, as chain rows, or [] if there is none."""
         prev: dict = {a: None}
@@ -413,8 +476,9 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
         for ref in queue:
             if ref == b:
                 break
+            entry = prev[ref][3].partition(".")[2] if prev[ref] else None
             for pin, net in pins[ref].items():
-                if net not in usable:
+                if net not in usable or not crosses(ref, entry, pin):
                     continue
                 for member in nets[net]:
                     other, _, _ = member.partition(".")
@@ -451,7 +515,7 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
             if steps[0] > SEARCH_LIMIT:
                 raise _Spent
             for pin, net in pins[ref].items():
-                if pin == pin_in or net not in usable:
+                if pin == pin_in or net not in usable or not crosses(ref, pin_in, pin):
                     continue
                 for member in nets[net]:
                     other, _, other_pin = member.partition(".")
@@ -565,6 +629,8 @@ def describe(netlist: Path, name: str, band_mhz: list[float], source: str = "", 
     channels = find_chains(parts, kept, pairs, notes, ports, ends)
     chain = [row for channel in channels for row in channel]
     footprints = {r: p.pop("footprint") for r, p in parts.items()}
+    for p in parts.values():
+        p.pop(PIN_ROLES, None)
     missing = [r for r, f in footprints.items() if not f]
     if missing:
         raise DescribeError(f"no footprint on {missing}. Assign them in the schematic first")
