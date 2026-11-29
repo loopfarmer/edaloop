@@ -3086,6 +3086,24 @@ def test_impedance_section_names_the_pad_it_sits_on(tmp_path, monkeypatch):
     assert checks._pad_land(p, "OUT", 20000, -30115.7) == ""
 
 
+def test_impedance_section_from_a_long_pads_edge_is_on_that_pad(tmp_path, monkeypatch):
+    """operacake: circuitRF put a 15.9 ohm section 'from (65210, -149125) um', the far edge of PA1's 4.19 mm edge-launch
+    pad, 2.095 mm from its centre. That's the pad, and the finding must say so."""
+    class Fake:
+        def __init__(self, path):
+            pass
+
+        def all_pads(self):
+            return [{"name": "C5.2", "net": "RF", "x": 66.9666, "y": 149.125, "hw": 0.254, "hh": 0.2794},
+                    {"name": "PA1.1", "net": "RF", "x": 63.115, "y": 149.125, "hw": 2.095, "hh": 0.89}]
+
+    monkeypatch.setattr(checks, "Board", Fake)
+    p = make(tmp_path)
+    assert checks._pad_land(p, "RF", 65210, -149125) == ", on the land of PA1.1"
+    # Off the pad's end by more than rounding, and more than 1 mm from any centre: on no pad.
+    assert checks._pad_land(p, "RF", 65400, -149125) == ""
+
+
 def test_released_kicad_file_is_read_before_any_upgrade(tmp_path):
     from edaloop import evaluate
 
