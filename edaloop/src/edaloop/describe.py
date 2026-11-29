@@ -254,9 +254,20 @@ def _blocks_rf(ref: str, part: dict, pins: dict[str, str], passes: set | frozens
     if _digital_part(ref, part, pins):
         return True
     if RESISTOR_REF.match(ref):
-        value = (str(part.get("value", "")).split() or [""])[0].upper()
-        return value not in ("0R", "0", "0R0", "0OHM")
+        return not zero_ohm(part.get("value"))
     return False
+
+
+# A link's value, as the first word of a resistor's value: "0R", "0", "0R0", "0E", "0 ohm", "0Ω".
+_ZERO_OHM = re.compile(r"^0(?:[.,]0+)?(?:R0*|E0*|OHMS?|Ω)?$", re.I)
+
+
+def zero_ohm(value) -> bool:
+    """A resistor's value that says it's a 0 ohm link. A library often writes the package and part number after the value, as
+    "0R_0603_RCS06030000Z0EA" or "0R/0402", so only the first word counts. A value that says the part isn't fitted, as "0RNF"
+    or "NF_0R_0402", isn't a link: the first word is then not a resistance alone."""
+    first = (re.split(r"[\s_/,;]+", str(value or "").strip()) or [""])[0]
+    return bool(_ZERO_OHM.match(first))
 
 
 def _digital_part(ref: str, part: dict, pins: dict[str, str]) -> bool:

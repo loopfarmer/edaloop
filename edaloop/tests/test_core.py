@@ -1879,6 +1879,16 @@ def test_describe_blocks_rf_at_a_ferrite_bead_but_not_at_a_thermistor():
     assert not describe._blocks_rf("RT1", {"value": "NTC"}, {"1": "A", "2": "B"})
 
 
+def test_describe_reads_a_0_ohm_link_whose_value_carries_its_package_and_part_number():
+    from edaloop import describe
+    # LimeRFE's libraries write "0R_0603_RCS06030000Z0EA": the link sits between its SMA and the first part, so the path was lost.
+    for value in ("0R", "0", "0R0", "0E", "0 ohm", "0R_0603_RCS06030000Z0EA", "0R_0402_Yageo", "0R/0402", "0Ω"):
+        assert not describe._blocks_rf("R1", {"value": value}, {"1": "A", "2": "B"}), value
+    # Not fitted, or a real resistance, is no link.
+    for value in ("0RNF_0402_Yageo", "NF_0R_0402_RCS04020000Z0ED", "NF_SMD_0603", "10K_0402_Yageo", "0.5R", "120R_0805_Panasonic", ""):
+        assert describe._blocks_rf("R1", {"value": value}, {"1": "A", "2": "B"}), value
+
+
 def test_describe_follows_a_path_between_two_ports_of_one_footprint(tmp_path):
     from edaloop import describe
     # An in-line amplifier: one footprint holds the plug at one end and the jack at the other, so its two signal pins are both RF ports.
