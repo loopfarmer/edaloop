@@ -199,7 +199,7 @@ jobs:
           uv run python - "$RUNNER_TEMP" <<'EOF'
           import json, sys
           from pathlib import Path
-          want = {"lband_element": set(), "cband_element": {"U2", "U3"}}
+          want = {"lband_element": set(), "cband_element": set()}     # no bundled footprint is a guessed package now
           for bench, guessed in want.items():
               built = json.load(open(Path(sys.argv[1]) / f"{bench}.json"))
               listed = {x["ref"] for x in built["stand_in_footprints"] if x["assumed"]}

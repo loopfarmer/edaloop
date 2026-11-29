@@ -53,7 +53,7 @@ Their pad numbers match the description's nets, but neither footprint was checke
 | `rf_layout` | warn: two fence gaps at part pads, and the 100 nF series caps |
 | `em_crosscheck` | error: Palace not installed |
 
-cband_element still can't be built: KiCad has no land pattern for its MC1631-1 or DQ1225 parts.
+cband_element couldn't be built at the time: KiCad has no land pattern for its MC1631-1 or DQ1225 parts. A later run built it, on the footprints in [cband_element on copied footprints](#cband_element-on-copied-footprints).
 
 That run found three edaloop faults, now fixed:
 - **Vias on a footprint's own holes.** `ground` placed vias on top of the TT1224 pattern's own vias (4 co-located holes) and 0.16 to 0.18 mm from the filters' plated holes (18 hole-to-hole faults). Only other nets' pads were obstacles.
@@ -94,6 +94,23 @@ The output hops read lower than the rest because each one carries the bias choke
 A later gain_block_demo run put each choke's land beside the line instead, 0.1 mm from its edge on a stub (`rf_layout.tap_stub_mm: 0.1`). `impedance` then passed, but `em_hops` read the three choke hops at 24.9 to 25.0 dB, 3.7 dB worse, with 0.149 dB summed insertion loss, and `rf_path` failed at 7.46% over its floor. DRC still passed, with 36 ground vias after `ground` and 102 on the finished board. So the default stays with the pad on the line, and a rerun with it repeated the table above exactly: 105 ground vias on the finished board. The reasons are in [Taps beside the line](rf-layout-rules.md#taps-beside-the-line). four_channel_demo wasn't rerun.
 
 The cross-check result is the openEMS bias described in [openems-coupon-bias.md](openems-coupon-bias.md): the 2D reference backs EMerge, but two solvers can't outvote each other, so the check fails rather than pick one. A third solver, normally Palace, is what settles it. Before this run the check spent a full EMerge solve before failing on Palace's absence. It now refuses at once, naming the missing solver and how to install it.
+
+## cband_element on copied footprints
+
+Until this run, the bundled MC1631-1 and DQ1225 footprints were generic packages marked ASSUMED, so `project_files` held cband_element back from release. Both are now copies of footprints drawn for those case styles. [data/footprints/README.md](../src/edaloop/data/footprints/README.md) says where each came from, and what it was checked against. Neither was checked against Mini-Circuits' own drawing, which this run couldn't fetch.
+
+`edaloop make testbenches/cband_element.yaml`, with EMerge Accurate and Palace Standard for `em_crosscheck`, and EMerge Standard for `em_hops` (set in the testbench):
+
+| Check | Result |
+|---|---|
+| `project_files` | warn: 6 parts on bundled stand-ins, none guessed |
+| `erc`, `drc`, `rf_path`, `rf_preserved`, `rf_reference`, `power`, `spice`, `requirements` | pass |
+| `em_crosscheck` | pass: EMerge 49.46 ohm, Palace 49.23 ohm, 0.47% apart, both backed by the 2D reference's 49.7 ohm |
+| `em_hops` | warn: 17.1 to 19.7 dB return loss on COAX, LNA2OUT, LNA1OUT and IS3, 24 dB or better on the rest, 0.13 dB worst insertion loss on a hop. EMerge Standard reads 2.5 to 20 dB pessimistic against Accurate on this board |
+| `rf_layout` | warn: U3's paddle has 5 of the maker's 6 vias. On the real 1.45 mm paddle, the sixth 0.61 mm via would sit 0.1 mm from pin 12, which isn't ground |
+| `impedance`, `thermal_field`, `cascade` | warn: no 3D reading on five short lines, which read 49.7 to 54.6 ohm in 2D; 32.6 C rise with no limit set; no OIP3 given |
+
+Ready to release: yes. The first run failed DRC's schematic-parity check on the copied MC1631-1's own `Description` field, so that field was removed.
 
 ## Not run, and why
 
