@@ -3953,6 +3953,40 @@ def test_a_part_with_its_rf_pads_on_opposite_corners_sits_square_with_each_pad_f
     assert ops._square_rot(fps["U1"], "1", "4", (1.0, 0.0), {**nets, "4": "IN"}, 9.0, 49.6) == 49.6
 
 
+def _sky13322(ref="U3"):
+    """operacake's SKY13322-375LF land, as its imported footprint has it: pins 1-5 down the left, 6-10 up the right, 0.5 mm
+    pitch, 0.8 by 0.25 mm pads, and a ground paddle with its vias."""
+    pads = {str(n): (-1.0, -1.0 + 0.5 * (n - 1), 0.8, 0.25) for n in range(1, 6)}
+    pads.update({str(n): (1.0, 1.0 - 0.5 * (n - 6), 0.8, 0.25) for n in range(6, 11)})
+    return _FakeLandPattern(ref, [(n, x, y, w, h) for n, (x, y, w, h) in pads.items()] + [("0", 0.0, 0.0, 0.76, 2.4)]
+                            + [("0", 0.0, y, 0.4572, 0.4572) for y in (-0.9, -0.3, 0.3, 0.9)])
+
+
+def test_a_part_whose_pad_to_pad_turn_runs_the_line_over_its_own_pin_is_set_square_even_when_the_row_fits(monkeypatch):
+    """operacake's U3 takes RF in on pin 8, mid-side, and out on pin 1, at the far corner of the other side. Aimed pad to pad it
+    turned -153.4 degrees, and the line into pin 8 ran over pin 7 (/U3V3): the RF class route shorted there, and the rebuild
+    stopped. Set square, both pads face along the row and the line jogs 1 mm across it instead."""
+    ops = _fake_placement(monkeypatch)
+    chip = {"1": (-0.5, 0.0, 0.6, 0.6), "2": (0.5, 0.0, 0.6, 0.6)}
+    fps = {"A": _FakePart("A", dict(chip)), "U3": _sky13322(), "B": _FakePart("B", dict(chip))}
+    u3 = {"8": "IN", "1": "OUT", "7": "V3", "9": "V4", "6": "P6", "10": "P10", "2": "V2", "3": "NC", "4": "V1", "5": "P5", "0": "GND"}
+    pins = {"A": {"1": "X", "2": "IN"}, "U3": u3, "B": {"1": "OUT", "2": "Y"}}
+    nets = {"IN": ["A.2", "U3.8"], "OUT": ["U3.1", "B.1"], "X": ["A.1"], "Y": ["B.2"]}
+    spec = {"layout": {"axis": "x", "line": 10.0, "start": 2.0}, "pins": pins, "nets": nets,
+            "chain": [["IN", "A.2", "U3.8"], ["OUT", "U3.1", "B.1"]],
+            "parts": {r: {"value": ""} for r in fps}, "outline": None, "rf_line_width_mm": 0.327, "rf_layout": {}}
+    aimed = ops._rot_for(fps["U3"], "8", "1", (1.0, 0.0))
+    assert not ops._is_square(aimed)
+    half = 0.327 / 2 + ops.EXIT_CLEARANCE_MM
+    assert not ops._exit_clear(fps["U3"], aimed, "8", (-1.0, 0.0), u3, half)
+    rot = {w[0]: w[1] for w in ops._derive_layout(fps, spec)[0][0]}["U3"]
+    assert ops._is_square(rot)
+    assert ops._aimed_clear(fps["U3"], rot, "8", "1", (1.0, 0.0), u3, half)
+    walk = ops._derive_layout(fps, spec)[0][0]
+    lines = ops._row_lines(fps, walk, {}, 10.0, "x")
+    assert abs(lines[-1] - lines[0]) == pytest.approx(1.0)
+
+
 def test_a_part_already_aimed_square_keeps_its_derived_rotation(monkeypatch):
     # A filter or an LNA with its RF pads on opposite sides, level with each other: nothing changes for it.
     ops = _fake_placement(monkeypatch)

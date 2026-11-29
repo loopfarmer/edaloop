@@ -252,8 +252,14 @@ def _is_square(rot):
 
 def _exit_clear(fp, rot, number, direction, nets, half):
     """Whether a line `half` wide each side, clearance included, leaves a pad along a direction without crossing a pad of the same part
-    on another net. A pad with no number is counted as another net's."""
-    _pose(fp, 0, 0, rot)
+    on another net. A pad with no number is counted as another net's.
+
+    It's asked in the part's own frame, with the direction turned into it, since a pad's bounding box at an odd angle is far bigger
+    than the pad: at 49.6 degrees a TT1224's 4 mm ground pad's box reached into the line from pad 1, and the pad doesn't. A pad
+    square in its footprint is then exact."""
+    r = math.radians(float(rot))
+    direction = (math.cos(r) * direction[0] - math.sin(r) * direction[1], math.sin(r) * direction[0] + math.cos(r) * direction[1])
+    _pose(fp, 0, 0, 0.0)
     px, py = _pad_xy(fp, number)
     mine = nets.get(number)
     for pad in fp.Pads():
@@ -262,11 +268,33 @@ def _exit_clear(fp, rot, number, direction, nets, half):
             continue
         box = pad.GetBoundingBox()
         corners = [(pcbnew.ToMM(x) - px, pcbnew.ToMM(y) - py) for x in (box.GetLeft(), box.GetRight()) for y in (box.GetTop(), box.GetBottom())]
-        along = [cx * direction[0] + cy * direction[1] for cx, cy in corners]
-        across = [-cx * direction[1] + cy * direction[0] for cx, cy in corners]
-        if max(along) > 0.0 and min(across) < half and max(across) > -half:
+        # The box's corners in turn round it, as (along, across), so that its edges join neighbours.
+        ring = [(cx * direction[0] + cy * direction[1], -cx * direction[1] + cy * direction[0]) for cx, cy in (corners[0], corners[1], corners[3], corners[2])]
+        ahead = _ahead_in_band(ring, half)
+        if ahead is not None and ahead > 0.0:
             return False
     return True
+
+
+def _ahead_in_band(ring, half):
+    """How far along a convex polygon, given as (along, across) points in turn, reaches within `half` of the line, or None when
+    no part of it is. Its corners inside the band, and where its edges cross the band's sides. Copper that only touches the band's
+    side, to a nanometre, as a 0.25 mm line with 0.2 mm clearance does between 0.5 mm pitch pins, is outside it."""
+    half -= 1e-6
+    inside = [a for a, c in ring if -half < c < half]
+    for (a1, c1), (a2, c2) in zip(ring, ring[1:] + ring[:1]):
+        for side in (-half, half):
+            if (c1 - side) * (c2 - side) < 0:
+                inside.append(a1 + (a2 - a1) * (side - c1) / (c2 - c1))
+    return max(inside) if inside else None
+
+
+def _aimed_clear(fp, rot, entry, leave, travel, nets, half):
+    """Whether, at a pad-to-pad turn, the line reaches the entry pad from behind along the row and leaves the exit pad forwards
+    along it without crossing the part's own pads on other nets. On operacake's SKY13322 switch U3, RF in on pin 8 in the middle
+    of one side and out on pin 1 at the far corner of the other, the turn is -153.4 degrees, and the line into pin 8 ran over
+    pin 7."""
+    return _exit_clear(fp, rot, entry, (-travel[0], -travel[1]), nets, half) and _exit_clear(fp, rot, leave, travel, nets, half)
 
 
 def _square_rot(fp, entry, leave, travel, nets, half, fallback, choice=0):
@@ -576,7 +604,10 @@ def _derive_layout(fps, spec, square=False, choice=0):
             out_pin = following[1].split(".")[1]
             rot = _rot_for(fps[ref], pin, out_pin, travel)
             half = max(float(widths.get(n, spec.get("rf_line_width_mm") or 0.0)) for n in (net, following[0])) / 2 + EXIT_CLEARANCE_MM
-            if square and len(list(fps[ref].Pads())) > 2 and not _is_square(rot):
+            if len(list(fps[ref].Pads())) > 2 and not _is_square(rot) and (square or not _aimed_clear(
+                    fps[ref], rot, pin, out_pin, travel, pins.get(ref) or {}, half)):
+                # Aimed pad to pad, a part whose line would cross one of its own pads on another net is set square, as an
+                # overflowing row's are, whether or not the row fits: a row that fits and shorts isn't a row.
                 rot = _square_rot(fps[ref], pin, out_pin, travel, pins.get(ref) or {}, half, rot, choice)
             side = _side_exit(fps[ref], rot, pin, out_pin, travel, (up, down), pins.get(ref) or {}, half)
             # [ref, rot, entry, leave, tap offset, side exit]: a part whose exit pad can't leave along the row leaves across it.
