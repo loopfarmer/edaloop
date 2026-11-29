@@ -2699,6 +2699,24 @@ def test_a_rebuilt_board_is_judged_on_its_finished_drc():
     assert evaluate.regen_connects(Evidence("drc", "error", "RuntimeError: x", {}), True)["result"] == "gap"
 
 
+def test_a_rebuild_takes_only_the_loads_a_sample_states():
+    """lna915's described VCC rail has ten loads marked REQUIRED, which stopped its rebuild before placing anything. The rebuild
+    takes the rails samples.yaml states, as the checks level does, and otherwise none, and says power isn't judged; it never
+    fills in a load."""
+    from edaloop import evaluate
+    d = {"chain": [["A", "J1.1", "J2.1"]], "layout": {"footprints": {"J1": "x:SMA"}},
+         "project": {"eps_eff": 3.25, "rails": [{"net": "VCC", "source": "L1.2", "loads": {"U1.1": "REQUIRED", "U1.2": "REQUIRED"}}]}}
+    bench, rows = evaluate.regen_bench({"known": {}}, d, {"copper_um": [35, 35]})
+    assert bench["project"]["rails"] == [] and bench["project"]["eps_eff"] == 3.25 and bench["layout"]["unlisted_pads"] == "open"
+    assert d["project"]["rails"][0]["loads"]["U1.1"] == "REQUIRED"
+    assert [r["result"] for r in rows] == ["info"] and "power isn't judged" in rows[0]["text"] and "VCC (2 loads unstated)" in rows[0]["text"]
+    stated = [{"net": "VCC", "source": "L1.2", "loads": {"U1.1": 0.01}}]
+    bench, rows = evaluate.regen_bench({"known": {"rails": stated}}, d, {})
+    assert bench["project"]["rails"] == stated and rows[0]["result"] == "info"
+    bench, rows = evaluate.regen_bench({}, {**d, "project": {"rails": []}}, {})
+    assert rows == [] and bench["project"]["rails"] == []
+
+
 def test_a_missing_rule_pack_says_where_to_set_it(tmp_path):
     p = make(tmp_path, f"rules: {{pack: {tmp_path / 'gone'}}}\n")
     ev = checks.run_check(p, "rules")
