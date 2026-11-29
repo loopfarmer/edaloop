@@ -6,6 +6,7 @@ else. See docs/AUTHORITY.md for why each choice was made.
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import math
 import os
@@ -842,10 +843,11 @@ def em_hops(p: Project) -> Outcome:
     # Each hop's Touchstone file, kept by net name where a person can find it, and a plot of them all.
     kept, out = {}, p.work / "em_hops"
     out.mkdir(parents=True, exist_ok=True)
+    taken: set[str] = set()
     for net, m in results.items():
         src = m.pop("s2p", None)
         if src and Path(src).exists():
-            kept[net] = shutil.copy(src, out / f"{net}.s2p")
+            kept[net] = shutil.copy(src, out / net_file_name(net, ".s2p", taken))
     artifacts = [str(Path(x).relative_to(p.root)) for x in kept.values()]
     if kept:
         plot = hops.sparams_svg({n: Path(x) for n, x in kept.items()}, cfg["band_ghz"][0] * 1e9, cfg["band_ghz"][1] * 1e9,
@@ -853,6 +855,18 @@ def em_hops(p: Project) -> Outcome:
         artifacts.append(str(plot.relative_to(p.root)))
     return Outcome({**_files(p, p.board), **_chain_files(p), "em_hops_config": _config(p, "em_hops_config"), "rf_config": _config(p, "rf_config")}, metrics, findings,
                    {"solver": solver["solver"]}, artifacts)
+
+
+def net_file_name(net: str, suffix: str, taken: set[str]) -> str:
+    """A file name for a net's own file, inside one folder. A hierarchical net is named like a path, as /RX_H/RF_4_OUT, and joined
+    to a folder as it stands it would name a file outside it, so each character a file name can't safely hold becomes _. Two nets
+    that come out alike, as /A/B and A_B, are told apart by a digest of the net's own name. `taken` holds the names given so far."""
+    stem = re.sub(r"[^\w.+-]", "_", net).strip("._") or "net"
+    name = stem + suffix
+    if name.lower() in taken:
+        name = f"{stem}-{hashlib.sha256(net.encode()).hexdigest()[:8]}{suffix}"
+    taken.add(name.lower())
+    return name
 
 
 def _rule_profile(p: Project) -> tuple[Path, dict]:

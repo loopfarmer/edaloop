@@ -4527,6 +4527,18 @@ def test_em_hops_plots_each_hops_sparameters(tmp_path):
     assert not re.search(r">-0\.0+<", svg) and "not a measurement" in svg     # no negative zero on a tick
 
 
+def test_a_hierarchical_nets_touchstone_file_stays_in_its_folder(tmp_path):
+    from edaloop import checks
+
+    # LimeRFE's nets are named like /RX_H/RF_4_OUT. Joined to the folder as they stood, they named /RX_H/RF_4_OUT.s2p, outside it.
+    taken: set[str] = set()
+    names = [checks.net_file_name(n, ".s2p", taken) for n in ("/RX_H/RF_4_OUT", "RX_H_RF_4_OUT", "Net-(C3-Pad2)", "..", "IN")]
+    assert names[0] == "RX_H_RF_4_OUT.s2p" and names[1].startswith("RX_H_RF_4_OUT-") and names[1] != names[0]
+    assert names[2] == "Net-_C3-Pad2.s2p" and names[3] == "net.s2p" and names[4] == "IN.s2p"
+    for name in names:
+        assert (tmp_path / name).resolve().parent == tmp_path.resolve()
+
+
 def test_an_eagle_wire_lying_on_the_outline_is_dropped():
     from edaloop import evaluate
 
