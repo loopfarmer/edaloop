@@ -1608,7 +1608,7 @@ def test_placer_finds_the_diagonal_parts_angles(tmp_path):
     assert result["positions"]["U2"][1] == pytest.approx(9.75, abs=0.01)       # half a pitch off the row
     standing_in = {x["ref"]: x["assumed"] for x in result["stand_in_footprints"]}
     if not real:
-        assert standing_in == {"FL1": False, "FL2": False, "FL3": False, "U1": False, "U2": True, "U3": True}
+        assert standing_in == {"FL1": False, "FL2": False, "FL3": False, "U1": False, "U2": False, "U3": False}
 
 
 def test_every_bundled_footprint_says_it_is_a_stand_in():
@@ -1618,20 +1618,26 @@ def test_every_bundled_footprint_says_it_is_a_stand_in():
     assert len(files) == 5
     for f in files:
         text = f.read_text()
-        assert f'(descr "{boardgen.STAND_IN}. From KiCad ' in text, f.name
-    # A guessed package says so, and only those two.
-    assumed = {f.stem for f in files if "ASSUMED" in f.read_text()}
-    assert assumed == {"MC1631-1", "DQ1225"}
+        assert f'(descr "{boardgen.STAND_IN}. From ' in text, f.name
+    # Each is a copy of a footprint drawn for that package, so none is marked as a guess.
+    assert [f.stem for f in files if "ASSUMED" in f.read_text()] == []
 
 
-def test_stand_ins_are_named_by_where_the_library_came_from(tmp_path):
+def test_stand_ins_are_named_by_where_the_library_came_from(tmp_path, monkeypatch):
     from edaloop import boardgen
 
+    # A bundled library with one guessed package, as CBandLib_FP had until real MC1631-1 and DQ1225 footprints replaced them.
+    bundled = tmp_path / "bundled"
+    for lib, name, descr in [("RFLib_FP", "RLM_TT1224", "edaloop stand-in. From KiCad TT1224. Unchanged"),
+                             ("CBandLib_FP", "MC1631-1", "edaloop stand-in. From KiCad DFN-8. ASSUMED: a generic package")]:
+        (bundled / f"{lib}.pretty").mkdir(parents=True, exist_ok=True)
+        (bundled / f"{lib}.pretty" / f"{name}.kicad_mod").write_text(f'(footprint "{name}" (descr "{descr}"))\n')
+    monkeypatch.setattr(boardgen, "BUNDLED_FOOTPRINTS", bundled)
     bench = {"layout": {"footprints": {"U1": "RFLib_FP:RLM_TT1224", "U2": "CBandLib_FP:MC1631-1", "C1": "Capacitor_SMD:C_0402_1005Metric"}}}
-    got = boardgen.stand_ins(bench, {"RFLib_FP": boardgen.BUNDLED_FOOTPRINTS, "CBandLib_FP": boardgen.BUNDLED_FOOTPRINTS})
+    got = boardgen.stand_ins(bench, {"RFLib_FP": bundled, "CBandLib_FP": bundled})
     assert got == [{"ref": "U1", "footprint": "RFLib_FP:RLM_TT1224", "assumed": False}, {"ref": "U2", "footprint": "CBandLib_FP:MC1631-1", "assumed": True}]
     # A real library of the same name, found first, is not a stand-in.
-    assert boardgen.stand_ins(bench, {"RFLib_FP": tmp_path, "CBandLib_FP": tmp_path}) == []
+    assert boardgen.stand_ins(bench, {"RFLib_FP": tmp_path / "real", "CBandLib_FP": tmp_path / "real"}) == []
 
 
 def test_project_files_holds_a_guessed_package_back_from_release(tmp_path):
