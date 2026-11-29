@@ -2156,6 +2156,22 @@ def test_describe_reads_a_board_with_no_schematic(tmp_path):
     assert d["open_pins"] == ["U1.4"]
 
 
+def test_describe_reads_a_board_saved_before_kicad_8(tmp_path):
+    from edaloop import describe
+    # KiCad 6 and 7 keep a footprint's reference and value as fp_text, and KiCad 5 calls the footprint a module. Read as properties
+    # only, such a board had no parts, and so seemed to have no connectors.
+    f = tmp_path / "b.kicad_pcb"
+    f.write_text('(kicad_pcb (version 20211014) (net 0 "") (net 1 "A") (net 2 "GND") '
+                 '(footprint "Lib:SMA" (at 0 0) (fp_text reference "J1" (at 0 0)) (fp_text value "SMA" (at 0 0)) '
+                 '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A")) (pad "2" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "GND")))'
+                 '(module "Lib:C0402" (at 0 0) (fp_text reference "C1" (at 0 0)) (fp_text value "100nF" (at 0 0)) '
+                 '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A")))'
+                 ')')
+    parts, nets = describe.read_board(f)
+    assert parts == {"J1": {"value": "SMA", "footprint": "Lib:SMA"}, "C1": {"value": "100nF", "footprint": "Lib:C0402"}}
+    assert nets["A"] == ["J1.1", "C1.1"]
+
+
 def test_chain_oip3_is_unknown_when_a_stage_gives_none():
     stages = [{"loss_db": [[1, 1.0]]}, {"gain_db": [[1, 20.0]], "nf_db": [[1, 1.0]], "oip3_dbm": [[1, 30.0]]}]
     assert checks.friis(stages, 1)["oip3_dbm"] is not None
@@ -4835,6 +4851,68 @@ def test_describe_keeps_the_rf_path_off_logic_clocks_and_control_headers(tmp_pat
         assert describe.DIGITAL_NET.search(net), net
     for net in ("TX_OUT", "RF_MOD", "LO_OUT", "Net-(C136-Pad1)", "COAX_CH1", "D_LIMOUT"):
         assert not describe.DIGITAL_NET.search(net), net
+
+
+def _sdr_front_end():
+    """HackRF One's shape, cut down: an antenna port P4 into a switch U1 that either amplifies (U2) or bypasses to a second switch U4,
+    and on to a transceiver U3. A processor U23 drives both switches' control pins on TX_AMP, and reaches the I2S header P22, whose pins
+    also carry the two clock jacks P2 and P16. The transceiver's !ANT_BIAS output switches the antenna bias through Q1."""
+    parts = {"P4": ("ANTENNA", "hackrf:GSG-SMA-73251-2120"), "C1": "100nF", "U1": "SKY13317", "C2": "100nF", "U2": "MGA-81563",
+             "C3": "100nF", "U4": "SKY13317", "C4": "100nF", "U3": "MAX2837", "Q1": "MOSFET_P", "U23": "LPC4320FBD144",
+             "P22": ("I2S", "hackrf:GSG-HEADER-2x13"), "P2": ("CLKOUT", "hackrf:GSG-SMA-73251-2120"),
+             "P16": ("CLKIN", "hackrf:GSG-SMA-73251-2120")}
+    parts = {r: {"value": v[0], "footprint": v[1]} if isinstance(v, tuple) else {"value": v} for r, v in parts.items()}
+    nets = {"ANT": ["P4.1", "C1.1"], "N1": ["C1.2", "U1.1"], "RX_AMP_IN": ["U1.2", "C2.1"], "N2": ["C2.2", "U2.1"], "N3": ["U2.2", "C3.1"],
+            "RX_AMP_OUT": ["C3.2", "U4.1"], "BYPASS": ["U1.3", "U4.2"], "N4": ["U4.3", "C4.1"], "N5": ["C4.2", "U3.1"],
+            "TX_AMP": ["U1.4", "U4.4", "U23.1"], "/frontend/!ANT_BIAS": ["U3.2", "Q1.1"], "BIAS": ["Q1.2", "C9.1"],
+            "CLKOUT": ["P2.1", "P22.1"], "CLKIN": ["P16.1", "P22.2"], "/mcu/SPIFI_CIPO": ["P22.3", "U23.2"],
+            "GND": ["P4.2", "P2.2", "P16.2", "P22.4", "U1.9", "U2.9", "U3.9", "U4.9", "Q1.3", "U23.9"]}
+    return parts, nets
+
+
+def test_describe_keeps_the_rf_path_off_a_processors_control_lines_and_a_p_header():
+    from edaloop import describe
+    parts, nets = _sdr_front_end()
+    notes = []
+    chains = describe.find_chains(parts, nets, notes=notes)
+    # Not from the antenna through the switch's control pin, the processor and the I2S header out to a clock jack: none of that is RF.
+    on = {x.split(".")[0] for c in chains for row in c for x in row[1:]}
+    assert not {"U23", "P22", "P2", "P16", "Q1"} & on
+    assert [row[0] for row in chains[0]] == ["ANT", "N1", "RX_AMP_IN", "N2", "N3", "RX_AMP_OUT", "N4", "N5"]
+    assert any("ends at the radio" in n for n in notes)
+    assert describe.DIGITAL_PART.search("LPC4320FBD144") and describe.DIGITAL_PART.search("LPC1768")
+    for net in ("/mcu/usb/power/SPIFI_CIPO", "SSP1_COPI", "!MIX_BYPASS", "/frontend/!ANT_BIAS", "~{RESET}"):
+        assert describe.DIGITAL_NET.search(net), net
+    for net in ("TX_IF", "RX_AMP_OUT", "/frontend/RX_AMP_IN", "Net-(C64-Pad2)"):
+        assert not describe.DIGITAL_NET.search(net), net
+    # A multi-pin header blocks a path whatever letter its reference starts with; a two-pin one and an RF jack don't.
+    assert describe._digital_part("P22", parts["P22"], {"1": "A", "2": "B", "3": "C", "4": "GND"})
+    assert describe._digital_part("CN3", {"value": "HDR"}, {"1": "A", "2": "B", "3": "C", "4": "GND"})
+    assert not describe._digital_part("P4", parts["P4"], {"1": "A", "2": "B", "3": "C", "4": "GND"})
+
+
+def test_describe_takes_the_most_direct_route_to_a_radio_when_there_are_too_many(monkeypatch):
+    from edaloop import describe
+    parts, nets = _sdr_front_end()
+    monkeypatch.setattr(describe, "SEARCH_LIMIT", 5)
+    notes = []
+    chains = describe.find_chains(parts, nets, notes=notes)
+    # No connector is reachable, so no search is spent looking for one, and the search toward the radios, cut short, takes the
+    # fewest-part route to the radio furthest on rather than naming connector pairs that have no route between them.
+    assert [row[0] for row in chains[0]] == ["ANT", "N1", "BYPASS", "N4", "N5"]
+    assert any("P4 to U3 is the most direct route" in n for n in notes)
+
+
+def test_describe_doesnt_spend_its_search_on_a_connector_that_reaches_no_other(monkeypatch):
+    from edaloop import describe
+    parts, nets = _sdr_front_end()
+    # A pair of SMA jacks joined through one capacitor, beside the front end: their path is found though the search is all but spent.
+    parts |= {"J5": {"value": "SMA"}, "C5": {"value": "1nF"}, "J6": {"value": "SMA"}}
+    nets |= {"J5_RF": ["J5.1", "C5.1"], "J6_RF": ["C5.2", "J6.1"]}
+    nets["GND"] += ["J5.2", "J6.2"]
+    monkeypatch.setattr(describe, "SEARCH_LIMIT", 5)
+    chains = describe.find_chains(parts, nets)
+    assert _chain_ends(chains) == [("J5", "J6")]
 
 
 def test_a_type_n_connector_is_an_rf_port_and_pairs_with_feed_studs(tmp_path):
