@@ -2386,6 +2386,18 @@ def test_describe_takes_stackup_and_width_from_a_board(tmp_path):
     d = describe.describe(f, "x", [1, 2])
     assert d["stackup"] == {"copper_um": [35.0, 35.0], "dielectric_mm": [0.5], "epsilon_r": 3.5, "loss_tangent": 0.004}
     assert d["rf_line_width_mm"] == 0.9 and d["assumed"] == []
+    assert "clearance_mm" not in d["layout"]
+    # lna915's SAW filter has pads 0.145 mm apart, so its rebuild failed DRC at edaloop's 0.2 mm whatever the placement. The
+    # board's project drew it to 0.127 mm: the description carries that, says so, and the built project keeps it.
+    from edaloop import boardgen
+    f.with_suffix(".kicad_pro").write_text(json.dumps({"net_settings": {"classes": [{"name": "Default", "clearance": 0.127}]}}))
+    d = describe.describe(f, "x", [1, 2])
+    assert d["layout"]["clearance_mm"] == 0.127 and any("clearance_mm 0.127 from the board's project" in a for a in d["assumed"])
+    assert {c["name"]: c["clearance"] for c in boardgen.project_file(d, "x")["net_settings"]["classes"]} == {"Default": 0.127, "RF": 0.127}
+    f.with_suffix(".kicad_pro").write_text(json.dumps({"net_settings": {"classes": [{"name": "Default", "clearance": 0.2}]}}))
+    assert "clearance_mm" not in describe.describe(f, "x", [1, 2])["layout"]
+    assert boardgen.clearance_problems({"layout": {"clearance_mm": 0}}) and boardgen.clearance_problems({"layout": {"clearance_mm": "0.1"}})
+    assert boardgen.clearance_problems({"layout": {"clearance_mm": 0.1}}) == [] and boardgen.clearance_problems({}) == []
 
 
 def test_describe_says_what_it_assumed(tmp_path):

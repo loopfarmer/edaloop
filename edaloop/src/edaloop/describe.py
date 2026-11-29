@@ -6,6 +6,7 @@ refuses until a person supplies it.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import xml.etree.ElementTree as ET
@@ -177,7 +178,21 @@ def board_facts(path: Path, chain: list) -> dict:
     tight = _row_gaps(board, chain)
     if tight:
         facts["row_gap"] = min(tight)
+    clearance = project_clearance(Path(path).with_suffix(".kicad_pro"))
+    if clearance is not None:
+        facts["clearance"] = clearance
     return facts
+
+
+def project_clearance(project: Path) -> float | None:
+    """The Default net class's clearance in a KiCad project file, in mm: the copper-to-copper rule its designer drew the board
+    to. None where there's no project or it doesn't say."""
+    try:
+        classes = json.loads(project.read_text())["net_settings"]["classes"]
+        value = next(float(c["clearance"]) for c in classes if c.get("name") == "Default")
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        return None
+    return value if value > 0 else None
 
 
 def _row_gaps(board, chain: list) -> list[tuple[float, str, str]]:
@@ -620,6 +635,13 @@ def describe(netlist: Path, name: str, band_mhz: list[float], source: str = "", 
             description["layout"]["gap_mm"] = round(measured, 2)
             assumed.append(f"layout: gap_mm {measured:.2f} from the board, where the tightest neighbours on the RF path, {a} and {z}, sit "
                            f"{gap:.2f} mm apart, courtyard to courtyard")
+    from .boardgen import DEFAULT_CLEARANCE_MM
+    if facts.get("clearance") is not None and round(facts["clearance"], 4) != DEFAULT_CLEARANCE_MM:
+        # The board's own rule, not edaloop's default: a part whose own pads sit closer than the default, as lna915's SAW filter's
+        # do at 0.145 mm, can't pass DRC under it however it's placed.
+        description["layout"]["clearance_mm"] = round(facts["clearance"], 4)
+        assumed.append(f"layout: clearance_mm {round(facts['clearance'], 4)} from the board's project, its Default net class, in place of "
+                       f"edaloop's {DEFAULT_CLEARANCE_MM} mm. Check that your fabricator makes it")
     return description
 
 
