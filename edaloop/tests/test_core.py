@@ -2647,6 +2647,25 @@ def test_import_score_knows_kicads_reference_renames(tmp_path):
     assert [r["result"] for r in rows] == ["pass", "pass"]
 
 
+def test_import_nets_leaves_out_footprints_that_share_a_reference_on_both_sides(tmp_path):
+    from edaloop import evaluate
+
+    # LimeRFE draws its stitching and transition vias as footprints all called GND_VIA or TRANS_VIA. describe.read_board leaves
+    # those out, so the released file's reading must too, or every net one of them sits on reads as changed by the upgrade.
+    f = tmp_path / "b.kicad_pcb"
+    f.write_text("""(kicad_pcb (version 20241229) (net 0 "") (net 1 "A") (net 2 "B")
+ (footprint "L:R" (at 0 0) (property "Reference" "R1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net 2 "B")))
+ (footprint "L:C" (at 5 0) (property "Reference" "C1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net 2 "B")))
+ (footprint "L:V" (at 9 0) (property "Reference" "TRANS_VIA") (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (net 1 "A")))
+ (footprint "L:V" (at 9 5) (property "Reference" "TRANS_VIA") (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (net 2 "B"))))""")
+    facts = evaluate.read_kicad(f)
+    assert sorted(map(sorted, facts["groups"])) == [["C1.1", "R1.1"], ["C1.2", "R1.2"]] and facts["shared"] == {"TRANS_VIA": 2}
+    rows = evaluate.import_score(f, facts)
+    assert [r["result"] for r in rows] == ["pass", "pass"] and "TRANS_VIA x2" in rows[1]["text"]
+
+
 def test_an_eagle_hole_keeps_no_copper_ring():
     from edaloop import evaluate
 
@@ -3161,7 +3180,7 @@ def test_eval_keeps_the_description_it_judged(tmp_path, monkeypatch):
 def test_unstated_rf_path_reads_as_info_not_as_none(tmp_path, monkeypatch):
     from edaloop import evaluate
 
-    def refuse(*a):
+    def refuse(*a, **k):
         raise evaluate.described.DescribeError("too many routes")
 
     monkeypatch.setattr(evaluate.described, "describe", refuse)
@@ -3171,6 +3190,22 @@ def test_unstated_rf_path_reads_as_info_not_as_none(tmp_path, monkeypatch):
     assert rows[0]["result"] == "gap"
     rows, _ = evaluate.describe_score({"known": {"rf_path": None}}, tmp_path, "x")
     assert rows[0]["result"] == "pass"
+
+
+def test_an_evaluation_passes_a_samples_chains_hint_and_reports_each_path_apart(tmp_path, monkeypatch):
+    from edaloop import evaluate
+    asked = {}
+
+    def describe(board, name, band, pairs=None):
+        asked["pairs"] = pairs
+        return {"chain": [["a", "J1.1", "U1.1"], ["b", "U1.2", "J3.1"], ["c", "J2.1", "C1.1"], ["d", "C1.2", "J4.1"]],
+                "assumed": ["chains: J1 to J3 is the most direct route, as there were too many routes to try every one", "stackup"]}
+
+    monkeypatch.setattr(evaluate.described, "describe", describe)
+    rows, d = evaluate.describe_score({"known": {"band_mhz": [1, 2], "chains_hint": [["J3", "J1"], ["J2", "J4"]]}}, tmp_path, "x")
+    assert asked["pairs"] == [["J3", "J1"], ["J2", "J4"]] and rows[0]["result"] == "info"
+    # Two paths, not one path running J1 to J3 and on to J4, and what the search had to settle for is said.
+    assert "J1 > U1 > J3; J2 > C1 > J4" in rows[0]["text"] and "most direct route" in rows[0]["text"] and "stackup" not in rows[0]["text"]
 
 
 def _track(net, a, b, width=0.3, layer="F.Cu", kind="segment"):

@@ -109,10 +109,19 @@ def read_kicad(path: Path) -> dict:
     names = {x[1]: x[2] for x in tree if isinstance(x, list) and x and x[0] == "net" and len(x) > 2}
     groups: dict[str, set[str]] = {}
     elements = set()
-    for part in (x for x in tree if isinstance(x, list) and x and x[0] in ("module", "footprint")):
+
+    def reference(part: list) -> str:
         ref = next((str(x[2]) for x in part if isinstance(x, list) and len(x) > 2 and x[0] == "fp_text" and x[1] == "reference"), None)
-        ref = ref or next((str(x[2]) for x in part if isinstance(x, list) and len(x) > 2 and x[0] == "property" and x[1] == "Reference"), "?")
+        return ref or next((str(x[2]) for x in part if isinstance(x, list) and len(x) > 2 and x[0] == "property" and x[1] == "Reference"), "?")
+    footprints = [(reference(x), x) for x in tree if isinstance(x, list) and x and x[0] in ("module", "footprint")]
+    # A reference more than one footprint carries, as a stitching via drawn as a footprint, isn't one part, and `describe.read_board`
+    # leaves such footprints out. They're left out here too, so the two are held against each other alike, and counted in `shared`.
+    count = collections.Counter(ref for ref, _ in footprints)
+    shared = {ref: n for ref, n in count.items() if n > 1}
+    for ref, part in footprints:
         elements.add(ref)
+        if ref in shared:
+            continue
         for pad in (x for x in part if isinstance(x, list) and x and x[0] == "pad"):
             net = next((x for x in pad if isinstance(x, list) and x and x[0] == "net"), None)
             if not net or len(net) < 2:
@@ -120,7 +129,8 @@ def read_kicad(path: Path) -> dict:
             name = str(net[2]) if len(net) > 2 else str(names.get(net[1], net[1]))
             if name and not name.startswith("unconnected-"):
                 groups.setdefault(name, set()).add(f"{ref}.{pad[1]}")
-    return {"groups": [frozenset(v) for v in groups.values() if len(v) >= 2], "tracks": tracks, "vias": vias, "copper_layers": copper, "rules": _kicad_rules(tree), "elements": elements}
+    return {"groups": [frozenset(v) for v in groups.values() if len(v) >= 2], "tracks": tracks, "vias": vias, "copper_layers": copper, "rules": _kicad_rules(tree), "elements": elements,
+            "shared": shared}
 
 
 def _kicad_rules(tree: list) -> dict:
@@ -347,8 +357,13 @@ def import_score(board: Path, eagle: dict) -> list[dict]:
     groups = [frozenset(released(m) for m in v) for k, v in nets.items() if not k.startswith("unconnected-") and len(v) >= 2]
     same = len(set(groups) & set(eagle["groups"]))
     out = [_row("import.copper", tracks == eagle["tracks"] and vias == eagle["vias"], f"{tracks} tracks and {vias} vias, the file has {eagle['tracks']} and {eagle['vias']}"),
-           _row("import.nets", same == len(set(eagle["groups"])), f"{same} of {len(set(eagle['groups']))} nets join the same pads as the released file")]
+           _row("import.nets", same == len(set(eagle["groups"])), f"{same} of {len(set(eagle['groups']))} nets join the same pads as the released file" +
+                (f", leaving out on both sides the footprints that share a reference: {_shared(eagle['shared'])}" if eagle.get("shared") else ""))]
     return out
+
+
+def _shared(shared: dict) -> str:
+    return ", ".join(f"{r} x{n}" for r, n in sorted(shared.items(), key=lambda x: -x[1]))
 
 
 def describe_score(sample: dict, board: Path, name: str) -> tuple[list[dict], dict | None]:
@@ -356,8 +371,10 @@ def describe_score(sample: dict, board: Path, name: str) -> tuple[list[dict], di
     want = known.get("rf_path")
     band = known.get("band_mhz", [1, 2])
     stated = "rf_path" in known      # null says the board has none. Left out, nothing has been verified to hold the result against.
+    # The connector pairs the board's own documents say its RF paths run between, for a board with too many routes to search.
+    pairs = [[str(a), str(b)] for a, b in known.get("chains_hint") or []] or None
     try:
-        d = described.describe(board, name, band)
+        d = described.describe(board, name, band, pairs=pairs)
     except described.DescribeError as e:
         if not stated:
             return [_row("describe.rf_path", None, f"found no single path, and none is stated to compare with: {e}"[:300])], None
@@ -366,10 +383,23 @@ def describe_score(sample: dict, board: Path, name: str) -> tuple[list[dict], di
         return [_row("describe.rf_path", False, f"found no path, expected {' > '.join(want)}: {e}")], None
     path = [d["chain"][0][1].split(".")[0], *[c[2].split(".")[0] for c in d["chain"]]]
     if not stated:
-        return [_row("describe.rf_path", None, f"found {' > '.join(path)}, with no stated path to compare")], d
+        notes = [a for a in d.get("assumed") or [] if a.startswith("chains:")]
+        return [_row("describe.rf_path", None, f"found {_paths(d['chain'])}, with no stated path to compare" +
+                     (f", given the pairs {pairs}" if pairs else "") + (f". {'; '.join(notes)}" if notes else ""))], d
     if want is None:
         return [_row("describe.rf_path", False, f"found an RF path on a board with none: {' > '.join(path)}")], d
     return [_row("describe.rf_path", path == want, f"found {' > '.join(path)}, expected {' > '.join(want)}")], d
+
+
+def _paths(chain: list) -> str:
+    """Each path in a description's chain, as REF > REF, the paths split where one doesn't start at the part the last one ended at."""
+    paths: list[list[str]] = []
+    for _net, a, b in chain:
+        ra, rb = a.split(".")[0], b.split(".")[0]
+        if not paths or paths[-1][-1] != ra:
+            paths.append([ra])
+        paths[-1].append(rb)
+    return "; ".join(" > ".join(p) for p in paths)
 
 
 def _row(name: str, ok: bool | None, text: str) -> dict:
