@@ -425,7 +425,10 @@ def drc_rows(ev, approved: int = 0) -> list[dict]:
         hard = [f for f in ev.findings if f.get("severity") == "error" and f.get("id") not in ("drc:unconnected", "drc:refill_blocked")]
         # Copper drawn inside an Eagle footprint arrives with no net, so it reads as touching what it was made to touch.
         no_net = [f for f in hard if "[<no net>]" in f["message"] or "<no net>" in f["message"]]
-        errs = len(hard) - len(no_net)
+        # What the released project's designer excluded in KiCad, item by item. It has no name or reason, so the check keeps it as an
+        # error, but on a board that works it's a fault the designer looked at, not one edaloop misread. It's counted apart and named.
+        excluded = [f for f in hard if f not in no_net and f["message"].endswith(checks.PROJECT_EXCLUDED)]
+        errs = len(hard) - len(no_net) - len(excluded)
         # That copper also keeps a zone off the pad it covers, as with a split exposed pad, so the pad reads as open. Only a pad KiCad itself
         # reports touching no-net copper of its own footprint is set apart, and it's named. Any other open counts.
         covered = {pad for f in no_net for pad in _pads_in_footprint_copper(f["message"])}
@@ -438,8 +441,13 @@ def drc_rows(ev, approved: int = 0) -> list[dict]:
         else:
             rows.append(_row("known.opens", free == 0, f"{free} open connections on a board that works" +
                              (f", and {len(held)} more at pads under footprint copper the import leaves on no net: {sorted({p for f in held for p in _pads(f['message']) if p in covered})}" if held else "")))
-        types = dict(collections.Counter(f["id"].removeprefix("drc:") for f in hard if f not in no_net).most_common(4))
+        types = dict(collections.Counter(f["id"].removeprefix("drc:") for f in hard if f not in no_net and f not in excluded).most_common(4))
         note = f" The released file approves {approved} DRC errors in Eagle, with no name or reason, so they aren't matched or waived." if approved else ""
+        if excluded:
+            kinds = dict(collections.Counter(f["id"].removeprefix("drc:") for f in excluded))
+            missed = m.get("exclusions_kicad_missed") or 0
+            note += (f" {len(excluded)} more the released project excludes in KiCad, item by item, with no name or reason {kinds}" +
+                     (f", {missed} of them matched by their items where KiCad's marker has moved" if missed else "") + ".")
         rows.append(_row("known.drc", errs == 0, f"{errs} rule errors against the file's own clearances {types}, and {len(no_net)} more from footprint copper the import leaves on no net.{note} Warnings: {by}"))
     return rows
 

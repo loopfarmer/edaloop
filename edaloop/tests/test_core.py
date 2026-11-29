@@ -4503,6 +4503,37 @@ def test_known_drc_sets_footprint_copper_apart_and_reports_approvals(tmp_path, m
     assert "Warnings: {}" in drc["text"]     # both findings are errors, so neither is counted as a warning
 
 
+def test_drc_marks_what_the_kicad_project_excludes_but_never_waives_it(tmp_path, monkeypatch):
+    from edaloop import evaluate
+
+    p = make(tmp_path)
+    # The designer excluded a hole clearance inside a USB connector's own footprint. A later KiCad puts the marker elsewhere, so it no
+    # longer applies the exclusion, but the items are the same two. Another error, on items nobody excluded, stays as it is.
+    (tmp_path / "b.kicad_pro").write_text(json.dumps({"board": {"design_settings": {"drc_exclusions": [
+        ["hole_clearance|154450000|49505000|b42565bd|ff04c100", ""], "copper_edge_clearance|1|2|aaaa|00000000-0000-0000-0000-000000000000"]}}}))
+    hole = {"type": "hole_clearance", "severity": "error", "description": "Hole clearance violation",
+            "items": [{"description": "Pad B12 [GND] of J4 on F.Cu", "uuid": "ff04c100"}, {"description": "NPTH pad of J4", "uuid": "b42565bd"}]}
+    edge = {"type": "copper_edge_clearance", "severity": "error", "excluded": True, "description": "Board edge clearance violation",
+            "items": [{"description": "Segment on Edge.Cuts", "uuid": "aaaa"}]}
+    zones = {"type": "zones_intersect", "severity": "error", "description": "Copper zones intersect",
+             "items": [{"description": "Zone [+6V] on In4.Cu", "uuid": "z1"}, {"description": "Zone [+6V] on In4.Cu", "uuid": "z2"}]}
+    _fake_drc(monkeypatch, [hole, edge, zones])
+    ev = checks.run_check(p, "drc")
+    assert ev.status == "fail" and ev.metrics["excluded_in_project"] == 2 and ev.metrics["exclusions_kicad_missed"] == 1
+    marked = [f for f in ev.findings if f["message"].endswith(checks.PROJECT_EXCLUDED)]
+    assert sorted(f["id"] for f in marked) == ["drc:copper_edge_clearance", "drc:hole_clearance"]
+    assert all(f["severity"] == "error" and not f["waived_by"] for f in ev.findings)
+    assert checks.project_drc_exclusions(tmp_path / "b.kicad_pro") == {("hole_clearance", frozenset({"b42565bd", "ff04c100"})),
+                                                                       ("copper_edge_clearance", frozenset({"aaaa"}))}
+    assert checks.project_drc_exclusions(tmp_path / "missing.kicad_pro") == set()
+    drc = next(r for r in evaluate.checks_score({}, tmp_path, None) if r["item"] == "known.drc")
+    assert drc["result"] == "gap" and drc["text"].startswith("1 rule errors") and "zones_intersect" in drc["text"]
+    assert "2 more the released project excludes in KiCad" in drc["text"] and "1 of them matched by their items" in drc["text"]
+    _fake_drc(monkeypatch, [hole, edge])
+    drc = next(r for r in evaluate.checks_score({}, tmp_path, None) if r["item"] == "known.drc")
+    assert drc["result"] == "pass" and drc["text"].startswith("0 rule errors")
+
+
 def test_known_opens_sets_apart_only_pads_under_their_own_footprint_copper(tmp_path, monkeypatch):
     from edaloop import evaluate
 
