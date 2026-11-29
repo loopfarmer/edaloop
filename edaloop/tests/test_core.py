@@ -1543,7 +1543,7 @@ def test_exported_footprints_get_a_courtyard_per_group_of_pads_only_where_the_bo
         "    c = pcbnew.FootprintLoad(sys.argv[4], 'C_0402_1005Metric'); c.SetReference('C1')\n"
         "    c.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(5.5), 0)); board.Add(c)\n"
         "pcbnew.SaveBoard(sys.argv[2], board)\n")
-    caps = next(Path(d) / "Capacitor_SMD.pretty" for d in boardgen.STANDARD_LIBS if (Path(d) / "Capacitor_SMD.pretty").is_dir())
+    caps = next(Path(d) / "Capacitor_SMD.pretty" for d in boardgen.standard_libs() if (Path(d) / "Capacitor_SMD.pretty").is_dir())
     counts = {}
     for case in ("between", "empty"):
         pcb = tmp_path / f"{case}.kicad_pcb"
@@ -5192,6 +5192,27 @@ def test_footprints_come_first_from_the_kicad_edaloop_is_set_up_with(monkeypatch
     assert libs[1:] == boardgen.STANDARD_LIBS
     _toolchain_with(monkeypatch, tmp_path, kicad_cli=str(tmp_path / "absent-kicad-cli"))
     assert boardgen.standard_libs() == boardgen.STANDARD_LIBS
+
+
+def test_footprints_inside_kicads_docker_image_come_from_the_wrappers_cache(monkeypatch, tmp_path):
+    # The Docker wrappers keep KiCad's libraries inside the image, where the placer can't see them, so it asks the wrapper
+    # for the copy it keeps outside. A wrapper that can't make one adds nothing, and the usual places are still searched.
+    from edaloop import boardgen
+    tools = tmp_path / "kicad-docker"
+    tools.mkdir()
+    cached = tmp_path / "cache" / "footprints"
+    cached.mkdir(parents=True)
+    wrapper = tools / "kicad-docker"
+    wrapper.write_text(f'#!/bin/sh\n[ "$1" = --edaloop-footprints ] && echo {cached}\n')
+    wrapper.chmod(0o755)
+    (tools / "kicad-cli").symlink_to("kicad-docker")
+    boardgen._docker_footprints.cache_clear()
+    _toolchain_with(monkeypatch, tmp_path, kicad_cli=str(tools / "kicad-cli"))
+    assert boardgen.standard_libs() == [str(cached), *boardgen.STANDARD_LIBS]
+    wrapper.write_text("#!/bin/sh\nexit 1\n")
+    boardgen._docker_footprints.cache_clear()
+    assert boardgen.standard_libs() == boardgen.STANDARD_LIBS
+    boardgen._docker_footprints.cache_clear()
 
 
 # ----------------------------------------------------------------------------------------------- P0 fixes

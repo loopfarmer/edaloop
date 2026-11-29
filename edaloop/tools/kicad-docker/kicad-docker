@@ -4,8 +4,23 @@
 # Paths line up inside and out: $HOME, /tmp, the current folder and this checkout are mounted at the same place, so
 # the files edaloop passes, and the models they include, are found. EDALOOP_DOCKER_MOUNTS adds more folders, colon-separated. EDALOOP_KICAD_IMAGE picks
 # the image; the default is the one CI uses.
+# Called with --edaloop-footprints alone, it copies the image's footprint libraries to a cache under $HOME once, and prints
+# that folder. edaloop's placer runs outside the image and asks for it, so a board using KiCad's own footprints still builds.
 set -e
 image="${EDALOOP_KICAD_IMAGE:-kicad/kicad:10.0.8@sha256:3f4a01786dfbe803a65f345c3342b765db9add913f5e9448f8356793714ddc34}"
+if [ "$#" -eq 1 ] && [ "$1" = "--edaloop-footprints" ]; then
+  cache="${XDG_CACHE_HOME:-$HOME/.cache}/edaloop/kicad-docker/$(printf '%s' "$image" | tr -c 'A-Za-z0-9._-' '_')"
+  if [ ! -d "$cache/footprints" ]; then
+    mkdir -p "$cache"
+    container="$(docker create "$image")"
+    trap 'docker rm -f "$container" >/dev/null 2>&1' EXIT
+    rm -rf "$cache/footprints.partial"
+    docker cp "$container:/usr/share/kicad/footprints" "$cache/footprints.partial" >/dev/null
+    mv "$cache/footprints.partial" "$cache/footprints"
+  fi
+  printf '%s\n' "$cache/footprints"
+  exit 0
+fi
 case "$(basename "$0")" in
   kicad-cli) tool=kicad-cli ;;
   kicad-python) tool=python3 ;;

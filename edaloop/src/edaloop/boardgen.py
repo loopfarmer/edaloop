@@ -7,9 +7,11 @@ change the description and build again.
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
 import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -35,11 +37,24 @@ def standard_libs() -> list[str]:
         root = Path(found).resolve().parent.parent      # KiCad.app/Contents, or /usr
         near = [root / "SharedSupport" / "footprints", root / "share" / "kicad" / "footprints",
                 root / "share" / "kicad-nightly" / "footprints"]
+        if Path(found).resolve().name == "kicad-docker":
+            near.append(_docker_footprints(str(Path(found).resolve())))
     out = []
-    for d in [*(str(p) for p in near if p.is_dir()), *STANDARD_LIBS]:
+    for d in [*(str(p) for p in near if p and p.is_dir()), *STANDARD_LIBS]:
         if d not in out:
             out.append(d)
     return out
+@functools.lru_cache(maxsize=None)
+def _docker_footprints(wrapper: str) -> Path | None:
+    """The footprint libraries inside KiCad's Docker image, which tools/kicad-docker copies out to a cache. None if it can't."""
+    try:
+        done = subprocess.run([wrapper, "--edaloop-footprints"], capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = done.stdout.strip().splitlines()
+    return Path(lines[-1]) if done.returncode == 0 and lines else None
+
+
 def _kicad_footprint_var() -> str:
     """KiCad's standard footprint-library environment variable (e.g. KICAD10_FOOTPRINT_DIR or KICAD11_FOOTPRINT_DIR)."""
     found = shutil.which(toolchain.paths()["kicad_cli"])
