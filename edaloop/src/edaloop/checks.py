@@ -190,7 +190,7 @@ def project_files(p: Project) -> Outcome:
                                     "Rebuild with the real library in --footprints, or have a person waive this with a name and a reason"))
         else:
             findings.append(Finding(f"project_files:stand_in:{part['ref']}",
-                                    f"{part['ref']} is placed on edaloop's stand-in {part['footprint']}, copied from KiCad's library and not checked "
+                                    f"{part['ref']} is placed on edaloop's stand-in {part['footprint']}, a copy of another library's footprint, not checked "
                                     "against the maker's drawing", "warning"))
     return Outcome(_files(p, p.board, p.project_file, lib), {"stand_in_footprints": found}, findings=findings)
 
