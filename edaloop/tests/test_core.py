@@ -4539,6 +4539,28 @@ def test_a_hierarchical_nets_touchstone_file_stays_in_its_folder(tmp_path):
         assert (tmp_path / name).resolve().parent == tmp_path.resolve()
 
 
+def test_a_kicad_copy_closes_outline_gaps_that_are_only_rounding():
+    from edaloop import evaluate
+
+    def line(a, b):
+        return f'\t(gr_line\n\t\t(start {a[0]} {a[1]})\n\t\t(end {b[0]} {b[1]})\n\t\t(stroke\n\t\t\t(width 0.2)\n\t\t)\n\t\t(layer "Edge.Cuts")\n\t)\n'
+
+    def arc(a, m, b):
+        return f'\t(gr_arc\n\t\t(start {a[0]} {a[1]})\n\t\t(mid {m[0]} {m[1]})\n\t\t(end {b[0]} {b[1]})\n\t\t(layer "Edge.Cuts")\n\t)\n'
+    # LimeRFE's outline, drawn in KiCad 4, has ends that miss the next by 10 to 57 um. KiCad 10 calls it open and refills no pour.
+    # A footprint's own Edge.Cuts drawing, a fab-layer line and a real 2 mm gap are left alone.
+    pcb = ("(kicad_pcb\n" + line((0, 0), (10.0254, 0)) + line((10, 0), (10, 9)) + arc((10, 9), (9.7, 9.7), (9, 10.03))
+           + line((9, 10), (0, 10)) + line((0, 10), (0, 0))
+           + line((20, 0), (30, 0)) + line((32, 0), (32, 5))
+           + '\t(footprint "x"\n\t\t(gr_line\n\t\t\t(start 50 0)\n\t\t\t(end 51 0)\n\t\t\t(layer "Edge.Cuts")\n\t\t)\n\t)\n'
+           + '\t(gr_line\n\t\t(start 60 0)\n\t\t(end 61 0)\n\t\t(layer "F.Fab")\n\t)\n' + ")\n")
+    fixed, gaps = evaluate.close_outline(pcb)
+    assert sorted(gaps) == [0.0254, 0.03]
+    assert "(end 10.000000 0.000000)" in fixed and "(start 9.000000 10.030000)" in fixed       # lines move, the arc stays as drawn
+    assert "(end 30 0)" in fixed and "(start 32 0)" in fixed     # 2 mm is a real gap
+    assert "(start 50 0)" in fixed and "(start 60 0)" in fixed and parse_sexpr(fixed)
+
+
 def test_an_eagle_wire_lying_on_the_outline_is_dropped():
     from edaloop import evaluate
 

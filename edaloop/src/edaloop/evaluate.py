@@ -178,6 +178,12 @@ def copy_kicad_board(sample: dict, source: Path, facts: dict, out: Path, name: s
     if "(stackup" not in board.read_text(errors="replace"):
         # Older files don't state a stackup. `assumed` in samples.yaml supplies one, and readings that lean on it are reported, not judged.
         board.write_text(repair(board.read_text(errors="replace"), stack_for(sample, facts["copper_layers"])[0]))
+    # An outline whose ends miss each other by a rounding is closed on the copy, and import.outline says by how much.
+    # A stub drawn over a longer edge is dropped first, as for an Eagle import, so that its loose end isn't taken for a gap.
+    text, facts["outline_stubs"] = eagle_outline(board.read_text(errors="replace"))
+    text, facts["outline_gaps"] = close_outline(text)
+    if facts["outline_gaps"] or facts["outline_stubs"]:
+        board.write_text(text)
     pro = board.with_suffix(".kicad_pro")
     if source.with_suffix(".kicad_pro").exists():
         project = json.loads(pro.read_text())
@@ -279,7 +285,7 @@ def _on_segment(p: tuple[float, float], a: tuple[float, float], b: tuple[float, 
 def eagle_outline(text: str) -> tuple[str, int]:
     """Eagle cuts the board along every wire on its Dimension layer, so a short wire drawn over a longer one changes nothing. KiCad wants the
     Edge.Cuts segments to meet end to end, and reads such a wire as an open outline (`invalid_outline`), and then won't refill any pour. A
-    straight edge lying wholly on another straight edge is dropped, as the cut is the same without it. Only for Eagle imports, and arcs stay."""
+    straight edge lying wholly on another straight edge is dropped, as the cut is the same without it. A released KiCad file can carry such a stub too, and its copy gets the same. Arcs stay."""
     found = []
     for m in re.finditer(r"\(gr_line\s+\(start\s+([-\d.]+)\s+([-\d.]+)\)\s+\(end\s+([-\d.]+)\s+([-\d.]+)\)", text):
         end = _block_end(text, m.start())
@@ -301,6 +307,58 @@ def eagle_outline(text: str) -> tuple[str, int]:
         if text[at:at + 1] == "\n":
             at += 1
     return "".join(out) + text[at:], len(drop)
+
+
+# The widest gap between two outline ends that a copy closes, in mm. An assumed limit: wide enough for an outline drawn on a 1 or 2 mil
+# grid and rounded (LimeRFE's widest is 0.057 mm), and far under any slot a fabricator would cut on purpose.
+OUTLINE_GAP_MM = 0.1
+_POINT = r"\(({key})\s+([-\d.]+)\s+([-\d.]+)\)"
+
+
+def close_outline(text: str, tol: float = OUTLINE_GAP_MM) -> tuple[str, list[float]]:
+    """Close the gaps in a board's outline that are only rounding. A fabricator cuts along the outline's Gerber, where an end that stops
+    50 um short of the next makes the same cut, but KiCad reads any gap as an open outline (`invalid_outline`) and then refills no pour,
+    so every pour reads as open. Each end of an Edge.Cuts line or arc that meets no other end is paired with the nearest such end within
+    `tol`, when each is the other's nearest, and a line's end moves onto it. An arc stays as drawn, so two arc ends aren't joined. Only
+    the board's own outline, at the top of a file as kicad-cli writes it: a footprint's drawings aren't touched. Returns the text and
+    the width of each gap closed, in mm, so the copy can say what it changed."""
+    items = []
+    for m in re.finditer(r"(?<=\n\t)\((gr_line|gr_arc)\b", text):
+        end = _block_end(text, m.start())
+        block = text[m.start():end + 1]
+        if '(layer "Edge.Cuts")' not in block:
+            continue
+        points = {k: (float(x[2]), float(x[3])) for k in ("start", "end") for x in [re.search(_POINT.format(key=k), block)] if x}
+        if len(points) == 2:
+            items.append({"at": (m.start(), end), "kind": m[1], "points": points})
+    ends = [(i, k, it["points"][k]) for i, it in enumerate(items) for k in ("start", "end")]
+    loose = [e for e in ends if not any(o is not e and math.dist(e[2], o[2]) <= 1e-6 for o in ends)]
+
+    def nearest(n: int) -> tuple[float, int | None]:
+        return min(((math.dist(loose[n][2], o[2]), j) for j, o in enumerate(loose) if j != n), default=(math.inf, None))
+    moves: dict[tuple[int, str], tuple[float, float]] = {}
+    gaps = []
+    for n, e in enumerate(loose):
+        d, j = nearest(n)
+        if j is None or j < n or d > tol or nearest(j)[1] != n:
+            continue
+        o = loose[j]
+        mover, target = (e, o) if items[e[0]]["kind"] == "gr_line" else (o, e)
+        if items[mover[0]]["kind"] != "gr_line":
+            continue
+        moves[(mover[0], mover[1])] = target[2]
+        gaps.append(round(d, 4))
+    out, at = [], 0
+    for i, it in enumerate(items):
+        s, e = it["at"]
+        block = text[s:e + 1]
+        for k in ("start", "end"):
+            if (i, k) in moves:
+                x, y = moves[(i, k)]
+                block = re.sub(_POINT.format(key=k), f"({k} {x:.6f} {y:.6f})", block, count=1)
+        out += [text[at:s], block]
+        at = e + 1
+    return "".join(out) + text[at:], gaps
 
 
 def stack_for(sample: dict, copper_layers: int) -> tuple[dict, list[str]]:
@@ -359,6 +417,13 @@ def import_score(board: Path, eagle: dict) -> list[dict]:
     out = [_row("import.copper", tracks == eagle["tracks"] and vias == eagle["vias"], f"{tracks} tracks and {vias} vias, the file has {eagle['tracks']} and {eagle['vias']}"),
            _row("import.nets", same == len(set(eagle["groups"])), f"{same} of {len(set(eagle['groups']))} nets join the same pads as the released file" +
                 (f", leaving out on both sides the footprints that share a reference: {_shared(eagle['shared'])}" if eagle.get("shared") else ""))]
+    gaps, stubs = eagle.get("outline_gaps") or [], eagle.get("outline_stubs") or 0
+    if gaps or stubs:
+        said = [f"dropped {stubs} outline edges lying wholly on another"] if stubs else []
+        if gaps:
+            said.append(f"closed {len(gaps)} gaps in the released outline, {min(gaps)} to {max(gaps)} mm wide, by moving a line's end onto the next. "
+                        f"KiCad reads any gap as an open outline and won't refill a pour; a gap up to {OUTLINE_GAP_MM} mm is taken as rounding (assumed)")
+        out.append(_row("import.outline", None, "; ".join(said)))
     return out
 
 
