@@ -303,7 +303,12 @@ def _square_rot(fp, entry, leave, travel, nets, half, fallback, choice=0):
     Each RF pad must face its way along the row: the entry pad's line leaves it backwards along the row, and the exit pad's forwards,
     neither crossing the part's own pads on other nets. The square rotations that do are ranked by how near the exit pad sits to the
     entry pad's line, so that the line's jog across the row is least, then by how near they are to the pad-to-pad turn. `choice` picks
-    one by rank, the last if there are fewer. None does: the fallback."""
+    one by rank, the last if there are fewer.
+
+    A part whose RF pads sit on two sides that meet, as LimeRFE's SKYA21003 switch U10 takes RF in on pin 2 at the left and out on
+    pin 5 at the bottom, has no such rotation. Aimed pad to pad it turned 36.9 degrees, and the line out of pin 5 ran over ground
+    pin 6. It's set square instead with its entry pad facing back along the row and its exit pad facing straight out across it,
+    for `_side_exit` to send the line out that way. Only when none does either: the fallback."""
     back = (-travel[0], -travel[1])
     ranked = []
     for rot in (0.0, 90.0, 180.0, 270.0):
@@ -318,7 +323,21 @@ def _square_rot(fp, entry, leave, travel, nets, half, fallback, choice=0):
         turn = abs((rot - float(fallback) + 180.0) % 360.0 - 180.0)
         ranked.append(((round(jog, 3), turn), rot))
     ranked.sort()
-    return ranked[min(choice, len(ranked) - 1)][1] if ranked else fallback
+    if ranked:
+        return ranked[min(choice, len(ranked) - 1)][1]
+    across = [(-travel[1], travel[0]), (travel[1], -travel[0])]
+    sideways = []
+    for rot in (0.0, 90.0, 180.0, 270.0):
+        if not _exit_clear(fp, rot, entry, back, nets, half):
+            continue
+        _pose(fp, 0, 0, rot)
+        ex, ey = _pad_xy(fp, entry)
+        lx, ly = _pad_xy(fp, leave)
+        if (lx - ex) * travel[0] + (ly - ey) * travel[1] <= 0 or not any(_exit_clear(fp, rot, leave, d, nets, half) for d in across):
+            continue
+        sideways.append((abs((rot - float(fallback) + 180.0) % 360.0 - 180.0), rot))
+    sideways.sort()
+    return sideways[min(choice, len(sideways) - 1)][1] if sideways else fallback
 
 
 def _side_exit(fp, rot, entry, leave, travel, sides, nets, half):
@@ -326,15 +345,12 @@ def _side_exit(fp, rot, entry, leave, travel, sides, nets, half):
 
     A part with its RF pads on one side, such as a switch whose input and output are pins 6 and 8 of a row of five, is
     aimed square with both pads on the line, and can't send its output forward: the line would cross pins 9 and 10. It
-    can send it straight out from that side, away from the body. Only a part with more than two pads, set square, with its
-    entry and exit pads in line along the row, is asked, and only when its own pads block the way forward. A part aimed
-    corner to corner at an angle crosses the row anyway, and is left as it was."""
+    can send it straight out from that side, away from the body. So can a part whose exit pad is on the side beside its entry
+    pad's, off the entry's line. Only a part with more than two pads, set square, is asked, and only when its own pads block the
+    way forward. A part aimed corner to corner at an angle crosses the row anyway, and is left as it was."""
     if len(list(fp.Pads())) <= 2 or not _is_square(rot):
         return None
-    _pose(fp, 0, 0, rot)
-    ex, ey = _pad_xy(fp, entry)
-    lx, ly = _pad_xy(fp, leave)
-    if abs(-(lx - ex) * travel[1] + (ly - ey) * travel[0]) > JOG_MIN_MM or _exit_clear(fp, rot, leave, travel, nets, half):
+    if _exit_clear(fp, rot, leave, travel, nets, half):
         return None
     # The line must clear the neighbouring pads as it leaves, so at a pitch too fine for the line no side is clear, and
     # the part stays as it was.

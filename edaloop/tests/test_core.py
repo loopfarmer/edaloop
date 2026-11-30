@@ -4262,6 +4262,31 @@ def test_a_part_whose_pad_to_pad_turn_runs_the_line_over_its_own_pin_is_set_squa
     assert abs(lines[-1] - lines[0]) == pytest.approx(1.0)
 
 
+def test_a_switch_with_its_rf_pads_on_two_sides_that_meet_is_set_square_and_sends_its_output_out_across(monkeypatch):
+    """LimeRFE's SKYA21003 switch U10 takes RF in on pin 2, mid-left, and out on pin 5, mid-bottom. No square rotation faces both
+    pads along the row, so it kept its pad-to-pad turn of 36.9 degrees, and the line out of pin 5 ran over ground pin 6: the
+    rebuild's RF route shorted there. Set square, pin 2 faces back along the row and pin 5 sends its line straight out across it."""
+    ops = _fake_placement(monkeypatch)
+    pads = [(n, x, y, 0.44, 0.2) for n, x, y in [("1", -0.96, -0.5), ("2", -0.96, 0.0), ("3", -0.96, 0.5), ("7", 0.96, 0.5), ("8", 0.96, 0.0), ("9", 0.96, -0.5)]]
+    pads += [(n, x, y, 0.2, 0.44) for n, x, y in [("4", -0.5, 0.96), ("5", 0.0, 0.96), ("6", 0.5, 0.96), ("10", 0.5, -0.96), ("11", 0.0, -0.96), ("12", -0.5, -0.96)]]
+    u10 = _FakeLandPattern("U10", pads + [("1", 0.0, 0.0, 0.7, 0.7)])
+    chip = {"1": (-0.5, 0.0, 0.6, 0.6), "2": (0.5, 0.0, 0.6, 0.6)}
+    fps = {"A": _FakePart("A", dict(chip)), "U10": u10, "B": _FakePart("B", dict(chip))}
+    nets_of = {"2": "IN", "5": "OUT", "7": "C1", "8": "P8", "9": "V", "11": "P11"} | {n: "GND" for n in ("1", "3", "4", "6", "10", "12")}
+    pins = {"A": {"1": "X", "2": "IN"}, "U10": nets_of, "B": {"1": "OUT", "2": "Y"}}
+    nets = {"IN": ["A.2", "U10.2"], "OUT": ["U10.5", "B.1"], "X": ["A.1"], "Y": ["B.2"]}
+    spec = {"layout": {"axis": "x", "line": 10.0, "start": 2.0}, "pins": pins, "nets": nets,
+            "chain": [["IN", "A.2", "U10.2"], ["OUT", "U10.5", "B.1"]],
+            "parts": {r: {"value": ""} for r in fps}, "outline": None, "rf_line_width_mm": 0.349, "rf_layout": {}}
+    half = 0.349 / 2 + ops.EXIT_CLEARANCE_MM
+    aimed = ops._rot_for(u10, "2", "5", (1.0, 0.0))
+    assert not ops._is_square(aimed) and not ops._aimed_clear(u10, aimed, "2", "5", (1.0, 0.0), nets_of, half)
+    item = next(w for w in ops._derive_layout(fps, spec)[0][0] if w[0] == "U10")
+    assert ops._is_square(item[1]) and ops._exit_clear(u10, item[1], "2", (-1.0, 0.0), nets_of, half)
+    # Pin 5 leaves across the row, away from the body, and clear of pins 4 and 6.
+    assert len(item) > 5 and item[5] and item[5][0] == 0.0 and ops._exit_clear(u10, item[1], "5", tuple(item[5]), nets_of, half)
+
+
 def test_a_part_already_aimed_square_keeps_its_derived_rotation(monkeypatch):
     # A filter or an LNA with its RF pads on opposite sides, level with each other: nothing changes for it.
     ops = _fake_placement(monkeypatch)
