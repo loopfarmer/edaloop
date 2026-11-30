@@ -538,7 +538,7 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
         routes, none of them to another connector, would otherwise spend the search before a radio could end its path."""
         seen, queue = {start}, [start]
         for ref in queue:
-            for pin, net in pins[ref].items():
+            for _pin, net in pins[ref].items():
                 if net not in usable:
                     continue
                 for member in nets[net]:

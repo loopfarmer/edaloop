@@ -911,7 +911,7 @@ def _lay_fold(records, start, heads, turns, extra, straight, gap, done, finish=N
         main = r["main"]
         moved = [0.0, 0.0]
 
-        def put(target, pivot=pivot, moved=moved, r=r, main=main):
+        def put(target, pivot=pivot, moved=moved, r=r, main=main, pending=pending, here=here):
             dx, dy = target[0] - pivot[0] - moved[0], target[1] - pivot[1] - moved[1]
             _shift(r["units"], dx, dy)
             moved[0] += dx
@@ -1144,7 +1144,7 @@ def _fold_between(port, out_pad, back_pad, records, travel, gap, side=None, judg
     for compact in (True, False):
         straight, s_in, s_out = _fold_hops(records, start, travel, gap, [port], compact)
 
-        def leg(a, b):                     # the row's length from the hop into part a to the hop into part b
+        def leg(a, b, s_in=s_in, s_out=s_out):     # the row's length from the hop into part a to the hop into part b
             return (s_in[b] if b < n else s_out[-1]) - (s_out[a - 1] if a > 0 else along(start))
 
         choices = []
