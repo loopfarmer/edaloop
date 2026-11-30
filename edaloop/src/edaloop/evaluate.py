@@ -494,21 +494,40 @@ def regenerate(sample: dict, board: Path, d: dict | None, eagle: dict, out: Path
     except described.DescribeError as e:
         return [_row("regen.layout", False, str(e))]
     stack, _ = stack_for(sample, eagle["copper_layers"])
-    bench = {**d, "stackup": stack, "layout": {**d["layout"], "unlisted_pads": "open", "footprints": described.imported_names(d["layout"]["footprints"])}}
+    bench, power = regen_bench(sample, d, stack)
     spec = out / "description.yaml"
     spec.write_text(yaml.safe_dump(bench, sort_keys=False))
     made = boardgen.make(spec, out / "generated", [out], True)
     if not made.get("made"):
         route = made.get("steps", {}).get("route") or {}
         why = made.get("refused") or made.get("missing") or route.get("stopped_because") or route
-        return [_row("regen.layout", False, f"stopped at {made.get('stopped_at')}: {str(why)[:400]}")]
+        return power + [_row("regen.layout", False, f"stopped at {made.get('stopped_at')}: {str(why)[:400]}")]
     new = out / "generated" / f"{name}.kicad_pcb"
     c = comparing.compare(new, board, [row[0] for row in d["chain"]])
     a, b = c["first_board"], c["second_board"]
-    return [regen_connects(Project(out / "generated").ledger.latest().get("drc"), c["same_connections"]),
+    return power + [regen_connects(Project(out / "generated").ledger.latest().get("drc"), c["same_connections"]),
             _row("regen.size", None, f"{a['size_mm']} mm, released {b['size_mm']} mm"),
             _row("regen.rf", None, f"RF {sum(a['rf_mm'].values()):.2f} mm with {a['rf_vias']} vias, released {sum(b['rf_mm'].values()):.2f} mm with {b['rf_vias']} vias"),
             _row("regen.copper", None, f"{a['copper_mm']} mm of copper and {a['vias']} vias, released {b['copper_mm']} mm and {b['vias']}")]
+
+
+def regen_bench(sample: dict, d: dict, stack: dict) -> tuple[dict, list[dict]]:
+    """The description a rebuild is made from, and a row saying what it was given for power.
+
+    `describe` finds a board's rails but not their loads, which it marks REQUIRED, and a build refuses a rail with a load unstated. A
+    load is a person's to give, so the rebuild takes the rails `known.rails` states, as the checks level does, and otherwise none. The
+    row says so: with no rails, nothing about power is judged on the rebuild, and it never reads as a pass."""
+    known = (sample.get("known") or {}).get("rails")
+    found = (d.get("project") or {}).get("rails") or []
+    bench = {**d, "stackup": stack, "project": {**(d.get("project") or {}), "rails": list(known or [])},
+             "layout": {**d["layout"], "unlisted_pads": "open", "footprints": described.imported_names(d["layout"]["footprints"])}}
+    if known:
+        return bench, [_row("regen.power", None, f"rebuilt with the {len(known)} rail(s) samples.yaml states")]
+    if not found:
+        return bench, []
+    unstated = [f"{x['net']} ({sum(1 for v in x['loads'].values() if v == described.NEEDED)} loads unstated)" for x in found]
+    return bench, [_row("regen.power", None, f"rebuilt with no rails, so power isn't judged: describe found {', '.join(unstated)}, "
+                                             "and samples.yaml states no loads for them")]
 
 
 def regen_connects(ev, same: bool) -> dict:

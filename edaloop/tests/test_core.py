@@ -1438,6 +1438,70 @@ def test_a_tap_beside_a_folded_line_tries_the_other_side_of_the_next_pad(tmp_pat
     assert critique.metrics["rf_hops_over"] == 0, critique.findings
 
 
+def _fold_placer(monkeypatch):
+    """kicad_ops on fpmodel's footprints, as KiCad 11's placement runs it, imported for this test alone."""
+    import importlib
+    import sys
+    fm = _fpmodel()
+    monkeypatch.setitem(sys.modules, "pcbnew", fm)
+    monkeypatch.delitem(sys.modules, "kicad_ops", raising=False)
+    ops = importlib.import_module("kicad_ops")
+    monkeypatch.delitem(sys.modules, "kicad_ops")
+    return fm, ops
+
+
+def _box_fp(fm, name, half_w, half_h, pads, at, rot=0.0):
+    """A footprint with a rectangular courtyard and square 0.4 mm pads at `pads` {number: (x, y)}, placed at `at`."""
+    text = (f'(footprint "{name}" (layer "F.Cu")\n'
+            f'  (fp_rect (start {-half_w} {-half_h}) (end {half_w} {half_h}) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd"))\n'
+            + "".join(f'  (pad "{n}" smd rect (at {x} {y}) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))\n' for n, (x, y) in pads.items()) + ")\n")
+    fp = fm.FOOTPRINT("T", name, text)
+    fp.SetReference(name)
+    fp.SetPosition(fm.VECTOR2I(fm.FromMM(at[0]), fm.FromMM(at[1])))
+    fp.SetOrientationDegrees(rot)
+    return fp
+
+
+def test_a_fold_takes_a_part_after_a_tap_back_along_its_hop(monkeypatch):
+    """On the straight row a tap's stack can push the next part on, as lna915's C10 pushed U3 2.3 mm past C8; a fold hangs the
+    tap at that part's input pad instead, so the hop it lays from is the shortest that clears the part before and still lets the
+    tap hang there, on either side of the line. Without that, every fold kept the straight row's hop."""
+    fm, ops = _fold_placer(monkeypatch)
+    cap = {"1": (-0.5, 0), "2": (0.5, 0)}
+    a = _box_fp(fm, "A", 0.9, 0.45, cap, (2.0, 0.0))
+    tap = _box_fp(fm, "T", 0.45, 0.9, {"1": (0, 0.5), "2": (0, -0.5)}, (3.0, -2.6))
+    stack = _box_fp(fm, "S", 0.9, 0.45, cap, (4.4, -1.0))
+    b = _box_fp(fm, "B", 1.0, 1.5, {"1": (-0.75, 0), "2": (0.75, 0)}, (6.45, 0.0))
+    records = [{"ref": "A", "main": a, "units": [a], "in": (1.5, 0.0), "out": (2.5, 0.0), "beside": False},
+               {"ref": "T", "main": tap, "units": [stack, tap], "in": (3.0, 0.0), "out": (3.0, 0.0), "beside": True, "pad": "1"},
+               {"ref": "B", "main": b, "units": [b], "in": (5.7, 0.0), "out": (7.2, 0.0), "beside": False}]
+    before = [(fp.GetPosition().x, fp.GetPosition().y, fp.GetOrientationDegrees()) for fp in (a, tap, stack, b)]
+    hops, s_in, s_out = ops._fold_hops(records, (0.5, 0.0), (1.0, 0.0), 0.1, [])
+    assert hops[0] == pytest.approx(1.0) and hops[2] == pytest.approx(0.8, abs=0.06), hops
+    # The tap takes no length: B starts its hop where A ends.
+    assert s_in[1] == s_out[1] == pytest.approx(2.5) and s_in[2] == pytest.approx(2.5 + hops[2])
+    # Nothing moved, and without compacting the hop is the straight row's.
+    assert [(fp.GetPosition().x, fp.GetPosition().y, fp.GetOrientationDegrees()) for fp in (a, tap, stack, b)] == before
+    assert ops._fold_hops(records, (0.5, 0.0), (1.0, 0.0), 0.1, [], compact=False)[0][2] == pytest.approx(3.2)
+
+
+def test_a_taps_pads_keep_off_a_folded_line(monkeypatch):
+    """A choke hung at one part's input pad sat with its ground pad across the next hop of a fold, between two parts whose
+    courtyards it cleared. Its pads, but for the one its stub joins to the line, keep half the line and the clearance off every
+    segment, straight or not."""
+    fm, ops = _fold_placer(monkeypatch)
+    tap = _box_fp(fm, "L1", 0.45, 0.9, {"1": (0, 0.5), "2": (0, -0.5)}, (3.0, -0.6))
+    r = {"ref": "L1", "main": tap, "units": [tap], "pad": "1", "band": 0.35}
+    # Pad 1, at (3.0, -0.1), is on the line along x and is let be; pad 2, at (3.0, -1.1), is clear of it by 0.9 mm less half a pad.
+    assert not ops._pads_on_line(r, [((0.0, 0.0), (6.0, 0.0))])
+    # A hop up x = 3.2 runs past pad 2's edge, at 3.2: on the line.
+    assert ops._pads_on_line(r, [((3.2, 5.0), (3.2, -5.0))])
+    assert not ops._pads_on_line(r, [((3.6, 5.0), (3.6, -5.0))])
+    # A slanting hop that cuts across pad 2 is caught too, where its ends are far from the pad.
+    assert ops._pads_on_line(r, [((1.0, -3.1), (5.0, 0.9))])
+    assert not ops._pads_on_line({**r, "band": 0.0}, [((3.0, 5.0), (3.0, -5.0))])
+
+
 def _outline_bench(tmp_path, outline):
     import yaml
 
@@ -2367,6 +2431,18 @@ def test_describe_takes_stackup_and_width_from_a_board(tmp_path):
     d = describe.describe(f, "x", [1, 2])
     assert d["stackup"] == {"copper_um": [35.0, 35.0], "dielectric_mm": [0.5], "epsilon_r": 3.5, "loss_tangent": 0.004}
     assert d["rf_line_width_mm"] == 0.9 and d["assumed"] == []
+    assert "clearance_mm" not in d["layout"]
+    # lna915's SAW filter has pads 0.145 mm apart, so its rebuild failed DRC at edaloop's 0.2 mm whatever the placement. The
+    # board's project drew it to 0.127 mm: the description carries that, says so, and the built project keeps it.
+    from edaloop import boardgen
+    f.with_suffix(".kicad_pro").write_text(json.dumps({"net_settings": {"classes": [{"name": "Default", "clearance": 0.127}]}}))
+    d = describe.describe(f, "x", [1, 2])
+    assert d["layout"]["clearance_mm"] == 0.127 and any("clearance_mm 0.127 from the board's project" in a for a in d["assumed"])
+    assert {c["name"]: c["clearance"] for c in boardgen.project_file(d, "x")["net_settings"]["classes"]} == {"Default": 0.127, "RF": 0.127}
+    f.with_suffix(".kicad_pro").write_text(json.dumps({"net_settings": {"classes": [{"name": "Default", "clearance": 0.2}]}}))
+    assert "clearance_mm" not in describe.describe(f, "x", [1, 2])["layout"]
+    assert boardgen.clearance_problems({"layout": {"clearance_mm": 0}}) and boardgen.clearance_problems({"layout": {"clearance_mm": "0.1"}})
+    assert boardgen.clearance_problems({"layout": {"clearance_mm": 0.1}}) == [] and boardgen.clearance_problems({}) == []
 
 
 def test_describe_says_what_it_assumed(tmp_path):
@@ -2742,6 +2818,24 @@ def test_a_rebuilt_board_is_judged_on_its_finished_drc():
     # No evidence, or a check that crashed, is never read as a whole board.
     assert evaluate.regen_connects(None, True)["result"] == "gap"
     assert evaluate.regen_connects(Evidence("drc", "error", "RuntimeError: x", {}), True)["result"] == "gap"
+
+
+def test_a_rebuild_takes_only_the_loads_a_sample_states():
+    """lna915's described VCC rail has ten loads marked REQUIRED, which stopped its rebuild before placing anything. The rebuild
+    takes the rails samples.yaml states, as the checks level does, and otherwise none, and says power isn't judged; it never
+    fills in a load."""
+    from edaloop import evaluate
+    d = {"chain": [["A", "J1.1", "J2.1"]], "layout": {"footprints": {"J1": "x:SMA"}},
+         "project": {"eps_eff": 3.25, "rails": [{"net": "VCC", "source": "L1.2", "loads": {"U1.1": "REQUIRED", "U1.2": "REQUIRED"}}]}}
+    bench, rows = evaluate.regen_bench({"known": {}}, d, {"copper_um": [35, 35]})
+    assert bench["project"]["rails"] == [] and bench["project"]["eps_eff"] == 3.25 and bench["layout"]["unlisted_pads"] == "open"
+    assert d["project"]["rails"][0]["loads"]["U1.1"] == "REQUIRED"
+    assert [r["result"] for r in rows] == ["info"] and "power isn't judged" in rows[0]["text"] and "VCC (2 loads unstated)" in rows[0]["text"]
+    stated = [{"net": "VCC", "source": "L1.2", "loads": {"U1.1": 0.01}}]
+    bench, rows = evaluate.regen_bench({"known": {"rails": stated}}, d, {})
+    assert bench["project"]["rails"] == stated and rows[0]["result"] == "info"
+    bench, rows = evaluate.regen_bench({}, {**d, "project": {"rails": []}}, {})
+    assert rows == [] and bench["project"]["rails"] == []
 
 
 def test_a_missing_rule_pack_says_where_to_set_it(tmp_path):
