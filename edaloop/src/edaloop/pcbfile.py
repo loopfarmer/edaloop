@@ -130,7 +130,9 @@ class Board:
         """Every copper pad: name, net, centre, half sizes in board axes, footprint centre, and layers.
 
         Rotation is applied conservatively to the pad's box: a pad turned 90 degrees swaps its
-        sides, and at other angles it uses the larger side both ways.
+        sides, and at other angles the box is the one round the turned pad, or a circle's own.
+        The larger side both ways, as this once took, is short of a turned pad's corners: lna915's
+        SAW filter at 69.9 degrees read 0.03 mm narrower than it is.
         """
         numbered = {x[1]: x[2] for x in self.tree if isinstance(x, list) and x and x[0] == "net" and len(x) > 2}
         out = []
@@ -157,8 +159,9 @@ class Board:
                 quarter = abs(prot) % 180
                 if abs(quarter - 90) < 1:
                     w, h = h, w
-                elif quarter > 1:
-                    w = h = max(w, h)
+                elif quarter > 1 and abs(quarter - 180) > 1 and str(pad[3] if len(pad) > 3 else "") != "circle":
+                    c, sn = abs(math.cos(math.radians(prot))), abs(math.sin(math.radians(prot)))
+                    w, h = w * c + h * sn, w * sn + h * c
                 out.append({"name": f"{ref}.{pad[1]}", "net": name,
                             "x": round(fx + px * math.cos(th) + py * math.sin(th), 5),
                             "y": round(fy - px * math.sin(th) + py * math.cos(th), 5),
