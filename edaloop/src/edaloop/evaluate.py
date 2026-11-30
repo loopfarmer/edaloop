@@ -109,10 +109,19 @@ def read_kicad(path: Path) -> dict:
     names = {x[1]: x[2] for x in tree if isinstance(x, list) and x and x[0] == "net" and len(x) > 2}
     groups: dict[str, set[str]] = {}
     elements = set()
-    for part in (x for x in tree if isinstance(x, list) and x and x[0] in ("module", "footprint")):
+
+    def reference(part: list) -> str:
         ref = next((str(x[2]) for x in part if isinstance(x, list) and len(x) > 2 and x[0] == "fp_text" and x[1] == "reference"), None)
-        ref = ref or next((str(x[2]) for x in part if isinstance(x, list) and len(x) > 2 and x[0] == "property" and x[1] == "Reference"), "?")
+        return ref or next((str(x[2]) for x in part if isinstance(x, list) and len(x) > 2 and x[0] == "property" and x[1] == "Reference"), "?")
+    footprints = [(reference(x), x) for x in tree if isinstance(x, list) and x and x[0] in ("module", "footprint")]
+    # A reference more than one footprint carries, as a stitching via drawn as a footprint, isn't one part, and `describe.read_board`
+    # leaves such footprints out. They're left out here too, so the two are held against each other alike, and counted in `shared`.
+    count = collections.Counter(ref for ref, _ in footprints)
+    shared = {ref: n for ref, n in count.items() if n > 1}
+    for ref, part in footprints:
         elements.add(ref)
+        if ref in shared:
+            continue
         for pad in (x for x in part if isinstance(x, list) and x and x[0] == "pad"):
             net = next((x for x in pad if isinstance(x, list) and x and x[0] == "net"), None)
             if not net or len(net) < 2:
@@ -120,7 +129,8 @@ def read_kicad(path: Path) -> dict:
             name = str(net[2]) if len(net) > 2 else str(names.get(net[1], net[1]))
             if name and not name.startswith("unconnected-"):
                 groups.setdefault(name, set()).add(f"{ref}.{pad[1]}")
-    return {"groups": [frozenset(v) for v in groups.values() if len(v) >= 2], "tracks": tracks, "vias": vias, "copper_layers": copper, "rules": _kicad_rules(tree), "elements": elements}
+    return {"groups": [frozenset(v) for v in groups.values() if len(v) >= 2], "tracks": tracks, "vias": vias, "copper_layers": copper, "rules": _kicad_rules(tree), "elements": elements,
+            "shared": shared}
 
 
 def _kicad_rules(tree: list) -> dict:
@@ -168,6 +178,12 @@ def copy_kicad_board(sample: dict, source: Path, facts: dict, out: Path, name: s
     if "(stackup" not in board.read_text(errors="replace"):
         # Older files don't state a stackup. `assumed` in samples.yaml supplies one, and readings that lean on it are reported, not judged.
         board.write_text(repair(board.read_text(errors="replace"), stack_for(sample, facts["copper_layers"])[0]))
+    # An outline whose ends miss each other by a rounding is closed on the copy, and import.outline says by how much.
+    # A stub drawn over a longer edge is dropped first, as for an Eagle import, so that its loose end isn't taken for a gap.
+    text, facts["outline_stubs"] = eagle_outline(board.read_text(errors="replace"))
+    text, facts["outline_gaps"] = close_outline(text)
+    if facts["outline_gaps"] or facts["outline_stubs"]:
+        board.write_text(text)
     pro = board.with_suffix(".kicad_pro")
     if source.with_suffix(".kicad_pro").exists():
         project = json.loads(pro.read_text())
@@ -269,7 +285,7 @@ def _on_segment(p: tuple[float, float], a: tuple[float, float], b: tuple[float, 
 def eagle_outline(text: str) -> tuple[str, int]:
     """Eagle cuts the board along every wire on its Dimension layer, so a short wire drawn over a longer one changes nothing. KiCad wants the
     Edge.Cuts segments to meet end to end, and reads such a wire as an open outline (`invalid_outline`), and then won't refill any pour. A
-    straight edge lying wholly on another straight edge is dropped, as the cut is the same without it. Only for Eagle imports, and arcs stay."""
+    straight edge lying wholly on another straight edge is dropped, as the cut is the same without it. A released KiCad file can carry such a stub too, and its copy gets the same. Arcs stay."""
     found = []
     for m in re.finditer(r"\(gr_line\s+\(start\s+([-\d.]+)\s+([-\d.]+)\)\s+\(end\s+([-\d.]+)\s+([-\d.]+)\)", text):
         end = _block_end(text, m.start())
@@ -291,6 +307,58 @@ def eagle_outline(text: str) -> tuple[str, int]:
         if text[at:at + 1] == "\n":
             at += 1
     return "".join(out) + text[at:], len(drop)
+
+
+# The widest gap between two outline ends that a copy closes, in mm. An assumed limit: wide enough for an outline drawn on a 1 or 2 mil
+# grid and rounded (LimeRFE's widest is 0.057 mm), and far under any slot a fabricator would cut on purpose.
+OUTLINE_GAP_MM = 0.1
+_POINT = r"\(({key})\s+([-\d.]+)\s+([-\d.]+)\)"
+
+
+def close_outline(text: str, tol: float = OUTLINE_GAP_MM) -> tuple[str, list[float]]:
+    """Close the gaps in a board's outline that are only rounding. A fabricator cuts along the outline's Gerber, where an end that stops
+    50 um short of the next makes the same cut, but KiCad reads any gap as an open outline (`invalid_outline`) and then refills no pour,
+    so every pour reads as open. Each end of an Edge.Cuts line or arc that meets no other end is paired with the nearest such end within
+    `tol`, when each is the other's nearest, and a line's end moves onto it. An arc stays as drawn, so two arc ends aren't joined. Only
+    the board's own outline, at the top of a file as kicad-cli writes it: a footprint's drawings aren't touched. Returns the text and
+    the width of each gap closed, in mm, so the copy can say what it changed."""
+    items = []
+    for m in re.finditer(r"(?<=\n\t)\((gr_line|gr_arc)\b", text):
+        end = _block_end(text, m.start())
+        block = text[m.start():end + 1]
+        if '(layer "Edge.Cuts")' not in block:
+            continue
+        points = {k: (float(x[2]), float(x[3])) for k in ("start", "end") for x in [re.search(_POINT.format(key=k), block)] if x}
+        if len(points) == 2:
+            items.append({"at": (m.start(), end), "kind": m[1], "points": points})
+    ends = [(i, k, it["points"][k]) for i, it in enumerate(items) for k in ("start", "end")]
+    loose = [e for e in ends if not any(o is not e and math.dist(e[2], o[2]) <= 1e-6 for o in ends)]
+
+    def nearest(n: int) -> tuple[float, int | None]:
+        return min(((math.dist(loose[n][2], o[2]), j) for j, o in enumerate(loose) if j != n), default=(math.inf, None))
+    moves: dict[tuple[int, str], tuple[float, float]] = {}
+    gaps = []
+    for n, e in enumerate(loose):
+        d, j = nearest(n)
+        if j is None or j < n or d > tol or nearest(j)[1] != n:
+            continue
+        o = loose[j]
+        mover, target = (e, o) if items[e[0]]["kind"] == "gr_line" else (o, e)
+        if items[mover[0]]["kind"] != "gr_line":
+            continue
+        moves[(mover[0], mover[1])] = target[2]
+        gaps.append(round(d, 4))
+    out, at = [], 0
+    for i, it in enumerate(items):
+        s, e = it["at"]
+        block = text[s:e + 1]
+        for k in ("start", "end"):
+            if (i, k) in moves:
+                x, y = moves[(i, k)]
+                block = re.sub(_POINT.format(key=k), f"({k} {x:.6f} {y:.6f})", block, count=1)
+        out += [text[at:s], block]
+        at = e + 1
+    return "".join(out) + text[at:], gaps
 
 
 def stack_for(sample: dict, copper_layers: int) -> tuple[dict, list[str]]:
@@ -347,8 +415,20 @@ def import_score(board: Path, eagle: dict) -> list[dict]:
     groups = [frozenset(released(m) for m in v) for k, v in nets.items() if not k.startswith("unconnected-") and len(v) >= 2]
     same = len(set(groups) & set(eagle["groups"]))
     out = [_row("import.copper", tracks == eagle["tracks"] and vias == eagle["vias"], f"{tracks} tracks and {vias} vias, the file has {eagle['tracks']} and {eagle['vias']}"),
-           _row("import.nets", same == len(set(eagle["groups"])), f"{same} of {len(set(eagle['groups']))} nets join the same pads as the released file")]
+           _row("import.nets", same == len(set(eagle["groups"])), f"{same} of {len(set(eagle['groups']))} nets join the same pads as the released file" +
+                (f", leaving out on both sides the footprints that share a reference: {_shared(eagle['shared'])}" if eagle.get("shared") else ""))]
+    gaps, stubs = eagle.get("outline_gaps") or [], eagle.get("outline_stubs") or 0
+    if gaps or stubs:
+        said = [f"dropped {stubs} outline edges lying wholly on another"] if stubs else []
+        if gaps:
+            said.append(f"closed {len(gaps)} gaps in the released outline, {min(gaps)} to {max(gaps)} mm wide, by moving a line's end onto the next. "
+                        f"KiCad reads any gap as an open outline and won't refill a pour; a gap up to {OUTLINE_GAP_MM} mm is taken as rounding (assumed)")
+        out.append(_row("import.outline", None, "; ".join(said)))
     return out
+
+
+def _shared(shared: dict) -> str:
+    return ", ".join(f"{r} x{n}" for r, n in sorted(shared.items(), key=lambda x: -x[1]))
 
 
 def describe_score(sample: dict, board: Path, name: str) -> tuple[list[dict], dict | None]:
@@ -356,8 +436,10 @@ def describe_score(sample: dict, board: Path, name: str) -> tuple[list[dict], di
     want = known.get("rf_path")
     band = known.get("band_mhz", [1, 2])
     stated = "rf_path" in known      # null says the board has none. Left out, nothing has been verified to hold the result against.
+    # The connector pairs the board's own documents say its RF paths run between, for a board with too many routes to search.
+    pairs = [[str(a), str(b)] for a, b in known.get("chains_hint") or []] or None
     try:
-        d = described.describe(board, name, band)
+        d = described.describe(board, name, band, pairs=pairs)
     except described.DescribeError as e:
         if not stated:
             return [_row("describe.rf_path", None, f"found no single path, and none is stated to compare with: {e}"[:300])], None
@@ -366,10 +448,23 @@ def describe_score(sample: dict, board: Path, name: str) -> tuple[list[dict], di
         return [_row("describe.rf_path", False, f"found no path, expected {' > '.join(want)}: {e}")], None
     path = [d["chain"][0][1].split(".")[0], *[c[2].split(".")[0] for c in d["chain"]]]
     if not stated:
-        return [_row("describe.rf_path", None, f"found {' > '.join(path)}, with no stated path to compare")], d
+        notes = [a for a in d.get("assumed") or [] if a.startswith("chains:")]
+        return [_row("describe.rf_path", None, f"found {_paths(d['chain'])}, with no stated path to compare" +
+                     (f", given the pairs {pairs}" if pairs else "") + (f". {'; '.join(notes)}" if notes else ""))], d
     if want is None:
         return [_row("describe.rf_path", False, f"found an RF path on a board with none: {' > '.join(path)}")], d
     return [_row("describe.rf_path", path == want, f"found {' > '.join(path)}, expected {' > '.join(want)}")], d
+
+
+def _paths(chain: list) -> str:
+    """Each path in a description's chain, as REF > REF, the paths split where one doesn't start at the part the last one ended at."""
+    paths: list[list[str]] = []
+    for _net, a, b in chain:
+        ra, rb = a.split(".")[0], b.split(".")[0]
+        if not paths or paths[-1][-1] != ra:
+            paths.append([ra])
+        paths[-1].append(rb)
+    return "; ".join(" > ".join(p) for p in paths)
 
 
 def _row(name: str, ok: bool | None, text: str) -> dict:

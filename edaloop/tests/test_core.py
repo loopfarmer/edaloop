@@ -2031,6 +2031,16 @@ def test_describe_reads_pin_roles_from_a_netlist_and_keeps_them_out_of_the_descr
     assert not any(describe.PIN_ROLES in p for p in d["parts"].values())
 
 
+def test_describe_reads_a_0_ohm_link_whose_value_carries_its_package_and_part_number():
+    from edaloop import describe
+    # LimeRFE's libraries write "0R_0603_RCS06030000Z0EA": the link sits between its SMA and the first part, so the path was lost.
+    for value in ("0R", "0", "0R0", "0E", "0 ohm", "0R_0603_RCS06030000Z0EA", "0R_0402_Yageo", "0R/0402", "0Ω"):
+        assert not describe._blocks_rf("R1", {"value": value}, {"1": "A", "2": "B"}), value
+    # Not fitted, or a resistance above SERIES_RF_MAX_OHM, doesn't carry the signal.
+    for value in ("0RNF_0402_Yageo", "NF_0R_0402_RCS04020000Z0ED", "NF_SMD_0603", "10K_0402_Yageo", "120R_0805_Panasonic", ""):
+        assert describe._blocks_rf("R1", {"value": value}, {"1": "A", "2": "B"}), value
+
+
 def test_describe_follows_a_path_between_two_ports_of_one_footprint(tmp_path):
     from edaloop import describe
     # An in-line amplifier: one footprint holds the plug at one end and the jack at the other, so its two signal pins are both RF ports.
@@ -2824,6 +2834,25 @@ def test_import_score_knows_kicads_reference_renames(tmp_path):
     assert [r["result"] for r in rows] == ["pass", "pass"]
 
 
+def test_import_nets_leaves_out_footprints_that_share_a_reference_on_both_sides(tmp_path):
+    from edaloop import evaluate
+
+    # LimeRFE draws its stitching and transition vias as footprints all called GND_VIA or TRANS_VIA. describe.read_board leaves
+    # those out, so the released file's reading must too, or every net one of them sits on reads as changed by the upgrade.
+    f = tmp_path / "b.kicad_pcb"
+    f.write_text("""(kicad_pcb (version 20241229) (net 0 "") (net 1 "A") (net 2 "B")
+ (footprint "L:R" (at 0 0) (property "Reference" "R1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net 2 "B")))
+ (footprint "L:C" (at 5 0) (property "Reference" "C1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net 2 "B")))
+ (footprint "L:V" (at 9 0) (property "Reference" "TRANS_VIA") (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (net 1 "A")))
+ (footprint "L:V" (at 9 5) (property "Reference" "TRANS_VIA") (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (net 2 "B"))))""")
+    facts = evaluate.read_kicad(f)
+    assert sorted(map(sorted, facts["groups"])) == [["C1.1", "R1.1"], ["C1.2", "R1.2"]] and facts["shared"] == {"TRANS_VIA": 2}
+    rows = evaluate.import_score(f, facts)
+    assert [r["result"] for r in rows] == ["pass", "pass"] and "TRANS_VIA x2" in rows[1]["text"]
+
+
 def test_an_eagle_hole_keeps_no_copper_ring():
     from edaloop import evaluate
 
@@ -3386,7 +3415,7 @@ def test_eval_keeps_the_description_it_judged(tmp_path, monkeypatch):
 def test_unstated_rf_path_reads_as_info_not_as_none(tmp_path, monkeypatch):
     from edaloop import evaluate
 
-    def refuse(*a):
+    def refuse(*a, **k):
         raise evaluate.described.DescribeError("too many routes")
 
     monkeypatch.setattr(evaluate.described, "describe", refuse)
@@ -3396,6 +3425,22 @@ def test_unstated_rf_path_reads_as_info_not_as_none(tmp_path, monkeypatch):
     assert rows[0]["result"] == "gap"
     rows, _ = evaluate.describe_score({"known": {"rf_path": None}}, tmp_path, "x")
     assert rows[0]["result"] == "pass"
+
+
+def test_an_evaluation_passes_a_samples_chains_hint_and_reports_each_path_apart(tmp_path, monkeypatch):
+    from edaloop import evaluate
+    asked = {}
+
+    def describe(board, name, band, pairs=None):
+        asked["pairs"] = pairs
+        return {"chain": [["a", "J1.1", "U1.1"], ["b", "U1.2", "J3.1"], ["c", "J2.1", "C1.1"], ["d", "C1.2", "J4.1"]],
+                "assumed": ["chains: J1 to J3 is the most direct route, as there were too many routes to try every one", "stackup"]}
+
+    monkeypatch.setattr(evaluate.described, "describe", describe)
+    rows, d = evaluate.describe_score({"known": {"band_mhz": [1, 2], "chains_hint": [["J3", "J1"], ["J2", "J4"]]}}, tmp_path, "x")
+    assert asked["pairs"] == [["J3", "J1"], ["J2", "J4"]] and rows[0]["result"] == "info"
+    # Two paths, not one path running J1 to J3 and on to J4, and what the search had to settle for is said.
+    assert "J1 > U1 > J3; J2 > C1 > J4" in rows[0]["text"] and "most direct route" in rows[0]["text"] and "stackup" not in rows[0]["text"]
 
 
 def _track(net, a, b, width=0.3, layer="F.Cu", kind="segment"):
@@ -4780,6 +4825,40 @@ def test_em_hops_plots_each_hops_sparameters(tmp_path):
     svg = em_hops.sparams_svg(paths, 1.0e9, 1.5e9, tmp_path / "s.svg", "demo").read_text()
     assert svg.count("<polyline") == 4 and ">IN<" in svg and ">OUT<" in svg     # S11 and S21 for each hop
     assert not re.search(r">-0\.0+<", svg) and "not a measurement" in svg     # no negative zero on a tick
+
+
+def test_a_hierarchical_nets_touchstone_file_stays_in_its_folder(tmp_path):
+    from edaloop import checks
+
+    # LimeRFE's nets are named like /RX_H/RF_4_OUT. Joined to the folder as they stood, they named /RX_H/RF_4_OUT.s2p, outside it.
+    taken: set[str] = set()
+    names = [checks.net_file_name(n, ".s2p", taken) for n in ("/RX_H/RF_4_OUT", "RX_H_RF_4_OUT", "Net-(C3-Pad2)", "..", "IN")]
+    assert names[0] == "RX_H_RF_4_OUT.s2p" and names[1].startswith("RX_H_RF_4_OUT-") and names[1] != names[0]
+    assert names[2] == "Net-_C3-Pad2.s2p" and names[3] == "net.s2p" and names[4] == "IN.s2p"
+    for name in names:
+        assert (tmp_path / name).resolve().parent == tmp_path.resolve()
+
+
+def test_a_kicad_copy_closes_outline_gaps_that_are_only_rounding():
+    from edaloop import evaluate
+
+    def line(a, b):
+        return f'\t(gr_line\n\t\t(start {a[0]} {a[1]})\n\t\t(end {b[0]} {b[1]})\n\t\t(stroke\n\t\t\t(width 0.2)\n\t\t)\n\t\t(layer "Edge.Cuts")\n\t)\n'
+
+    def arc(a, m, b):
+        return f'\t(gr_arc\n\t\t(start {a[0]} {a[1]})\n\t\t(mid {m[0]} {m[1]})\n\t\t(end {b[0]} {b[1]})\n\t\t(layer "Edge.Cuts")\n\t)\n'
+    # LimeRFE's outline, drawn in KiCad 4, has ends that miss the next by 10 to 57 um. KiCad 10 calls it open and refills no pour.
+    # A footprint's own Edge.Cuts drawing, a fab-layer line and a real 2 mm gap are left alone.
+    pcb = ("(kicad_pcb\n" + line((0, 0), (10.0254, 0)) + line((10, 0), (10, 9)) + arc((10, 9), (9.7, 9.7), (9, 10.03))
+           + line((9, 10), (0, 10)) + line((0, 10), (0, 0))
+           + line((20, 0), (30, 0)) + line((32, 0), (32, 5))
+           + '\t(footprint "x"\n\t\t(gr_line\n\t\t\t(start 50 0)\n\t\t\t(end 51 0)\n\t\t\t(layer "Edge.Cuts")\n\t\t)\n\t)\n'
+           + '\t(gr_line\n\t\t(start 60 0)\n\t\t(end 61 0)\n\t\t(layer "F.Fab")\n\t)\n' + ")\n")
+    fixed, gaps = evaluate.close_outline(pcb)
+    assert sorted(gaps) == [0.0254, 0.03]
+    assert "(end 10.000000 0.000000)" in fixed and "(start 9.000000 10.030000)" in fixed       # lines move, the arc stays as drawn
+    assert "(end 30 0)" in fixed and "(start 32 0)" in fixed     # 2 mm is a real gap
+    assert "(start 50 0)" in fixed and "(start 60 0)" in fixed and parse_sexpr(fixed)
 
 
 def test_an_eagle_wire_lying_on_the_outline_is_dropped():

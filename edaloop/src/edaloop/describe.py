@@ -307,7 +307,11 @@ def _blocks_rf(ref: str, part: dict, pins: dict[str, str], passes: set | frozens
         return True
     if RESISTOR_REF.match(ref):
         value = str(part.get("value", ""))
+        # A library often writes the package and part number after the value, as "0R_0603_RCS06030000Z0EA" or "0R/0402", so the
+        # first word is read when the whole isn't a resistance. A part not fitted, as "0RNF_0402" or "NF_0R_0402", reads as neither.
         ohms = resistance_ohm(value)
+        if ohms is None:
+            ohms = resistance_ohm((re.split(r"[\s_/,;]+", value.strip()) or [""])[0])
         if ohms is None:
             # Not a resistance: an attenuator chip, a pi or T pad drawn as one part with its ground pin, passes RF. Anything else is unknown.
             return not (ATTENUATOR.search(value) or (len(set(named)) == 2 and len(named) < len(pins)))
@@ -322,11 +326,11 @@ def _blocks_rf(ref: str, part: dict, pins: dict[str, str], passes: set | frozens
 SERIES_RF_MAX_OHM = 100.0
 # A part that says it's an attenuator: "3dB", "ATT", "attenuator".
 ATTENUATOR = re.compile(r"(?<![A-Z0-9.])\d+(?:\.\d+)?\s?DB(?![A-Z])|ATTENUAT|(?<![A-Z])ATT(?![A-Z])", re.I)
-_OHMS = re.compile(r"^(\d+(?:\.\d+)?)\s*([RKM]|OHMS?|Ω)?(\d*)$", re.I)
+_OHMS = re.compile(r"^(\d+(?:\.\d+)?)\s*([RKME]|OHMS?|Ω)?(\d*)$", re.I)     # E as R: "0E", "4E7"
 
 
 def resistance_ohm(value: str) -> float | None:
-    """A resistor's value in ohm, from "49.9R", "4k7", "1 k", "100", "0R" or "10 ohm", with a tolerance or a size after it ignored.
+    """A resistor's value in ohm, from "49.9R", "4k7", "1 k", "100", "0R", "0E" or "10 ohm", with a tolerance or a size after it ignored.
     None for anything else, such as a part number."""
     words = str(value or "").replace("Ω", "R").split()
     text = "".join(words[:2]) if len(words) > 1 and re.fullmatch(r"[KkMmRr]|ohms?", words[1], re.I) else (words or [""])[0]
@@ -334,7 +338,7 @@ def resistance_ohm(value: str) -> float | None:
     if not m or (m[3] and "." in m[1]):
         return None
     unit = (m[2] or "R").upper()
-    scale = {"R": 1, "K": 1e3, "M": 1e6}.get(unit[0], 1)
+    scale = {"R": 1, "E": 1, "K": 1e3, "M": 1e6}.get(unit[0], 1)
     number = float(f"{m[1]}.{m[3]}") if m[3] else float(m[1])
     return number * scale
 
