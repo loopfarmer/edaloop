@@ -211,5 +211,11 @@ samples:
     repo: LimeRFE
     commit: 412e190d36fcab2f0a5b8902dd3e4330019df56a
     file: hardware/1v31/KiCAD/Lime_RFE.kicad_pcb
-    known: {band_mhz: [1, 3800]}
+    known:
+      band_mhz: [1, 3800]
+      # docs/reference/v1.31/cons.rst at the pinned commit: J3 is the RX input and TX output for all bands, J1 the RX output to the SDR,
+      # J2 the TX input from it, and J4 a second TX output. J5's HF paths run to J1 and from J2 too, and a description's paths share
+      # no part, so they aren't listed. J17 and J18 are power-detector inputs. The pairs are stated; the parts between them aren't.
+      chains_hint: [[J3, J1], [J2, J4]]
+      try_rf: true
     assumed: {copper_um: [35, 15.2, 15.2, 15.2, 15.2, 35], dielectric_mm: [0.2, 0.3, 0.5, 0.3, 0.2], epsilon_r: 4.5}

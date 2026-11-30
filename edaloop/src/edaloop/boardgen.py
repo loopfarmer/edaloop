@@ -203,11 +203,25 @@ def seed_board(bench: dict) -> str:
             '(pad_to_mask_clearance 0) (allow_soldermask_bridges_in_footprints no)) (net 0 "") (embedded_fonts no))\n')
 
 
+DEFAULT_CLEARANCE_MM = 0.2   # copper to copper, every net class, unless the description's layout.clearance_mm says otherwise
+
+
+def clearance_problems(bench: dict) -> list[str]:
+    """What's wrong with `layout.clearance_mm`, the copper-to-copper rule the project is drawn to."""
+    value = (bench.get("layout") or {}).get("clearance_mm")
+    if value is None:
+        return []
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < 5:
+        return [f"layout.clearance_mm must be a number of mm above 0, not {value!r}"]
+    return []
+
+
 def project_file(bench: dict, name: str) -> dict:
     chains = bench["chain"]
     extra = [c[0] for c in bench.get("extra_chains") or []]
     rf_nets = [c[0] for c in chains] + extra
-    default = {"name": "Default", "clearance": 0.2, "track_width": 0.2, "via_diameter": 0.61, "via_drill": 0.254,
+    clearance = float((bench.get("layout") or {}).get("clearance_mm", DEFAULT_CLEARANCE_MM))
+    default = {"name": "Default", "clearance": clearance, "track_width": 0.2, "via_diameter": 0.61, "via_drill": 0.254,
                "microvia_diameter": 0.3, "microvia_drill": 0.1, "diff_pair_gap": 0.25, "diff_pair_via_gap": 0.25,
                "diff_pair_width": 0.2, "line_style": 0, "wire_width": 6, "bus_width": 12, "priority": 2147483647,
                "pcb_color": "rgba(0, 0, 0, 0.000)", "schematic_color": "rgba(0, 0, 0, 0.000)"}
@@ -396,6 +410,9 @@ def _write(bench: dict, name: str, bench_path: Path, out: Path, footprint_dirs: 
     placing = place_problems(bench)
     if placing:
         raise BuildError("; ".join(placing), {"error": "layout_place", "problems": placing})
+    clearing = clearance_problems(bench)
+    if clearing:
+        raise BuildError("; ".join(clearing), {"error": "layout_clearance", "problems": clearing})
     unresolved = unresolved_footprints(bench, footprint_dirs)
     if unresolved:
         # Before anything is placed: the placer would stop at the first of these, with a traceback or a bare name.

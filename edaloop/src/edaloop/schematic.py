@@ -349,6 +349,7 @@ def draw(bench: dict, name: str, sheet: Sheet | None = None) -> Sheet:
     # Everything else, such as regulators and headers, as a box with its nets named on its pins.
     y = _snap(row + 45.72)
     box_x = _snap(38.1)
+    tallest = 0.0       # the next row of boxes starts below the tallest box in this one, so that no pin lands on another's
     for ref in [r for r in parts if r not in placed]:
         numbers = sorted(set(pins[ref]) | set(opens.get(ref, [])), key=_key)
         half = max(1, (len(numbers) + 1) // 2)
@@ -370,14 +371,16 @@ def draw(bench: dict, name: str, sheet: Sheet | None = None) -> Sheet:
             else:
                 sheet.label(net, point, 180 if dx < 0 else 0)
         placed.add(ref)
+        tallest = max(tallest, height)
         box_x = _snap(box_x + 76.2)
         if box_x > max(width, 500):
             box_x = _snap(38.1)
-            y = _snap(y + height + 25.4)
+            y = _snap(y + tallest + 25.4)
+            tallest = 0.0
     missing = [r for r in parts if r not in placed]
     if missing:
         raise ValueError(f"no place on the drawing for {missing}")
-    sheet.height = y + 60
+    sheet.height = y + tallest + 60
 
     sheet.text(name, (_snap(20.32), _snap(15.24)), 2.54, bold=True)
     sheet.text(" ".join(str(bench.get("summary", "")).split()), (_snap(20.32), _snap(21.59)))

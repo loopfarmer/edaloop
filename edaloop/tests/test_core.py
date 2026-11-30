@@ -1151,6 +1151,28 @@ def test_schematic_draws_a_chain_that_ends_on_a_two_pin_part():
     assert f'(reference "{ref}")' in sheet and f'"{far}"' in sheet
 
 
+def test_schematic_starts_a_row_of_boxes_below_the_tallest_box_above_it():
+    import re
+
+    import yaml
+
+    from edaloop import schematic, testbench
+    # HackRF One's processor, 144 pins, sat first in a row of boxes, and the next row started below the row's last box, a 3-pin part.
+    # Its pins then landed on the processor's, so a drawn net joined two of the description's: SPIFI_COPI read as SCL.
+    bench = yaml.safe_load((testbench.BENCHES / "gain_block_demo.yaml").read_text())
+    extra = {"U90": 60, **{f"U{91 + i}": 3 for i in range(12)}}
+    for ref, count in extra.items():
+        bench["parts"][ref] = {"value": "IC"}
+        bench["layout"]["footprints"][ref] = "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
+        for pin in range(1, count + 1):
+            bench["nets"][f"{ref}_N{pin}"] = [f"{ref}.{pin}"]
+    sheet = schematic.schematic(bench, "x")
+    at: dict[tuple, set] = {}
+    for net, x, y in re.findall(r'\(global_label "([^"]+)" \(shape bidirectional\) \(at ([\d.-]+) ([\d.-]+)', sheet):
+        at.setdefault((float(x), float(y)), set()).add(net)
+    assert not {k: v for k, v in at.items() if len(v) > 1}
+
+
 def test_netlist_check_catches_a_moved_pin(tmp_path):
     from edaloop import schematic
     out = tmp_path / "n.xml"
@@ -1414,6 +1436,70 @@ def test_a_tap_beside_a_folded_line_tries_the_other_side_of_the_next_pad(tmp_pat
     assert min(abs(xy["L1.1"][0] - xy["C4.1"][0]), abs(xy["L1.1"][1] - xy["C4.1"][1])) < 0.01, (xy["L1.1"], xy["C4.1"])
     critique = checks.placement_critique(Project(tmp_path / "b"))
     assert critique.metrics["rf_hops_over"] == 0, critique.findings
+
+
+def _fold_placer(monkeypatch):
+    """kicad_ops on fpmodel's footprints, as KiCad 11's placement runs it, imported for this test alone."""
+    import importlib
+    import sys
+    fm = _fpmodel()
+    monkeypatch.setitem(sys.modules, "pcbnew", fm)
+    monkeypatch.delitem(sys.modules, "kicad_ops", raising=False)
+    ops = importlib.import_module("kicad_ops")
+    monkeypatch.delitem(sys.modules, "kicad_ops")
+    return fm, ops
+
+
+def _box_fp(fm, name, half_w, half_h, pads, at, rot=0.0):
+    """A footprint with a rectangular courtyard and square 0.4 mm pads at `pads` {number: (x, y)}, placed at `at`."""
+    text = (f'(footprint "{name}" (layer "F.Cu")\n'
+            f'  (fp_rect (start {-half_w} {-half_h}) (end {half_w} {half_h}) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd"))\n'
+            + "".join(f'  (pad "{n}" smd rect (at {x} {y}) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))\n' for n, (x, y) in pads.items()) + ")\n")
+    fp = fm.FOOTPRINT("T", name, text)
+    fp.SetReference(name)
+    fp.SetPosition(fm.VECTOR2I(fm.FromMM(at[0]), fm.FromMM(at[1])))
+    fp.SetOrientationDegrees(rot)
+    return fp
+
+
+def test_a_fold_takes_a_part_after_a_tap_back_along_its_hop(monkeypatch):
+    """On the straight row a tap's stack can push the next part on, as lna915's C10 pushed U3 2.3 mm past C8; a fold hangs the
+    tap at that part's input pad instead, so the hop it lays from is the shortest that clears the part before and still lets the
+    tap hang there, on either side of the line. Without that, every fold kept the straight row's hop."""
+    fm, ops = _fold_placer(monkeypatch)
+    cap = {"1": (-0.5, 0), "2": (0.5, 0)}
+    a = _box_fp(fm, "A", 0.9, 0.45, cap, (2.0, 0.0))
+    tap = _box_fp(fm, "T", 0.45, 0.9, {"1": (0, 0.5), "2": (0, -0.5)}, (3.0, -2.6))
+    stack = _box_fp(fm, "S", 0.9, 0.45, cap, (4.4, -1.0))
+    b = _box_fp(fm, "B", 1.0, 1.5, {"1": (-0.75, 0), "2": (0.75, 0)}, (6.45, 0.0))
+    records = [{"ref": "A", "main": a, "units": [a], "in": (1.5, 0.0), "out": (2.5, 0.0), "beside": False},
+               {"ref": "T", "main": tap, "units": [stack, tap], "in": (3.0, 0.0), "out": (3.0, 0.0), "beside": True, "pad": "1"},
+               {"ref": "B", "main": b, "units": [b], "in": (5.7, 0.0), "out": (7.2, 0.0), "beside": False}]
+    before = [(fp.GetPosition().x, fp.GetPosition().y, fp.GetOrientationDegrees()) for fp in (a, tap, stack, b)]
+    hops, s_in, s_out = ops._fold_hops(records, (0.5, 0.0), (1.0, 0.0), 0.1, [])
+    assert hops[0] == pytest.approx(1.0) and hops[2] == pytest.approx(0.8, abs=0.06), hops
+    # The tap takes no length: B starts its hop where A ends.
+    assert s_in[1] == s_out[1] == pytest.approx(2.5) and s_in[2] == pytest.approx(2.5 + hops[2])
+    # Nothing moved, and without compacting the hop is the straight row's.
+    assert [(fp.GetPosition().x, fp.GetPosition().y, fp.GetOrientationDegrees()) for fp in (a, tap, stack, b)] == before
+    assert ops._fold_hops(records, (0.5, 0.0), (1.0, 0.0), 0.1, [], compact=False)[0][2] == pytest.approx(3.2)
+
+
+def test_a_taps_pads_keep_off_a_folded_line(monkeypatch):
+    """A choke hung at one part's input pad sat with its ground pad across the next hop of a fold, between two parts whose
+    courtyards it cleared. Its pads, but for the one its stub joins to the line, keep half the line and the clearance off every
+    segment, straight or not."""
+    fm, ops = _fold_placer(monkeypatch)
+    tap = _box_fp(fm, "L1", 0.45, 0.9, {"1": (0, 0.5), "2": (0, -0.5)}, (3.0, -0.6))
+    r = {"ref": "L1", "main": tap, "units": [tap], "pad": "1", "band": 0.35}
+    # Pad 1, at (3.0, -0.1), is on the line along x and is let be; pad 2, at (3.0, -1.1), is clear of it by 0.9 mm less half a pad.
+    assert not ops._pads_on_line(r, [((0.0, 0.0), (6.0, 0.0))])
+    # A hop up x = 3.2 runs past pad 2's edge, at 3.2: on the line.
+    assert ops._pads_on_line(r, [((3.2, 5.0), (3.2, -5.0))])
+    assert not ops._pads_on_line(r, [((3.6, 5.0), (3.6, -5.0))])
+    # A slanting hop that cuts across pad 2 is caught too, where its ends are far from the pad.
+    assert ops._pads_on_line(r, [((1.0, -3.1), (5.0, 0.9))])
+    assert not ops._pads_on_line({**r, "band": 0.0}, [((3.0, 5.0), (3.0, -5.0))])
 
 
 def _outline_bench(tmp_path, outline):
@@ -1879,6 +1965,82 @@ def test_describe_blocks_rf_at_a_ferrite_bead_but_not_at_a_thermistor():
     assert not describe._blocks_rf("RT1", {"value": "NTC"}, {"1": "A", "2": "B"})
 
 
+def test_describe_passes_rf_through_a_bridges_resistors_and_an_attenuator_chip_but_not_a_bias_resistor():
+    from edaloop import describe
+    for value, ohm in (("49.9R", 49.9), ("49R9", 49.9), ("4k7", 4700), ("1 k", 1000), ("10 ohm", 10), ("0R", 0), ("10k 1%", 10000), ("22", 22)):
+        assert describe.resistance_ohm(value) == pytest.approx(ohm), value
+    assert describe.resistance_ohm("PAT0816-C-3DB-T5") is None and describe.resistance_ohm("DNP") is None
+    assert not describe._blocks_rf("R72", {"value": "49.9R"}, {"1": "PORT", "2": "BRIDGE"})
+    assert describe._blocks_rf("R9", {"value": "1k"}, {"1": "OUT", "2": "BIAS"})
+    assert describe._blocks_rf("R5", {"value": "49.9R"}, {"1": "PORT", "2": "GND"})       # a termination
+    # A chip attenuator drawn with an R reference: in, out and ground, and a part number for a value.
+    assert not describe._blocks_rf("R40", {"value": "PAT0816-C-3DB-T5"}, {"1": "A", "2": "B", "3": "GND"})
+    assert not describe._blocks_rf("R41", {"value": "6dB pad"}, {"1": "A", "2": "B"})
+    assert describe._blocks_rf("R42", {"value": "DNP"}, {"1": "A", "2": "B"})
+    # A VNA's port: the source reaches J1 through a 3 dB pad and one arm of a resistive bridge, so J1 and J2 join through the source switch.
+    parts = {r: {"value": v} for r, v in {"J1": "SMA", "C1": "100pF", "R1": "49.9R", "R2": "PAT0816-C-3DB-T5", "U1": "SPDT switch",
+                                          "R3": "PAT0816-C-3DB-T5", "R4": "49.9R", "C2": "100pF", "J2": "SMA"}.items()}
+    nets = {"P1": ["J1.1", "C1.1"], "A": ["C1.2", "R1.1"], "B": ["R1.2", "R2.1"], "S1": ["R2.2", "U1.1"], "S2": ["U1.2", "R3.2"],
+            "C": ["R3.1", "R4.2"], "D": ["R4.1", "C2.2"], "P2": ["C2.1", "J2.1"], "GND": ["J1.2", "J2.2", "R2.3", "R3.3", "U1.3"]}
+    assert _chain_ends(describe.find_chains(parts, nets)) == [("J1", "J2")]
+
+
+def _vna_receivers(roles: bool):
+    """Two receivers: J1 into mixer U1's RF input and J2 into mixer U3's, with one synthesiser U2 driving both mixers' LO ports
+    from its two outputs. With `roles`, the symbols say which pins are inputs and which outputs."""
+    parts = {r: {"value": v} for r, v in {"J1": "SMA", "C1": "100pF", "U1": "ADL5801", "C2": "100pF", "U2": "MAX2871", "C3": "100pF",
+                                          "U3": "ADL5801", "C4": "100pF", "J2": "SMA"}.items()}
+    nets = {"P1": ["J1.1", "C1.1"], "RF1": ["C1.2", "U1.15"], "LO1": ["U1.3", "C2.2"], "LOA": ["C2.1", "U2.12"], "LOB": ["U2.14", "C3.1"],
+            "LO2": ["C3.2", "U3.3"], "RF2": ["U3.15", "C4.2"], "P2": ["C4.1", "J2.1"],
+            "GND": ["J1.2", "J2.2", "U1.25", "U2.33", "U3.25"]}
+    if roles:
+        from edaloop.describe import PIN_ROLES, pin_role
+        for mixer in ("U1", "U3"):
+            parts[mixer][PIN_ROLES] = {"15": pin_role("IN+", "bidirectional"), "3": pin_role("LO+", "bidirectional")}
+        parts["U2"][PIN_ROLES] = {"12": pin_role("RFOUTA_P", "bidirectional"), "14": pin_role("RFOUTB_P", "bidirectional")}
+    return parts, nets
+
+
+def test_describe_doesnt_run_a_path_between_a_mixers_two_inputs_or_a_synthesisers_two_outputs():
+    from edaloop import describe
+    assert [describe.pin_role(n, t) for n, t in (("IN+", "bidirectional"), ("LO-", None), ("RFIN", "passive"), ("RFOUTB_P", "bidirectional"),
+                                                  ("OUT-", None), ("RF1", "bidirectional"), ("RF_COM", "bidirectional"), ("X", "input"),
+                                                  ("X", "output"), ("REF_IN", None))] == ["in", "in", "in", "out", "out", None, None, "in", "out", "in"]
+    # With nothing said of the pins, J1 reaches J2 from one mixer's RF input out of its LO port, through the synthesiser and back.
+    parts, nets = _vna_receivers(False)
+    assert _chain_ends(describe.find_chains(parts, nets)) == [("J1", "J2")]
+    # Said, each receiver ends at its own mixer.
+    parts, nets = _vna_receivers(True)
+    notes: list = []
+    assert sorted(_chain_ends(describe.find_chains(parts, nets, notes=notes))) == [("J1", "U1"), ("J2", "U3")]
+    assert "each path ends at the radio it reaches" in notes[-1]
+
+
+def test_describe_reads_pin_roles_from_a_netlist_and_keeps_them_out_of_the_description(tmp_path):
+    from edaloop import describe
+    path = tmp_path / "n.xml"
+    path.write_text('<export><components><comp ref="U1"><value>MIX</value><footprint>L:U1</footprint></comp>'
+                    '<comp ref="J1"><value>SMA</value><footprint>L:J1</footprint></comp><comp ref="J2"><value>SMA</value><footprint>L:J2</footprint></comp>'
+                    '</components><nets><net name="A"><node ref="J1" pin="1"/><node ref="U1" pin="1" pinfunction="RF_IN" pintype="passive"/></net>'
+                    '<net name="B"><node ref="U1" pin="2" pinfunction="LO" pintype="passive"/><node ref="J2" pin="1"/></net>'
+                    '<net name="GND"><node ref="J1" pin="2"/><node ref="J2" pin="2"/><node ref="U1" pin="3" pintype="power_in"/></net></nets></export>')
+    parts, _ = describe.read_netlist(path)
+    assert parts["U1"][describe.PIN_ROLES] == {"1": "in", "2": "in"} and describe.PIN_ROLES not in parts["J1"]
+    d = describe.describe(path, "x", [1, 2])
+    assert [c[1:] for c in d["chain"]] in ([["J1.1", "U1.1"]], [["J2.1", "U1.2"]])
+    assert not any(describe.PIN_ROLES in p for p in d["parts"].values())
+
+
+def test_describe_reads_a_0_ohm_link_whose_value_carries_its_package_and_part_number():
+    from edaloop import describe
+    # LimeRFE's libraries write "0R_0603_RCS06030000Z0EA": the link sits between its SMA and the first part, so the path was lost.
+    for value in ("0R", "0", "0R0", "0E", "0 ohm", "0R_0603_RCS06030000Z0EA", "0R_0402_Yageo", "0R/0402", "0Ω"):
+        assert not describe._blocks_rf("R1", {"value": value}, {"1": "A", "2": "B"}), value
+    # Not fitted, or a resistance above SERIES_RF_MAX_OHM, doesn't carry the signal.
+    for value in ("0RNF_0402_Yageo", "NF_0R_0402_RCS04020000Z0ED", "NF_SMD_0603", "10K_0402_Yageo", "120R_0805_Panasonic", ""):
+        assert describe._blocks_rf("R1", {"value": value}, {"1": "A", "2": "B"}), value
+
+
 def test_describe_follows_a_path_between_two_ports_of_one_footprint(tmp_path):
     from edaloop import describe
     # An in-line amplifier: one footprint holds the plug at one end and the jack at the other, so its two signal pins are both RF ports.
@@ -2156,6 +2318,29 @@ def test_describe_reads_a_board_with_no_schematic(tmp_path):
     assert d["open_pins"] == ["U1.4"]
 
 
+def test_describe_reads_a_board_saved_before_kicad_8(tmp_path):
+    from edaloop import describe
+    # KiCad 6 and 7 keep a footprint's reference and value as fp_text, and KiCad 5 calls the footprint a module. Read as properties
+    # only, such a board had no parts, and so seemed to have no connectors.
+    f = tmp_path / "b.kicad_pcb"
+    f.write_text('(kicad_pcb (version 20211014) (net 0 "") (net 1 "A") (net 2 "GND") '
+                 '(footprint "Lib:SMA" (at 0 0) (fp_text reference "J1" (at 0 0)) (fp_text value "SMA" (at 0 0)) '
+                 '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A")) (pad "2" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "GND")))'
+                 '(module "Lib:C0402" (at 0 0) (fp_text reference "C1" (at 0 0)) (fp_text value "100nF" (at 0 0)) '
+                 '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A")))'
+                 ')')
+    parts, nets = describe.read_board(f)
+    assert parts == {"J1": {"value": "SMA", "footprint": "Lib:SMA"}, "C1": {"value": "100nF", "footprint": "Lib:C0402"}}
+    assert nets["A"] == ["J1.1", "C1.1"]
+
+
+def test_regenerate_with_no_description_doesnt_say_the_board_has_no_rf_path(tmp_path):
+    from edaloop import evaluate
+    # describe can stop short of a path, as when its search runs out, so no description isn't a board with no RF on it.
+    row, = evaluate.regenerate({}, tmp_path / "b.kicad_pcb", None, {}, tmp_path, "b")
+    assert row["result"] == "gap" and "no RF path was described" in row["text"] and "board has none" not in row["text"]
+
+
 def test_chain_oip3_is_unknown_when_a_stage_gives_none():
     stages = [{"loss_db": [[1, 1.0]]}, {"gain_db": [[1, 20.0]], "nf_db": [[1, 1.0]], "oip3_dbm": [[1, 30.0]]}]
     assert checks.friis(stages, 1)["oip3_dbm"] is not None
@@ -2322,6 +2507,18 @@ def test_describe_takes_stackup_and_width_from_a_board(tmp_path):
     d = describe.describe(f, "x", [1, 2])
     assert d["stackup"] == {"copper_um": [35.0, 35.0], "dielectric_mm": [0.5], "epsilon_r": 3.5, "loss_tangent": 0.004}
     assert d["rf_line_width_mm"] == 0.9 and d["assumed"] == []
+    assert "clearance_mm" not in d["layout"]
+    # lna915's SAW filter has pads 0.145 mm apart, so its rebuild failed DRC at edaloop's 0.2 mm whatever the placement. The
+    # board's project drew it to 0.127 mm: the description carries that, says so, and the built project keeps it.
+    from edaloop import boardgen
+    f.with_suffix(".kicad_pro").write_text(json.dumps({"net_settings": {"classes": [{"name": "Default", "clearance": 0.127}]}}))
+    d = describe.describe(f, "x", [1, 2])
+    assert d["layout"]["clearance_mm"] == 0.127 and any("clearance_mm 0.127 from the board's project" in a for a in d["assumed"])
+    assert {c["name"]: c["clearance"] for c in boardgen.project_file(d, "x")["net_settings"]["classes"]} == {"Default": 0.127, "RF": 0.127}
+    f.with_suffix(".kicad_pro").write_text(json.dumps({"net_settings": {"classes": [{"name": "Default", "clearance": 0.2}]}}))
+    assert "clearance_mm" not in describe.describe(f, "x", [1, 2])["layout"]
+    assert boardgen.clearance_problems({"layout": {"clearance_mm": 0}}) and boardgen.clearance_problems({"layout": {"clearance_mm": "0.1"}})
+    assert boardgen.clearance_problems({"layout": {"clearance_mm": 0.1}}) == [] and boardgen.clearance_problems({}) == []
 
 
 def test_describe_says_what_it_assumed(tmp_path):
@@ -2637,6 +2834,25 @@ def test_import_score_knows_kicads_reference_renames(tmp_path):
     assert [r["result"] for r in rows] == ["pass", "pass"]
 
 
+def test_import_nets_leaves_out_footprints_that_share_a_reference_on_both_sides(tmp_path):
+    from edaloop import evaluate
+
+    # LimeRFE draws its stitching and transition vias as footprints all called GND_VIA or TRANS_VIA. describe.read_board leaves
+    # those out, so the released file's reading must too, or every net one of them sits on reads as changed by the upgrade.
+    f = tmp_path / "b.kicad_pcb"
+    f.write_text("""(kicad_pcb (version 20241229) (net 0 "") (net 1 "A") (net 2 "B")
+ (footprint "L:R" (at 0 0) (property "Reference" "R1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net 2 "B")))
+ (footprint "L:C" (at 5 0) (property "Reference" "C1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net 2 "B")))
+ (footprint "L:V" (at 9 0) (property "Reference" "TRANS_VIA") (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (net 1 "A")))
+ (footprint "L:V" (at 9 5) (property "Reference" "TRANS_VIA") (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (net 2 "B"))))""")
+    facts = evaluate.read_kicad(f)
+    assert sorted(map(sorted, facts["groups"])) == [["C1.1", "R1.1"], ["C1.2", "R1.2"]] and facts["shared"] == {"TRANS_VIA": 2}
+    rows = evaluate.import_score(f, facts)
+    assert [r["result"] for r in rows] == ["pass", "pass"] and "TRANS_VIA x2" in rows[1]["text"]
+
+
 def test_an_eagle_hole_keeps_no_copper_ring():
     from edaloop import evaluate
 
@@ -2697,6 +2913,24 @@ def test_a_rebuilt_board_is_judged_on_its_finished_drc():
     # No evidence, or a check that crashed, is never read as a whole board.
     assert evaluate.regen_connects(None, True)["result"] == "gap"
     assert evaluate.regen_connects(Evidence("drc", "error", "RuntimeError: x", {}), True)["result"] == "gap"
+
+
+def test_a_rebuild_takes_only_the_loads_a_sample_states():
+    """lna915's described VCC rail has ten loads marked REQUIRED, which stopped its rebuild before placing anything. The rebuild
+    takes the rails samples.yaml states, as the checks level does, and otherwise none, and says power isn't judged; it never
+    fills in a load."""
+    from edaloop import evaluate
+    d = {"chain": [["A", "J1.1", "J2.1"]], "layout": {"footprints": {"J1": "x:SMA"}},
+         "project": {"eps_eff": 3.25, "rails": [{"net": "VCC", "source": "L1.2", "loads": {"U1.1": "REQUIRED", "U1.2": "REQUIRED"}}]}}
+    bench, rows = evaluate.regen_bench({"known": {}}, d, {"copper_um": [35, 35]})
+    assert bench["project"]["rails"] == [] and bench["project"]["eps_eff"] == 3.25 and bench["layout"]["unlisted_pads"] == "open"
+    assert d["project"]["rails"][0]["loads"]["U1.1"] == "REQUIRED"
+    assert [r["result"] for r in rows] == ["info"] and "power isn't judged" in rows[0]["text"] and "VCC (2 loads unstated)" in rows[0]["text"]
+    stated = [{"net": "VCC", "source": "L1.2", "loads": {"U1.1": 0.01}}]
+    bench, rows = evaluate.regen_bench({"known": {"rails": stated}}, d, {})
+    assert bench["project"]["rails"] == stated and rows[0]["result"] == "info"
+    bench, rows = evaluate.regen_bench({}, {**d, "project": {"rails": []}}, {})
+    assert rows == [] and bench["project"]["rails"] == []
 
 
 def test_a_missing_rule_pack_says_where_to_set_it(tmp_path):
@@ -3086,6 +3320,36 @@ def test_impedance_section_names_the_pad_it_sits_on(tmp_path, monkeypatch):
     assert checks._pad_land(p, "OUT", 20000, -30115.7) == ""
 
 
+def test_impedance_section_from_a_long_pads_edge_is_on_that_pad(tmp_path, monkeypatch):
+    """operacake: circuitRF put a 15.9 ohm section 'from (65210, -149125) um', the far edge of PA1's 4.19 mm edge-launch
+    pad, 2.095 mm from its centre. That's the pad, and the finding must say so."""
+    class Fake:
+        def __init__(self, path):
+            pass
+
+        def all_pads(self):
+            return [{"name": "C5.2", "net": "RF", "x": 66.9666, "y": 149.125, "hw": 0.254, "hh": 0.2794},
+                    {"name": "PA1.1", "net": "RF", "x": 63.115, "y": 149.125, "hw": 2.095, "hh": 0.89}]
+
+    monkeypatch.setattr(checks, "Board", Fake)
+    p = make(tmp_path)
+    assert checks._pad_land(p, "RF", 65210, -149125) == ", on the land of PA1.1"
+    # Off the pad's end by more than rounding, and more than 1 mm from any centre: on no pad.
+    assert checks._pad_land(p, "RF", 65400, -149125) == ""
+
+
+def test_solver_refusal_is_said_first_not_cut_off_mid_word():
+    """operacake's em_hops: the summary showed 'rder elements (EMerge.ElementOrder: 1), which move...', the start of the
+    log's last 800 characters, and the reason the solver wrote nothing was cut off the end."""
+    log = ("[0] Meshing (EMerge)\n" + "x" * 2000 + "\nwarning: python reached 9.7 GB\nRefused: EMerge was stopped while solving: it "
+           "reached 10.8 GB, this machine's memory limit for a solver (10.8 GB). Nothing was written. The problem is larger than this machine "
+           "can solve without swapping; in order of effect: first-order elements\n")
+    lead = checks._solver_refusal(log)
+    assert lead.startswith("Refused: EMerge was stopped while solving: it reached 10.8 GB") and "Nothing was written" in lead
+    assert lead.endswith("Log: ")
+    assert checks._solver_refusal("[0] Meshing\nTraceback: boom\n") == ""
+
+
 def test_released_kicad_file_is_read_before_any_upgrade(tmp_path):
     from edaloop import evaluate
 
@@ -3151,7 +3415,7 @@ def test_eval_keeps_the_description_it_judged(tmp_path, monkeypatch):
 def test_unstated_rf_path_reads_as_info_not_as_none(tmp_path, monkeypatch):
     from edaloop import evaluate
 
-    def refuse(*a):
+    def refuse(*a, **k):
         raise evaluate.described.DescribeError("too many routes")
 
     monkeypatch.setattr(evaluate.described, "describe", refuse)
@@ -3161,6 +3425,22 @@ def test_unstated_rf_path_reads_as_info_not_as_none(tmp_path, monkeypatch):
     assert rows[0]["result"] == "gap"
     rows, _ = evaluate.describe_score({"known": {"rf_path": None}}, tmp_path, "x")
     assert rows[0]["result"] == "pass"
+
+
+def test_an_evaluation_passes_a_samples_chains_hint_and_reports_each_path_apart(tmp_path, monkeypatch):
+    from edaloop import evaluate
+    asked = {}
+
+    def describe(board, name, band, pairs=None):
+        asked["pairs"] = pairs
+        return {"chain": [["a", "J1.1", "U1.1"], ["b", "U1.2", "J3.1"], ["c", "J2.1", "C1.1"], ["d", "C1.2", "J4.1"]],
+                "assumed": ["chains: J1 to J3 is the most direct route, as there were too many routes to try every one", "stackup"]}
+
+    monkeypatch.setattr(evaluate.described, "describe", describe)
+    rows, d = evaluate.describe_score({"known": {"band_mhz": [1, 2], "chains_hint": [["J3", "J1"], ["J2", "J4"]]}}, tmp_path, "x")
+    assert asked["pairs"] == [["J3", "J1"], ["J2", "J4"]] and rows[0]["result"] == "info"
+    # Two paths, not one path running J1 to J3 and on to J4, and what the search had to settle for is said.
+    assert "J1 > U1 > J3; J2 > C1 > J4" in rows[0]["text"] and "most direct route" in rows[0]["text"] and "stackup" not in rows[0]["text"]
 
 
 def _track(net, a, b, width=0.3, layer="F.Cu", kind="segment"):
@@ -3923,6 +4203,40 @@ def test_a_part_with_its_rf_pads_on_opposite_corners_sits_square_with_each_pad_f
     assert ops._square_rot(fps["U1"], "1", "4", (1.0, 0.0), {**nets, "4": "IN"}, 9.0, 49.6) == 49.6
 
 
+def _sky13322(ref="U3"):
+    """operacake's SKY13322-375LF land, as its imported footprint has it: pins 1-5 down the left, 6-10 up the right, 0.5 mm
+    pitch, 0.8 by 0.25 mm pads, and a ground paddle with its vias."""
+    pads = {str(n): (-1.0, -1.0 + 0.5 * (n - 1), 0.8, 0.25) for n in range(1, 6)}
+    pads.update({str(n): (1.0, 1.0 - 0.5 * (n - 6), 0.8, 0.25) for n in range(6, 11)})
+    return _FakeLandPattern(ref, [(n, x, y, w, h) for n, (x, y, w, h) in pads.items()] + [("0", 0.0, 0.0, 0.76, 2.4)]
+                            + [("0", 0.0, y, 0.4572, 0.4572) for y in (-0.9, -0.3, 0.3, 0.9)])
+
+
+def test_a_part_whose_pad_to_pad_turn_runs_the_line_over_its_own_pin_is_set_square_even_when_the_row_fits(monkeypatch):
+    """operacake's U3 takes RF in on pin 8, mid-side, and out on pin 1, at the far corner of the other side. Aimed pad to pad it
+    turned -153.4 degrees, and the line into pin 8 ran over pin 7 (/U3V3): the RF class route shorted there, and the rebuild
+    stopped. Set square, both pads face along the row and the line jogs 1 mm across it instead."""
+    ops = _fake_placement(monkeypatch)
+    chip = {"1": (-0.5, 0.0, 0.6, 0.6), "2": (0.5, 0.0, 0.6, 0.6)}
+    fps = {"A": _FakePart("A", dict(chip)), "U3": _sky13322(), "B": _FakePart("B", dict(chip))}
+    u3 = {"8": "IN", "1": "OUT", "7": "V3", "9": "V4", "6": "P6", "10": "P10", "2": "V2", "3": "NC", "4": "V1", "5": "P5", "0": "GND"}
+    pins = {"A": {"1": "X", "2": "IN"}, "U3": u3, "B": {"1": "OUT", "2": "Y"}}
+    nets = {"IN": ["A.2", "U3.8"], "OUT": ["U3.1", "B.1"], "X": ["A.1"], "Y": ["B.2"]}
+    spec = {"layout": {"axis": "x", "line": 10.0, "start": 2.0}, "pins": pins, "nets": nets,
+            "chain": [["IN", "A.2", "U3.8"], ["OUT", "U3.1", "B.1"]],
+            "parts": {r: {"value": ""} for r in fps}, "outline": None, "rf_line_width_mm": 0.327, "rf_layout": {}}
+    aimed = ops._rot_for(fps["U3"], "8", "1", (1.0, 0.0))
+    assert not ops._is_square(aimed)
+    half = 0.327 / 2 + ops.EXIT_CLEARANCE_MM
+    assert not ops._exit_clear(fps["U3"], aimed, "8", (-1.0, 0.0), u3, half)
+    rot = {w[0]: w[1] for w in ops._derive_layout(fps, spec)[0][0]}["U3"]
+    assert ops._is_square(rot)
+    assert ops._aimed_clear(fps["U3"], rot, "8", "1", (1.0, 0.0), u3, half)
+    walk = ops._derive_layout(fps, spec)[0][0]
+    lines = ops._row_lines(fps, walk, {}, 10.0, "x")
+    assert abs(lines[-1] - lines[0]) == pytest.approx(1.0)
+
+
 def test_a_part_already_aimed_square_keeps_its_derived_rotation(monkeypatch):
     # A filter or an LNA with its RF pads on opposite sides, level with each other: nothing changes for it.
     ops = _fake_placement(monkeypatch)
@@ -4437,6 +4751,37 @@ def test_known_drc_sets_footprint_copper_apart_and_reports_approvals(tmp_path, m
     assert "Warnings: {}" in drc["text"]     # both findings are errors, so neither is counted as a warning
 
 
+def test_drc_marks_what_the_kicad_project_excludes_but_never_waives_it(tmp_path, monkeypatch):
+    from edaloop import evaluate
+
+    p = make(tmp_path)
+    # The designer excluded a hole clearance inside a USB connector's own footprint. A later KiCad puts the marker elsewhere, so it no
+    # longer applies the exclusion, but the items are the same two. Another error, on items nobody excluded, stays as it is.
+    (tmp_path / "b.kicad_pro").write_text(json.dumps({"board": {"design_settings": {"drc_exclusions": [
+        ["hole_clearance|154450000|49505000|b42565bd|ff04c100", ""], "copper_edge_clearance|1|2|aaaa|00000000-0000-0000-0000-000000000000"]}}}))
+    hole = {"type": "hole_clearance", "severity": "error", "description": "Hole clearance violation",
+            "items": [{"description": "Pad B12 [GND] of J4 on F.Cu", "uuid": "ff04c100"}, {"description": "NPTH pad of J4", "uuid": "b42565bd"}]}
+    edge = {"type": "copper_edge_clearance", "severity": "error", "excluded": True, "description": "Board edge clearance violation",
+            "items": [{"description": "Segment on Edge.Cuts", "uuid": "aaaa"}]}
+    zones = {"type": "zones_intersect", "severity": "error", "description": "Copper zones intersect",
+             "items": [{"description": "Zone [+6V] on In4.Cu", "uuid": "z1"}, {"description": "Zone [+6V] on In4.Cu", "uuid": "z2"}]}
+    _fake_drc(monkeypatch, [hole, edge, zones])
+    ev = checks.run_check(p, "drc")
+    assert ev.status == "fail" and ev.metrics["excluded_in_project"] == 2 and ev.metrics["exclusions_kicad_missed"] == 1
+    marked = [f for f in ev.findings if f["message"].endswith(checks.PROJECT_EXCLUDED)]
+    assert sorted(f["id"] for f in marked) == ["drc:copper_edge_clearance", "drc:hole_clearance"]
+    assert all(f["severity"] == "error" and not f["waived_by"] for f in ev.findings)
+    assert checks.project_drc_exclusions(tmp_path / "b.kicad_pro") == {("hole_clearance", frozenset({"b42565bd", "ff04c100"})),
+                                                                       ("copper_edge_clearance", frozenset({"aaaa"}))}
+    assert checks.project_drc_exclusions(tmp_path / "missing.kicad_pro") == set()
+    drc = next(r for r in evaluate.checks_score({}, tmp_path, None) if r["item"] == "known.drc")
+    assert drc["result"] == "gap" and drc["text"].startswith("1 rule errors") and "zones_intersect" in drc["text"]
+    assert "2 more the released project excludes in KiCad" in drc["text"] and "1 of them matched by their items" in drc["text"]
+    _fake_drc(monkeypatch, [hole, edge])
+    drc = next(r for r in evaluate.checks_score({}, tmp_path, None) if r["item"] == "known.drc")
+    assert drc["result"] == "pass" and drc["text"].startswith("0 rule errors")
+
+
 def test_known_opens_sets_apart_only_pads_under_their_own_footprint_copper(tmp_path, monkeypatch):
     from edaloop import evaluate
 
@@ -4480,6 +4825,40 @@ def test_em_hops_plots_each_hops_sparameters(tmp_path):
     svg = em_hops.sparams_svg(paths, 1.0e9, 1.5e9, tmp_path / "s.svg", "demo").read_text()
     assert svg.count("<polyline") == 4 and ">IN<" in svg and ">OUT<" in svg     # S11 and S21 for each hop
     assert not re.search(r">-0\.0+<", svg) and "not a measurement" in svg     # no negative zero on a tick
+
+
+def test_a_hierarchical_nets_touchstone_file_stays_in_its_folder(tmp_path):
+    from edaloop import checks
+
+    # LimeRFE's nets are named like /RX_H/RF_4_OUT. Joined to the folder as they stood, they named /RX_H/RF_4_OUT.s2p, outside it.
+    taken: set[str] = set()
+    names = [checks.net_file_name(n, ".s2p", taken) for n in ("/RX_H/RF_4_OUT", "RX_H_RF_4_OUT", "Net-(C3-Pad2)", "..", "IN")]
+    assert names[0] == "RX_H_RF_4_OUT.s2p" and names[1].startswith("RX_H_RF_4_OUT-") and names[1] != names[0]
+    assert names[2] == "Net-_C3-Pad2.s2p" and names[3] == "net.s2p" and names[4] == "IN.s2p"
+    for name in names:
+        assert (tmp_path / name).resolve().parent == tmp_path.resolve()
+
+
+def test_a_kicad_copy_closes_outline_gaps_that_are_only_rounding():
+    from edaloop import evaluate
+
+    def line(a, b):
+        return f'\t(gr_line\n\t\t(start {a[0]} {a[1]})\n\t\t(end {b[0]} {b[1]})\n\t\t(stroke\n\t\t\t(width 0.2)\n\t\t)\n\t\t(layer "Edge.Cuts")\n\t)\n'
+
+    def arc(a, m, b):
+        return f'\t(gr_arc\n\t\t(start {a[0]} {a[1]})\n\t\t(mid {m[0]} {m[1]})\n\t\t(end {b[0]} {b[1]})\n\t\t(layer "Edge.Cuts")\n\t)\n'
+    # LimeRFE's outline, drawn in KiCad 4, has ends that miss the next by 10 to 57 um. KiCad 10 calls it open and refills no pour.
+    # A footprint's own Edge.Cuts drawing, a fab-layer line and a real 2 mm gap are left alone.
+    pcb = ("(kicad_pcb\n" + line((0, 0), (10.0254, 0)) + line((10, 0), (10, 9)) + arc((10, 9), (9.7, 9.7), (9, 10.03))
+           + line((9, 10), (0, 10)) + line((0, 10), (0, 0))
+           + line((20, 0), (30, 0)) + line((32, 0), (32, 5))
+           + '\t(footprint "x"\n\t\t(gr_line\n\t\t\t(start 50 0)\n\t\t\t(end 51 0)\n\t\t\t(layer "Edge.Cuts")\n\t\t)\n\t)\n'
+           + '\t(gr_line\n\t\t(start 60 0)\n\t\t(end 61 0)\n\t\t(layer "F.Fab")\n\t)\n' + ")\n")
+    fixed, gaps = evaluate.close_outline(pcb)
+    assert sorted(gaps) == [0.0254, 0.03]
+    assert "(end 10.000000 0.000000)" in fixed and "(start 9.000000 10.030000)" in fixed       # lines move, the arc stays as drawn
+    assert "(end 30 0)" in fixed and "(start 32 0)" in fixed     # 2 mm is a real gap
+    assert "(start 50 0)" in fixed and "(start 60 0)" in fixed and parse_sexpr(fixed)
 
 
 def test_an_eagle_wire_lying_on_the_outline_is_dropped():
@@ -4835,6 +5214,68 @@ def test_describe_keeps_the_rf_path_off_logic_clocks_and_control_headers(tmp_pat
         assert describe.DIGITAL_NET.search(net), net
     for net in ("TX_OUT", "RF_MOD", "LO_OUT", "Net-(C136-Pad1)", "COAX_CH1", "D_LIMOUT"):
         assert not describe.DIGITAL_NET.search(net), net
+
+
+def _sdr_front_end():
+    """HackRF One's shape, cut down: an antenna port P4 into a switch U1 that either amplifies (U2) or bypasses to a second switch U4,
+    and on to a transceiver U3. A processor U23 drives both switches' control pins on TX_AMP, and reaches the I2S header P22, whose pins
+    also carry the two clock jacks P2 and P16. The transceiver's !ANT_BIAS output switches the antenna bias through Q1."""
+    parts = {"P4": ("ANTENNA", "hackrf:GSG-SMA-73251-2120"), "C1": "100nF", "U1": "SKY13317", "C2": "100nF", "U2": "MGA-81563",
+             "C3": "100nF", "U4": "SKY13317", "C4": "100nF", "U3": "MAX2837", "Q1": "MOSFET_P", "U23": "LPC4320FBD144",
+             "P22": ("I2S", "hackrf:GSG-HEADER-2x13"), "P2": ("CLKOUT", "hackrf:GSG-SMA-73251-2120"),
+             "P16": ("CLKIN", "hackrf:GSG-SMA-73251-2120")}
+    parts = {r: {"value": v[0], "footprint": v[1]} if isinstance(v, tuple) else {"value": v} for r, v in parts.items()}
+    nets = {"ANT": ["P4.1", "C1.1"], "N1": ["C1.2", "U1.1"], "RX_AMP_IN": ["U1.2", "C2.1"], "N2": ["C2.2", "U2.1"], "N3": ["U2.2", "C3.1"],
+            "RX_AMP_OUT": ["C3.2", "U4.1"], "BYPASS": ["U1.3", "U4.2"], "N4": ["U4.3", "C4.1"], "N5": ["C4.2", "U3.1"],
+            "TX_AMP": ["U1.4", "U4.4", "U23.1"], "/frontend/!ANT_BIAS": ["U3.2", "Q1.1"], "BIAS": ["Q1.2", "C9.1"],
+            "CLKOUT": ["P2.1", "P22.1"], "CLKIN": ["P16.1", "P22.2"], "/mcu/SPIFI_CIPO": ["P22.3", "U23.2"],
+            "GND": ["P4.2", "P2.2", "P16.2", "P22.4", "U1.9", "U2.9", "U3.9", "U4.9", "Q1.3", "U23.9"]}
+    return parts, nets
+
+
+def test_describe_keeps_the_rf_path_off_a_processors_control_lines_and_a_p_header():
+    from edaloop import describe
+    parts, nets = _sdr_front_end()
+    notes = []
+    chains = describe.find_chains(parts, nets, notes=notes)
+    # Not from the antenna through the switch's control pin, the processor and the I2S header out to a clock jack: none of that is RF.
+    on = {x.split(".")[0] for c in chains for row in c for x in row[1:]}
+    assert not {"U23", "P22", "P2", "P16", "Q1"} & on
+    assert [row[0] for row in chains[0]] == ["ANT", "N1", "RX_AMP_IN", "N2", "N3", "RX_AMP_OUT", "N4", "N5"]
+    assert any("ends at the radio" in n for n in notes)
+    assert describe.DIGITAL_PART.search("LPC4320FBD144") and describe.DIGITAL_PART.search("LPC1768")
+    for net in ("/mcu/usb/power/SPIFI_CIPO", "SSP1_COPI", "!MIX_BYPASS", "/frontend/!ANT_BIAS", "~{RESET}"):
+        assert describe.DIGITAL_NET.search(net), net
+    for net in ("TX_IF", "RX_AMP_OUT", "/frontend/RX_AMP_IN", "Net-(C64-Pad2)"):
+        assert not describe.DIGITAL_NET.search(net), net
+    # A multi-pin header blocks a path whatever letter its reference starts with; a two-pin one and an RF jack don't.
+    assert describe._digital_part("P22", parts["P22"], {"1": "A", "2": "B", "3": "C", "4": "GND"})
+    assert describe._digital_part("CN3", {"value": "HDR"}, {"1": "A", "2": "B", "3": "C", "4": "GND"})
+    assert not describe._digital_part("P4", parts["P4"], {"1": "A", "2": "B", "3": "C", "4": "GND"})
+
+
+def test_describe_takes_the_most_direct_route_to_a_radio_when_there_are_too_many(monkeypatch):
+    from edaloop import describe
+    parts, nets = _sdr_front_end()
+    monkeypatch.setattr(describe, "SEARCH_LIMIT", 5)
+    notes = []
+    chains = describe.find_chains(parts, nets, notes=notes)
+    # No connector is reachable, so no search is spent looking for one, and the search toward the radios, cut short, takes the
+    # fewest-part route to the radio furthest on rather than naming connector pairs that have no route between them.
+    assert [row[0] for row in chains[0]] == ["ANT", "N1", "BYPASS", "N4", "N5"]
+    assert any("P4 to U3 is the most direct route" in n for n in notes)
+
+
+def test_describe_doesnt_spend_its_search_on_a_connector_that_reaches_no_other(monkeypatch):
+    from edaloop import describe
+    parts, nets = _sdr_front_end()
+    # A pair of SMA jacks joined through one capacitor, beside the front end: their path is found though the search is all but spent.
+    parts |= {"J5": {"value": "SMA"}, "C5": {"value": "1nF"}, "J6": {"value": "SMA"}}
+    nets |= {"J5_RF": ["J5.1", "C5.1"], "J6_RF": ["C5.2", "J6.1"]}
+    nets["GND"] += ["J5.2", "J6.2"]
+    monkeypatch.setattr(describe, "SEARCH_LIMIT", 5)
+    chains = describe.find_chains(parts, nets)
+    assert _chain_ends(chains) == [("J5", "J6")]
 
 
 def test_a_type_n_connector_is_an_rf_port_and_pairs_with_feed_studs(tmp_path):

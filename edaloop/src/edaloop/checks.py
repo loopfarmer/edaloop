@@ -6,6 +6,7 @@ else. See docs/AUTHORITY.md for why each choice was made.
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import math
 import os
@@ -210,7 +211,27 @@ def stand_in_footprints(board_path: Path) -> list[dict]:
     return sorted(out, key=lambda x: x["ref"])
 
 
-@check("drc", "verify", tools=("kicad_cli",))
+PROJECT_EXCLUDED = " (excluded in the KiCad project, with no name or reason, so not waived)"
+
+
+def project_drc_exclusions(path: Path) -> set[tuple[str, frozenset]]:
+    """The DRC violations a .kicad_pro excludes, as (type, the uuids of the items it names). KiCad keys each "type|x|y|uuid|uuid", with
+    the marker's position in nm and a zero uuid for a missing second item. A project that can't be read excludes nothing."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return set()
+    rows = ((data.get("board") or {}).get("design_settings") or {}).get("drc_exclusions") or []
+    out = set()
+    for row in rows:
+        key = row[0] if isinstance(row, list) and row else row
+        parts = str(key).split("|")
+        if len(parts) >= 4:
+            out.add((parts[0], frozenset(u for u in parts[3:] if u.strip("0-"))))
+    return out
+
+
+@check("drc", "verify", version=2, tools=("kicad_cli",))
 def drc(p: Project) -> Outcome:
     """KiCad DRC. kicad-cli is the only DRC authority: circuitRF's import carries no rules."""
     out = p.work / "drc.json"
@@ -234,11 +255,21 @@ def drc(p: Project) -> Outcome:
         if d is None or len(this["violations"]) > len(d["violations"]):
             d = this                # the worst run is the evidence
     findings = []
+    excluded = project_drc_exclusions(p.project_file)
+    in_project = missed = 0
     for v in d["violations"]:
         # Every item, not just the first: which side is on no net, or is a hole, decides what the violation means.
         where = " and ".join(i.get("description", "")[:70] for i in v.get("items", []))
         sev = "error" if v["severity"] == "error" else "warning"
-        findings.append(Finding(f"drc:{v['type']}", f"{v['description']} - {where}"[:240], sev))
+        message = f"{v['description']} - {where}"
+        # The KiCad project excludes it. kicad-cli applies an exclusion only where its marker still sits, and a KiCad that places the
+        # marker elsewhere misses it, so it's also matched by the items it names. Either way it has no name and no reason, so it stands.
+        mine = (v["type"], frozenset(i["uuid"] for i in v.get("items", []) if i.get("uuid"))) in excluded
+        if v.get("excluded") or mine:
+            in_project += 1
+            missed += not v.get("excluded")
+            message = message[:240 - len(PROJECT_EXCLUDED)] + PROJECT_EXCLUDED
+        findings.append(Finding(f"drc:{v['type']}", message[:240], sev))
     open_nets = collections.Counter()
     for v in d["unconnected_items"]:
         names = [m[1] for m in (re.search(r"\[([^\]]+)\]", i.get("description", "")) for i in v.get("items", [])) if m]
@@ -259,7 +290,8 @@ def drc(p: Project) -> Outcome:
                                    f"couldn't refill the zones. The {len(d['unconnected_items'])} unconnected item(s) may only be pours left empty: "
                                    "close the outline first"))
     metrics = {"runs": counts_seen, "violations": len(d["violations"]), "unconnected": len(d["unconnected_items"]),
-               "parity": len(d["schematic_parity"]), "by_type": dict(counts), "open_nets": dict(open_nets.most_common()), "refill_blocked": refill_blocked}
+               "parity": len(d["schematic_parity"]), "by_type": dict(counts), "open_nets": dict(open_nets.most_common()), "refill_blocked": refill_blocked,
+               "excluded_in_project": in_project, "exclusions_kicad_missed": missed}
     # kicad-cli also reads the board's custom rules file when there is one, so its bytes, or that there's none, are part of the evidence.
     rules_file = p.board.with_suffix(".kicad_dru")
     return Outcome({**_files(p, p.board, p.project_file, rules_file, p.schematic), "drc_config": _config(p, "drc_config")}, metrics, findings,
@@ -549,15 +581,29 @@ def _unread_net_2d(p: Project, net: str, target: float, f_hz: float, eps: float)
             "rl_db": round(section_rl_db(z, length_um, f_hz, eps, target), 1)}
 
 
+PAD_LAND_EDGE_MM = 0.05     # how far outside a pad's box a section's start may sit and still be on that pad: rounding in circuitRF's um
+
+
 def _pad_land(p: Project, net: str, x_um: float, y_um: float, within_mm: float = 1.0) -> str:
-    """Which pad a low section sits on, when it's one. circuitRF reports y upward, and KiCad downward."""
+    """Which pad a low section sits on, when it's one. circuitRF reports y upward, and KiCad downward.
+
+    circuitRF gives the point a section starts from, which on a long pad, such as an edge-launch SMA's 4.19 mm centre pad, is
+    the pad's far edge, 2 mm from its centre. So a point on or at the edge of a pad's box is on that pad, as well as one near
+    its centre."""
     x, y = x_um / 1000, -y_um / 1000
-    near = [(math.hypot(q["x"] - x, q["y"] - y), q["name"]) for q in Board(p.board).all_pads() if q["net"] == net]
-    near = [n for n in near if n[0] <= within_mm]
-    return f", on the land of {min(near)[1]}" if near else ""
+    near = []
+    for q in Board(p.board).all_pads():
+        if q["net"] != net:
+            continue
+        centre = math.hypot(q["x"] - x, q["y"] - y)
+        edge = (math.hypot(max(abs(q["x"] - x) - q["hw"], 0.0), max(abs(q["y"] - y) - q["hh"], 0.0))
+                if "hw" in q and "hh" in q else centre)
+        if centre <= within_mm or edge <= PAD_LAND_EDGE_MM:
+            near.append((edge, centre, q["name"]))
+    return f", on the land of {min(near)[2]}" if near else ""
 
 
-@check("impedance", "verify", version=2, tools=("circuitrf",))
+@check("impedance", "verify", version=3, tools=("circuitrf",))
 def impedance(p: Project) -> Outcome:
     """circuitRF cross-section Z0 on the real copper; each local dip is priced as return loss at the top of band."""
     cfg = p.section("rf")
@@ -842,10 +888,11 @@ def em_hops(p: Project) -> Outcome:
     # Each hop's Touchstone file, kept by net name where a person can find it, and a plot of them all.
     kept, out = {}, p.work / "em_hops"
     out.mkdir(parents=True, exist_ok=True)
+    taken: set[str] = set()
     for net, m in results.items():
         src = m.pop("s2p", None)
         if src and Path(src).exists():
-            kept[net] = shutil.copy(src, out / f"{net}.s2p")
+            kept[net] = shutil.copy(src, out / net_file_name(net, ".s2p", taken))
     artifacts = [str(Path(x).relative_to(p.root)) for x in kept.values()]
     if kept:
         plot = hops.sparams_svg({n: Path(x) for n, x in kept.items()}, cfg["band_ghz"][0] * 1e9, cfg["band_ghz"][1] * 1e9,
@@ -853,6 +900,18 @@ def em_hops(p: Project) -> Outcome:
         artifacts.append(str(plot.relative_to(p.root)))
     return Outcome({**_files(p, p.board), **_chain_files(p), "em_hops_config": _config(p, "em_hops_config"), "rf_config": _config(p, "rf_config")}, metrics, findings,
                    {"solver": solver["solver"]}, artifacts)
+
+
+def net_file_name(net: str, suffix: str, taken: set[str]) -> str:
+    """A file name for a net's own file, inside one folder. A hierarchical net is named like a path, as /RX_H/RF_4_OUT, and joined
+    to a folder as it stands it would name a file outside it, so each character a file name can't safely hold becomes _. Two nets
+    that come out alike, as /A/B and A_B, are told apart by a digest of the net's own name. `taken` holds the names given so far."""
+    stem = re.sub(r"[^\w.+-]", "_", net).strip("._") or "net"
+    name = stem + suffix
+    if name.lower() in taken:
+        name = f"{stem}-{hashlib.sha256(net.encode()).hexdigest()[:8]}{suffix}"
+    taken.add(name.lower())
+    return name
 
 
 def _rule_profile(p: Project) -> tuple[Path, dict]:
@@ -1030,6 +1089,16 @@ def _coupon_cache_dir(cfg: dict, board: Board) -> Path:
     return base / _digest([geometry, board.stackup_digest()])[:16]
 
 
+def _solver_refusal(text: str) -> str:
+    """circuitRF's own reason for writing nothing, its last `Refused:` line, said first. The log's tail, which follows, starts
+    wherever 800 characters back falls, often mid-word, and a summary cut short keeps only its start."""
+    line = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip().startswith("Refused:")), "")
+    if not line:
+        return ""
+    head = ". ".join(line.split(". ")[:2]).rstrip(".")
+    return f"{head[:300]}. Log: "
+
+
 def _em_run(p: Project, cfg: dict, ws: Path, label: str, layout: str, s: dict, cache_dir: Path | None = None) -> tuple[Path, float | None]:
     """One solver setup. A finished result (local or cached globally for identical coupons) is reused."""
     tp = toolchain.paths()
@@ -1059,7 +1128,7 @@ def _em_run(p: Project, cfg: dict, ws: Path, label: str, layout: str, s: dict, c
         text = r.stdout + r.stderr
         # Said first, since the tail of the log is mid-solve and doesn't say why it stopped. Code 137 is SIGKILL, most often the kernel out of memory.
         why = "the solver was killed by the system (code 137), most likely out of memory. " if r.returncode == 137 or "exited with code 137" in text else ""
-        raise RuntimeError(f"{label}: solver produced no result: {why}{text.strip()[-800:]}")
+        raise RuntimeError(f"{label}: solver produced no result: {why}{_solver_refusal(text)}{text.strip()[-800:]}")
     if cached is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp = cache_dir / f".{label}.{os.getpid()}.tmp"

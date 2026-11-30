@@ -6,6 +6,7 @@ refuses until a person supplies it.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import xml.etree.ElementTree as ET
@@ -24,6 +25,9 @@ RAIL_PART = re.compile(r"^(?:HV|VDD\w*|VCC\w*|VBUS|VIN|VBAT|V\+|\+?\d+V\d*(?:_\w
 RF_PORT = re.compile(r"\bSMA\b|SMA_|U\.?FL|MMCX|\bBNC\b|IPEX|ANTENNA|\bANT\b|\d\.\dGHZ"   # not SMB: that's also a diode package
                      r"|(?<![A-Z0-9])N[-_ ]?(?:TYPE|FEM(?:ALE)?|MALE|JACK|PLUG|BULKHEAD)(?![A-Z0-9])|TYPE[-_ ]?N(?![A-Z0-9])", re.I)
 CONNECTOR_REF = re.compile(r"^J\d")     # JP is a header or a jumper
+# A header's reference: J, or P, CN or CON as many boards name theirs (HackRF's P22 is its I2S header). Only to tell a multi-pin header,
+# which a signal doesn't pass through, from a part it does. A path's ends are still found by CONNECTOR_REF and RF_PORT.
+HEADER_REF = re.compile(r"^(?:J|P|CN|CON)\d")
 ACTIVE = ("U", "IC", "X", "Q")
 # An inductor's or resistor's reference: L1, R12, FB3 (a ferrite bead). Not LIM1, LED2, LNA1, RT1 or RLM1, which are other parts.
 INDUCTOR_REF = re.compile(r"^(L|FB)\d")
@@ -32,14 +36,16 @@ NEEDED = "REQUIRED"
 SEARCH_LIMIT = 200_000
 MAX_RF_NET_PINS = 6
 # A net named for logic: a clock, a serial bus, a strobe, an enable or a mute. A signal path doesn't run along one, whatever it joins.
-DIGITAL_NET = re.compile(r"(?:^|[^A-Z0-9])(?:S?CLK|SCL|SDA|SPI|I2C|MOSI|MISO|SDI|SDO|CS|CSB|CE|SS|GPIO\d*|IO\d+|LE|PS|DATA|DAT|CTRL|CTL|EN|ENABLE|"
-                         r"MUTE|RST|RESET|IRQ|UART|RXD|TXD|PWM|SYNC|LVDS|JESD|LD|LOCK|STROBE|PTT)\d*(?=$|[^A-Z0-9])", re.I)
+DIGITAL_NET = re.compile(r"(?:^|[^A-Z0-9])(?:S?CLK|SCL|SDA|SPI|I2C|MOSI|MISO|COPI|CIPO|PICO|POCI|SDI|SDO|CS|CSB|CE|SS|GPIO\d*|IO\d+|LE|PS|DATA|DAT|CTRL|CTL|EN|ENABLE|"
+                         r"MUTE|RST|RESET|IRQ|UART|RXD|TXD|PWM|SYNC|LVDS|JESD|LD|LOCK|STROBE|PTT)\d*(?=$|[^A-Z0-9])"
+                         # Or marked active low, as "!TX_AMP_PWR", "/frontend/!ANT_BIAS" or KiCad's overbar "~{RESET}": a level, not a signal.
+                         r"|(?:^|/)(?:!|~\{)", re.I)
 # A net named for a no-connect, as atopile names one that joins two parts' NC pins: it carries nothing.
 NO_CONNECT = re.compile(r"(?:^|[./\-])(?:NC|N\.C\.|NO_?CONNECT)\d*$", re.I)
 # A part that is logic or a clock: an FPGA, a processor, a shift register, a clock distributor or an oscillator. A path neither runs
 # through one nor ends at one as at a radio, even when an RF-looking net reaches it, such as a clock chip's reference input.
 DIGITAL_PART = re.compile(r"FPGA|CPLD|\bMCU\b|MICROCONTROLLER|PROCESSOR|^XC[A-Z]?\d|^EP\d|^10M\d|^ICE40|^LFE\d|^STM32F|^ATMEGA|^ATSAM|"
-                          r"^RP2040|^PIC\d|^MSP430|^(?:SN|TC|NC|MC|NL|MM)?74[A-Z]{1,5}\d|SHIFT.?REG|^LMK0|^SI53\d|^CDCE|^HMC7044|^AD95\d\d|CLOCK|JITTER|"
+                          r"^RP2040|^PIC\d|^LPC\d{3,4}|^MSP430|^(?:SN|TC|NC|MC|NL|MM)?74[A-Z]{1,5}\d|SHIFT.?REG|^LMK0|^SI53\d|^CDCE|^HMC7044|^AD95\d\d|CLOCK|JITTER|"
                           r"OCXO|TCXO|VCXO|\bXO\b|OSCILLATOR", re.I)
 
 
@@ -77,7 +83,32 @@ def read_netlist(path: Path) -> tuple[dict, dict]:
     for net in root.find("nets"):
         members = [f"{n.get('ref')}.{n.get('pin')}" for n in net]
         nets[kicad_name(net.get("name").lstrip("/"))] = members
+        for n in net:
+            role = pin_role(n.get("pinfunction"), n.get("pintype"))
+            if role and n.get("ref") in parts:
+                parts[n.get("ref")].setdefault(PIN_ROLES, {})[str(n.get("pin"))] = role
     return parts, nets
+
+
+PIN_ROLES = "pin_roles"     # a part's input and output pins, as its symbol names them, for the search only: taken off before a description is written
+# A pin a signal enters by: an input, a mixer's LO or a reference input. Or one it leaves by: an output. A synthesiser's two outputs
+# and a mixer's RF and LO inputs are each a pair of ports a signal doesn't go between.
+_IN_PIN = re.compile(r"^(?:RF_?|IF_?)?IN(?:[+-]|_?[PNAB]|\d)?$|^LO(?:_?IN)?(?:[+-]|_?[PN])?$|^REF_?IN(?:[+-]|_?[PN])?$", re.I)
+_OUT_PIN = re.compile(r"^(?:RF_?|IF_?)?OUT[A-D]?(?:[+-]|_?[PN]|\d)?$", re.I)
+
+
+def pin_role(function: str | None, pintype: str | None) -> str | None:
+    """"in" or "out" for a pin whose symbol says which it is, by its electrical type or its name. None for a bidirectional or passive pin
+    whose name says nothing, such as a switch's RF1."""
+    kind = str(pintype or "").split("+")[0]
+    if kind in ("input", "output"):
+        return "in" if kind == "input" else "out"
+    name = str(function or "").strip()
+    if _IN_PIN.match(name):
+        return "in"
+    if _OUT_PIN.match(name):
+        return "out"
+    return None
 
 
 def read_board(path: Path, shared: dict | None = None) -> tuple[dict, dict]:
@@ -93,15 +124,18 @@ def read_board(path: Path, shared: dict | None = None) -> tuple[dict, dict]:
 
     tree = Board(path).tree
     numbered = {x[1]: x[2] for x in tree if isinstance(x, list) and x and x[0] == "net" and len(x) > 2}
-    footprints = [x for x in tree if isinstance(x, list) and x and x[0] == "footprint"]
+    # KiCad 5 called a footprint `module`, and before KiCad 8 its reference and value were `fp_text`, not properties.
+    footprints = [x for x in tree if isinstance(x, list) and x and x[0] in ("footprint", "module")]
+    texts = {"reference": "Reference", "value": "Value"}
 
-    def reference(fp: list) -> str | None:
-        return next((x[2] for x in fp if isinstance(x, list) and x[0] == "property" and len(x) > 2 and x[1] == "Reference"), None)
+    def properties(fp: list) -> dict:
+        found = {texts[x[1]]: x[2] for x in fp if isinstance(x, list) and x[0] == "fp_text" and len(x) > 2 and x[1] in texts}
+        return found | {x[1]: x[2] for x in fp if isinstance(x, list) and x[0] == "property" and len(x) > 2}
 
-    count = collections.Counter(reference(fp) for fp in footprints)
+    count = collections.Counter(properties(fp).get("Reference") for fp in footprints)
     parts, nets = {}, {}
     for fp in footprints:
-        props = {x[1]: x[2] for x in fp if isinstance(x, list) and x[0] == "property" and len(x) > 2}
+        props = properties(fp)
         ref = props.get("Reference")
         if not ref or ref.startswith(("REF", "#")):
             continue
@@ -124,6 +158,10 @@ def read_board(path: Path, shared: dict | None = None) -> tuple[dict, dict]:
             if not number or number in seen or not any(str(lyr).endswith(".Cu") for lyr in (layers[1:] if layers else [])):
                 continue
             seen.add(number)
+            function, kind = _child(pad, "pinfunction"), _child(pad, "pintype")
+            role = pin_role(function[1] if function and len(function) > 1 else None, kind[1] if kind and len(kind) > 1 else None)
+            if role:
+                entry.setdefault(PIN_ROLES, {})[number] = role
             n = _child(pad, "net")
             name = kicad_name(str(numbered.get(n[-1], n[-1]))) if n else ""
             nets.setdefault(name or f"unconnected-({ref}-Pad{number})", []).append(f"{ref}.{number}")
@@ -177,7 +215,21 @@ def board_facts(path: Path, chain: list) -> dict:
     tight = _row_gaps(board, chain)
     if tight:
         facts["row_gap"] = min(tight)
+    clearance = project_clearance(Path(path).with_suffix(".kicad_pro"))
+    if clearance is not None:
+        facts["clearance"] = clearance
     return facts
+
+
+def project_clearance(project: Path) -> float | None:
+    """The Default net class's clearance in a KiCad project file, in mm: the copper-to-copper rule its designer drew the board
+    to. None where there's no project or it doesn't say."""
+    try:
+        classes = json.loads(project.read_text())["net_settings"]["classes"]
+        value = next(float(c["clearance"]) for c in classes if c.get("name") == "Default")
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        return None
+    return value if value > 0 else None
 
 
 def _row_gaps(board, chain: list) -> list[tuple[float, str, str]]:
@@ -254,16 +306,48 @@ def _blocks_rf(ref: str, part: dict, pins: dict[str, str], passes: set | frozens
     if _digital_part(ref, part, pins):
         return True
     if RESISTOR_REF.match(ref):
-        value = (str(part.get("value", "")).split() or [""])[0].upper()
-        return value not in ("0R", "0", "0R0", "0OHM")
+        value = str(part.get("value", ""))
+        # A library often writes the package and part number after the value, as "0R_0603_RCS06030000Z0EA" or "0R/0402", so the
+        # first word is read when the whole isn't a resistance. A part not fitted, as "0RNF_0402" or "NF_0R_0402", reads as neither.
+        ohms = resistance_ohm(value)
+        if ohms is None:
+            ohms = resistance_ohm((re.split(r"[\s_/,;]+", value.strip()) or [""])[0])
+        if ohms is None:
+            # Not a resistance: an attenuator chip, a pi or T pad drawn as one part with its ground pin, passes RF. Anything else is unknown.
+            return not (ATTENUATOR.search(value) or (len(set(named)) == 2 and len(named) < len(pins)))
+        # A resistor this low between two signal nets is a link, a pad's or a splitter's arm, a bridge's arm or a stability resistor, and
+        # the signal goes through it. A bias feed's resistor is higher, or hangs from a rail, which the path never reaches.
+        return ohms > SERIES_RF_MAX_OHM
     return False
+
+
+# The highest series resistor taken to carry the signal. An assumption: a 50 ohm system's resistive parts (a splitter's 16.7 or 50 ohm
+# arm, a bridge's 49.9, an attenuator's series arm, a stability resistor of 10 to 50 ohm) sit at or below it, and bias resistors above.
+SERIES_RF_MAX_OHM = 100.0
+# A part that says it's an attenuator: "3dB", "ATT", "attenuator".
+ATTENUATOR = re.compile(r"(?<![A-Z0-9.])\d+(?:\.\d+)?\s?DB(?![A-Z])|ATTENUAT|(?<![A-Z])ATT(?![A-Z])", re.I)
+_OHMS = re.compile(r"^(\d+(?:\.\d+)?)\s*([RKME]|OHMS?|Ω)?(\d*)$", re.I)     # E as R: "0E", "4E7"
+
+
+def resistance_ohm(value: str) -> float | None:
+    """A resistor's value in ohm, from "49.9R", "4k7", "1 k", "100", "0R", "0E" or "10 ohm", with a tolerance or a size after it ignored.
+    None for anything else, such as a part number."""
+    words = str(value or "").replace("Ω", "R").split()
+    text = "".join(words[:2]) if len(words) > 1 and re.fullmatch(r"[KkMmRr]|ohms?", words[1], re.I) else (words or [""])[0]
+    m = _OHMS.match(text.strip().rstrip("%"))
+    if not m or (m[3] and "." in m[1]):
+        return None
+    unit = (m[2] or "R").upper()
+    scale = {"R": 1, "E": 1, "K": 1e3, "M": 1e6}.get(unit[0], 1)
+    number = float(f"{m[1]}.{m[3]}") if m[3] else float(m[1])
+    return number * scale
 
 
 def _digital_part(ref: str, part: dict, pins: dict[str, str]) -> bool:
     """Logic, a clock, or a multi-pin header: a control header's pins carry serial lines between boards, not the RF path."""
     if ref.startswith(ACTIVE) and DIGITAL_PART.search(str(part.get("value", ""))):
         return True
-    return bool(CONNECTOR_REF.match(ref)) and len(pins) > 3 and not RF_PORT.search(f"{part.get('value', '')} {part.get('footprint', '')}")
+    return bool(HEADER_REF.match(ref)) and len(pins) > 3 and not RF_PORT.search(f"{part.get('value', '')} {part.get('footprint', '')}")
 
 
 def _maybe_rf_end(pins: dict[str, str], usable: set) -> bool:
@@ -368,8 +452,10 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
     if partner:
         connectors = sorted(set(connectors) | set(partner), key=lambda r: (len(r), r))
     # A control or power bus joins many parts, and a signal doesn't travel along one.
+    # A net that reaches a pin of logic, such as a processor's GPIO driving an RF switch's control pin, carries logic too, whatever its name.
+    logic = {r for r, p in parts.items() if r.startswith(ACTIVE) and DIGITAL_PART.search(str(p.get("value", "")))}
     usable = {n for n, m in nets.items() if not GROUND.match(n) and not is_rail(n) and not n.startswith("unconnected-") and len(m) <= MAX_RF_NET_PINS
-              and not DIGITAL_NET.search(n) and not NO_CONNECT.search(n)} | (forced or set())       # a net a person named as a port is RF, whatever its name
+              and not DIGITAL_NET.search(n) and not NO_CONNECT.search(n) and not any(x.partition(".")[0] in logic for x in m)} | (forced or set())       # a net a person named as a port is RF, whatever its name
     # One footprint can hold two RF ports, as an in-line part with a plug at one end and a jack at the other does. Each of its signal pins on a
     # net of its own is then a port, and a path can run from one to another. Only a part that says it's an RF port counts: a header's pins aren't.
     multi_port = {r for r in ports if len({n for n in pins[r].values() if n in usable}) >= 2}
@@ -406,15 +492,26 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
     direct: set = set()     # the (start, end) of each path that is a shortest route, not the longest
     to_radio = [False]      # no path joins two connectors, so each may end at the radio it reaches
 
-    def shortest(a: str, b: str) -> list:
-        """The route from a to b through the fewest parts, as chain rows, or [] if there is none."""
+    def is_radio(ref: str) -> bool:
+        return ref.startswith(ACTIVE) and len(pins[ref]) > 2 and not _digital_part(ref, parts[ref], pins[ref])
+
+    def crosses(ref: str, pin_in: str | None, pin_out: str) -> bool:
+        """Whether a signal that entered `ref` at `pin_in` can leave at `pin_out`. Not between two inputs, as from a mixer's RF port
+        to its LO port, or between two outputs, as from one of a synthesiser's outputs to another, where the symbol says which they are."""
+        roles = (parts[ref].get(PIN_ROLES) or {}) if pin_in is not None else {}
+        return not roles.get(pin_in) or roles.get(pin_in) != roles.get(pin_out)
+
+    def shortest(a: str, b: str | None) -> list:
+        """The route from a to b through the fewest parts, as chain rows, or [] if there is none. With b None, the route to the radio
+        reached last, through the most parts, of the radios a reaches by their fewest."""
         prev: dict = {a: None}
         queue = [a]
         for ref in queue:
             if ref == b:
                 break
+            entry = prev[ref][3].partition(".")[2] if prev[ref] else None
             for pin, net in pins[ref].items():
-                if net not in usable:
+                if net not in usable or not crosses(ref, entry, pin):
                     continue
                 for member in nets[net]:
                     other, _, _ = member.partition(".")
@@ -424,6 +521,8 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
                         continue
                     prev[other] = (ref, pin, net, member)
                     queue.append(other)
+        if b is None:
+            b = next((r for r in reversed(queue) if r != a and r not in connectors and is_radio(r)), None)
         if b not in prev:
             return []
         rows, ref = [], b
@@ -432,6 +531,31 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
             rows.append([net, f"{src}.{pin}", member])
             ref = src
         return rows[::-1]
+
+    def reaches_end(start: str) -> bool:
+        """Whether any part `walk` could end a path at can be reached from `start` at all, by the same steps it takes, ignoring only its
+        rule against coming back to the path. Every route is tried only when one exists: a connector whose neighbourhood holds many
+        routes, none of them to another connector, would otherwise spend the search before a radio could end its path."""
+        seen, queue = {start}, [start]
+        for ref in queue:
+            for _pin, net in pins[ref].items():
+                if net not in usable:
+                    continue
+                for member in nets[net]:
+                    other = member.partition(".")[0]
+                    if other in seen or other in used or other not in parts or parts[other].get("dnp"):
+                        continue
+                    seen.add(other)
+                    if other in connectors:
+                        if not partner or other in partner.get(start, ()):
+                            return True
+                        continue
+                    if (radio_end or to_radio[0]) and other.startswith(ACTIVE) and len(pins[other]) > 2 and not _digital_part(other, parts[other], pins[other]):
+                        return True
+                    if (radio_end and INDUCTOR_REF.match(other) and len([n for n in pins[other].values() if not GROUND.match(n) and not is_rail(n)]) == 2) \
+                            or not _blocks_rf(other, parts[other], pins[other], passes):
+                        queue.append(other)
+        return False
 
     def spent() -> DescribeError:
         found = [(a, b, len(r)) for i, a in enumerate(connectors) for b in connectors[i + 1:] if (r := shortest(a, b))]
@@ -451,7 +575,7 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
             if steps[0] > SEARCH_LIMIT:
                 raise _Spent
             for pin, net in pins[ref].items():
-                if pin == pin_in or net not in usable:
+                if pin == pin_in or net not in usable or not crosses(ref, pin_in, pin):
                     continue
                 for member in nets[net]:
                     other, _, other_pin = member.partition(".")
@@ -482,9 +606,18 @@ def _find_chains(parts: dict, nets: dict, pairs: list | None = None, notes: list
                         walk(other, other_pin, seen | {other}, [*path, step])
                     elif not _blocks_rf(other, parts[other], pins[other], passes):
                         walk(other, other_pin, seen | {other}, [*path, step])
+        if start not in multi_port and not reaches_end(start):
+            return best         # nothing a path could end at lies beyond the parts a signal passes, so there's no route to search
         try:
             walk(start, None, {start}, [])
         except _Spent:
+            if not partner and (radio_end or to_radio[0]):
+                # No connector to reach, and more routes toward the radios than can be tried: take the most direct route to the
+                # radio furthest on, and say so, as for a hinted pair.
+                best = shortest(start, None)
+                if best:
+                    direct.add((start, best[-1][2].partition(".")[0]))
+                return best
             if not partner:
                 raise spent() from None
             # Every route couldn't be tried, so take the most direct one to a partner, and say so.
@@ -565,6 +698,8 @@ def describe(netlist: Path, name: str, band_mhz: list[float], source: str = "", 
     channels = find_chains(parts, kept, pairs, notes, ports, ends)
     chain = [row for channel in channels for row in channel]
     footprints = {r: p.pop("footprint") for r, p in parts.items()}
+    for p in parts.values():
+        p.pop(PIN_ROLES, None)
     missing = [r for r, f in footprints.items() if not f]
     if missing:
         raise DescribeError(f"no footprint on {missing}. Assign them in the schematic first")
@@ -620,6 +755,13 @@ def describe(netlist: Path, name: str, band_mhz: list[float], source: str = "", 
             description["layout"]["gap_mm"] = round(measured, 2)
             assumed.append(f"layout: gap_mm {measured:.2f} from the board, where the tightest neighbours on the RF path, {a} and {z}, sit "
                            f"{gap:.2f} mm apart, courtyard to courtyard")
+    from .boardgen import DEFAULT_CLEARANCE_MM
+    if facts.get("clearance") is not None and round(facts["clearance"], 4) != DEFAULT_CLEARANCE_MM:
+        # The board's own rule, not edaloop's default: a part whose own pads sit closer than the default, as lna915's SAW filter's
+        # do at 0.145 mm, can't pass DRC under it however it's placed.
+        description["layout"]["clearance_mm"] = round(facts["clearance"], 4)
+        assumed.append(f"layout: clearance_mm {round(facts['clearance'], 4)} from the board's project, its Default net class, in place of "
+                       f"edaloop's {DEFAULT_CLEARANCE_MM} mm. Check that your fabricator makes it")
     return description
 
 

@@ -252,8 +252,14 @@ def _is_square(rot):
 
 def _exit_clear(fp, rot, number, direction, nets, half):
     """Whether a line `half` wide each side, clearance included, leaves a pad along a direction without crossing a pad of the same part
-    on another net. A pad with no number is counted as another net's."""
-    _pose(fp, 0, 0, rot)
+    on another net. A pad with no number is counted as another net's.
+
+    It's asked in the part's own frame, with the direction turned into it, since a pad's bounding box at an odd angle is far bigger
+    than the pad: at 49.6 degrees a TT1224's 4 mm ground pad's box reached into the line from pad 1, and the pad doesn't. A pad
+    square in its footprint is then exact."""
+    r = math.radians(float(rot))
+    direction = (math.cos(r) * direction[0] - math.sin(r) * direction[1], math.sin(r) * direction[0] + math.cos(r) * direction[1])
+    _pose(fp, 0, 0, 0.0)
     px, py = _pad_xy(fp, number)
     mine = nets.get(number)
     for pad in fp.Pads():
@@ -262,11 +268,33 @@ def _exit_clear(fp, rot, number, direction, nets, half):
             continue
         box = pad.GetBoundingBox()
         corners = [(pcbnew.ToMM(x) - px, pcbnew.ToMM(y) - py) for x in (box.GetLeft(), box.GetRight()) for y in (box.GetTop(), box.GetBottom())]
-        along = [cx * direction[0] + cy * direction[1] for cx, cy in corners]
-        across = [-cx * direction[1] + cy * direction[0] for cx, cy in corners]
-        if max(along) > 0.0 and min(across) < half and max(across) > -half:
+        # The box's corners in turn round it, as (along, across), so that its edges join neighbours.
+        ring = [(cx * direction[0] + cy * direction[1], -cx * direction[1] + cy * direction[0]) for cx, cy in (corners[0], corners[1], corners[3], corners[2])]
+        ahead = _ahead_in_band(ring, half)
+        if ahead is not None and ahead > 0.0:
             return False
     return True
+
+
+def _ahead_in_band(ring, half):
+    """How far along a convex polygon, given as (along, across) points in turn, reaches within `half` of the line, or None when
+    no part of it is. Its corners inside the band, and where its edges cross the band's sides. Copper that only touches the band's
+    side, to a nanometre, as a 0.25 mm line with 0.2 mm clearance does between 0.5 mm pitch pins, is outside it."""
+    half -= 1e-6
+    inside = [a for a, c in ring if -half < c < half]
+    for (a1, c1), (a2, c2) in zip(ring, ring[1:] + ring[:1]):
+        for side in (-half, half):
+            if (c1 - side) * (c2 - side) < 0:
+                inside.append(a1 + (a2 - a1) * (side - c1) / (c2 - c1))
+    return max(inside) if inside else None
+
+
+def _aimed_clear(fp, rot, entry, leave, travel, nets, half):
+    """Whether, at a pad-to-pad turn, the line reaches the entry pad from behind along the row and leaves the exit pad forwards
+    along it without crossing the part's own pads on other nets. On operacake's SKY13322 switch U3, RF in on pin 8 in the middle
+    of one side and out on pin 1 at the far corner of the other, the turn is -153.4 degrees, and the line into pin 8 ran over
+    pin 7."""
+    return _exit_clear(fp, rot, entry, (-travel[0], -travel[1]), nets, half) and _exit_clear(fp, rot, leave, travel, nets, half)
 
 
 def _square_rot(fp, entry, leave, travel, nets, half, fallback, choice=0):
@@ -576,7 +604,10 @@ def _derive_layout(fps, spec, square=False, choice=0):
             out_pin = following[1].split(".")[1]
             rot = _rot_for(fps[ref], pin, out_pin, travel)
             half = max(float(widths.get(n, spec.get("rf_line_width_mm") or 0.0)) for n in (net, following[0])) / 2 + EXIT_CLEARANCE_MM
-            if square and len(list(fps[ref].Pads())) > 2 and not _is_square(rot):
+            if len(list(fps[ref].Pads())) > 2 and not _is_square(rot) and (square or not _aimed_clear(
+                    fps[ref], rot, pin, out_pin, travel, pins.get(ref) or {}, half)):
+                # Aimed pad to pad, a part whose line would cross one of its own pads on another net is set square, as an
+                # overflowing row's are, whether or not the row fits: a row that fits and shorts isn't a row.
                 rot = _square_rot(fps[ref], pin, out_pin, travel, pins.get(ref) or {}, half, rot, choice)
             side = _side_exit(fps[ref], rot, pin, out_pin, travel, (up, down), pins.get(ref) or {}, half)
             # [ref, rot, entry, leave, tap offset, side exit]: a part whose exit pad can't leave along the row leaves across it.
@@ -610,6 +641,9 @@ def _solve_row(fps, layout, trace=None, laid=None):
     gap, step = layout.get("gap_mm", 0.1), 0.05
     placed, inline, previous = [], [], None
     groups = layout.get("attach") or {}
+    # How far a fold keeps other pads from its line's centre: half the line and the critic's clearance.
+    hops = layout.get("hops")
+    band = float(hops["width"]) / 2 + HOP_CLEARANCE_MM if hops else 0.0
 
     def point(s):
         return (line, s) if axis else (s, line)
@@ -681,7 +715,7 @@ def _solve_row(fps, layout, trace=None, laid=None):
         if previous is not None:
             here = point(s)
             beside = (ox, oy) != (0.0, 0.0)
-            records.append({"ref": ref, "main": fp, "units": group + [fp], "in": here, "beside": beside,
+            records.append({"ref": ref, "main": fp, "units": group + [fp], "in": here, "beside": beside, "pad": entry, "band": band,
                             "out": here if beside or entry == leave or leave is None else _pad_xy(fp, leave)})
         # A tap set beside the line (rf_layout.tap_stub_mm) takes no length along it: the next part starts from the part before
         # the tap, and goes past the tap only if their courtyards would touch.
@@ -778,16 +812,94 @@ def _turned(p, pivot, degrees):
     return (pivot[0] + x * math.cos(a) + y * math.sin(a), pivot[1] - x * math.sin(a) + y * math.cos(a))
 
 
-def _lay_fold(records, start, heads, turns, extra, straight, gap, done, finish=None, cap=None):
+FOLD_MIN_HOP_MM = 0.3       # the shortest hop a straight row starts its search from, as `_solve_row` does
+
+
+def _fold_hops(records, start, travel, gap, fixed, compact=True):
+    """Each record's hop from the line point before it, for a fold to lay the row from, and the row's points along it.
+
+    The straight row's own hop is the shortest that keeps a part's courtyard off the parts before it, except after a tap set
+    beside the line: there the part also had to clear the tap and its stack where the straight row put them, but a fold hangs the
+    tap at the next part's input pad instead. lna915's L3 and its C10 pushed U3 2.3 mm past C8 that way, and every fold then kept
+    that hop. So a part after a tap slides back toward the line's last part, FOLD_STEP_MM at a time, never below FOLD_MIN_HOP_MM,
+    for as long as its courtyard and its stack's clear the parts before it on the line and `fixed`, and each tap since the last
+    part still hangs at its input pad, on one side of the line or the other, clear of them all. Where a tap can't hang there
+    even before sliding, the hop is left as it was, so the fold can still set the tap back along it. The parts are left where
+    they were.
+
+    Without `compact`, each hop is the straight row's own, as the parts are.
+
+    Returns (hops, s_in, s_out): s_in and s_out are each record's points along the row laid with those hops, a tap beside the line
+    taking no length, at the end of the line before it."""
+    along = lambda p: p[0] * travel[0] + p[1] * travel[1]
+
+    def clash(units, main, against):
+        return _hit(main, against, gap) or any(_hit(u, against + [o for o in units if o is not u], 0.1) for u in units if u is not main)
+
+    def taps_hang(pending, point, against):
+        # Each tap moved along to `point`, tried on its own side and then turned to the other, and put back after.
+        hung = []
+        for t in pending:
+            d = along(point) - along(t["in"])
+            _shift(t["units"], d * travel[0], d * travel[1])
+            ok = not clash(t["units"], t["main"], against + hung)
+            if not ok:
+                _flip(t["units"], point)
+                ok = not clash(t["units"], t["main"], against + hung)
+                _flip(t["units"], point)
+            _shift(t["units"], -d * travel[0], -d * travel[1])
+            if not ok:
+                return False
+            hung += t["units"]
+        return True
+
+    hops, s_in, s_out = [], [], []
+    last, pos, prior, pending = start, along(start), list(fixed), []
+    for r in records:
+        hop = along(r["in"]) - along(last)
+        if r.get("beside"):
+            hops.append(hop)
+            s_in.append(pos)
+            s_out.append(pos)
+            pending.append(r)
+            continue
+        if compact and pending and taps_hang(pending, r["in"], prior + r["units"]):
+            moved = 0.0
+            while hop - moved - FOLD_STEP_MM >= FOLD_MIN_HOP_MM:
+                _shift(r["units"], -FOLD_STEP_MM * travel[0], -FOLD_STEP_MM * travel[1])
+                moved += FOLD_STEP_MM
+                point = (r["in"][0] - moved * travel[0], r["in"][1] - moved * travel[1])
+                if clash(r["units"], r["main"], prior) or not taps_hang(pending, point, prior + r["units"]):
+                    moved -= FOLD_STEP_MM
+                    _shift(r["units"], FOLD_STEP_MM * travel[0], FOLD_STEP_MM * travel[1])
+                    break
+            _shift(r["units"], moved * travel[0], moved * travel[1])
+            hop -= moved
+        hops.append(hop)
+        s_in.append(pos + hop)
+        pos += hop + along(r["out"]) - along(r["in"])
+        s_out.append(pos)
+        prior += r["units"]
+        last, pending = r["out"], []
+    return hops, s_in, s_out
+
+
+def _lay_fold(records, start, heads, turns, extra, straight, gap, done, finish=None, cap=None, defer=True):
     """Lay a row's records, as placed straight, along a folded line: part i on heading `heads[k]`, k the turns at or before i. Each
-    part and its stack turn about its input point as one piece, and each hop keeps at least its straight length, growing in
+    part and its stack turn about its input point as one piece, and each hop keeps at least its length in `straight`, growing in
     FOLD_STEP_MM steps where a part would touch one in `done`, then by `extra[i]`. A hop grows to 30 mm at most, or, with `cap`,
-    a hop not into a turn to `cap` mm over its straight length, so that a hop that can only clear an earlier leg by running on along
-    its own fails fast. `finish` is the point the line ends at, a return port's pad, or None for a row that ends at its last part.
-    Returns (the line's last point, its segments, the parts placed), or the index of the record that found no room."""
-    n = len(records)
+    a hop not into a turn to `cap` mm over its straight length, so that a hop that can only clear an earlier leg by running on
+    along its own fails fast. `finish` is the point the line ends at, a return port's pad, or None for a row that ends at its last
+    part.
+
+    A tap beside the line hangs at the next part's input pad (see `_hang`), or at `finish`. With `defer`, it takes no room on the
+    line: it hangs as that part is placed, and the part's hop grows until it can. Without, it takes room where its own hop puts it,
+    as on the straight row, and hangs once every part is down, or stays there. Either way, no tap's pad but its own may sit on
+    the line once it's all laid: with `defer`, the taps hang again to clear it. Returns (the line's last point, its segments, the
+    parts placed), or the index of the record that found no room."""
     here, heading, done, segments = start, heads[0], list(done), []
-    at = {}                                     # each record's point on the line, and the way the hop into it runs
+    pending = []                                # taps beside the line since the last part on it, each with its point and way
+    hung = []                                   # and those whose part is placed, each with that part's input point, its goal
     for i, r in enumerate(records):
         new = heads[sum(1 for t in turns if t <= i)]
         degrees = _angle(new) - _angle(heads[0])
@@ -799,19 +911,28 @@ def _lay_fold(records, start, heads, turns, extra, straight, gap, done, finish=N
         main = r["main"]
         moved = [0.0, 0.0]
 
-        def put(target, pivot=pivot, moved=moved, r=r, main=main):
+        def put(target, pivot=pivot, moved=moved, r=r, main=main, pending=pending, here=here):
             dx, dy = target[0] - pivot[0] - moved[0], target[1] - pivot[1] - moved[1]
             _shift(r["units"], dx, dy)
             moved[0] += dx
             moved[1] += dy
-            return _hit(main, done, gap) or next(
+            hit = _hit(main, done, gap) or next(
                 (h for h in (_hit(u, done + [o for o in r["units"] if o is not u], 0.1) for u in r["units"] if u is not main) if h), None)
+            # With `defer`, the taps before it hang at its input pad, clear of the line so far, or the part moves on.
+            return hit or (defer and pending and not r.get("beside")
+                           and not _hang(pending, target, done + r["units"], gap, segments + [(here, target)]) and "its taps")
 
         # A corner part, where the line turns, is a two-pad part such as a coupling capacitor, turned to stand along the new
         # heading. The hop into it arrives straight along the old heading at the side of its first pad, and the line leaves its
         # second pad along the new one, so no hop bends. That's how lna915's released board turns at C5.
         way = heading if turning else new
         hop = straight[i]
+        if r.get("beside") and defer:
+            # The tap waits where its hop puts it, touching nothing it's checked against, until the next part is placed.
+            target = (here[0] + hop * way[0], here[1] + hop * way[1])
+            _shift(r["units"], target[0] - pivot[0], target[1] - pivot[1])
+            pending.append({"r": r, "point": target, "way": way, "spot": target, "flipped": False})
+            continue
         limit = 30.0 if cap is None or turning else min(30.0, hop + cap)
         while put((here[0] + hop * way[0], here[1] + hop * way[1])) and hop <= limit:
             hop += FOLD_STEP_MM
@@ -825,54 +946,152 @@ def _lay_fold(records, start, heads, turns, extra, straight, gap, done, finish=N
             hop += FOLD_STEP_MM
             if hop > (30.0 if cap is None or turning else min(30.0, limit + extra.get(i, 0.0))):
                 return i
-        segments.append((here, target))
-        at[i] = (target, way)
         if r.get("beside"):
-            # A tap beside the line: the line runs on from where it was, and the tap's stub isn't part of it.
-            segments.pop()
+            # Without `defer`: the tap holds this room, and the line runs on from where it was.
+            pending.append({"r": r, "point": target, "way": way, "spot": target, "flipped": False})
             done.extend(r["units"])
             continue
+        for t in pending:
+            if defer:
+                done.extend(t["r"]["units"])
+            t["goal"] = target
+        hung += pending
+        pending = []
+        segments.append((here, target))
         here = (out[0] + moved[0], out[1] + moved[1])
         if r["in"] != r["out"]:
             segments.append((target, here))
         heading = new
         done.extend(r["units"])
     end = finish if finish is not None else here
+    line = list(segments)
     if finish is not None:
         segments.append((here, finish))
-    # A tap beside the line hangs off the next part's input pad, as lna915's released board hangs L2 off P1.3: its stub then
-    # joins the line where a pad already is, which adds nothing to the hop's path over its floor. Where it would touch something
-    # there, it tries the other side of the line at that pad, turned about the line with its stack, and only then slides back
-    # along the line toward where it was placed, which may be short of the pad or past it.
-    for i, r in enumerate(records):
-        if not r.get("beside"):
-            continue
-        j = next((k for k in range(i + 1, n) if not records[k].get("beside")), None)
-        goal = at[j][0] if j is not None else end
-        point, way = at[i]
-        reach = (goal[0] - point[0]) * way[0] + (goal[1] - point[1]) * way[1]
-        others = [fp for fp in done if fp not in r["units"]]
-        spot, flipped = point, False
+        # The last hop is only checked once it runs straight into the return port: until the legs are even it's a measure of
+        # how far they miss, not a line anything has to keep off.
+        if min(abs(here[0] - finish[0]), abs(here[1] - finish[1])) < 0.01:
+            line.append((here, finish))
+    for t in pending:
+        t["goal"] = end
+    if defer:
+        if pending and not _hang(pending, end, done, gap, line):
+            return records.index(pending[0]["r"])
+        for t in pending:
+            done.extend(t["r"]["units"])
+        hung += pending
+        # A tap hung before the hops that fold back past it were laid can sit on one: they all hang again, clear of the line.
+        over = next((t for t in hung if _pads_on_line(t["r"], line)), None)
+        if over is not None and not _rehang(hung, done, [], gap, line):
+            return records.index(over["r"])
+        return here, segments, done
+    for t in hung + pending:
+        # Each tap tries its part's input pad clear of everything else; where it can't, it stays where it held room, which
+        # mustn't be on the line.
+        if not _hang([t], t["goal"], [fp for fp in done if fp not in t["r"]["units"]], gap, line) and _pads_on_line(t["r"], line):
+            return records.index(t["r"])
+    return here, segments, done
 
-        def flip(about, units=r["units"]):
-            for fp in units:
-                fp.Rotate(pcbnew.VECTOR2I(pcbnew.FromMM(about[0]), pcbnew.FromMM(about[1])), pcbnew.EDA_ANGLE(180.0, pcbnew.DEGREES_T))
+
+def _hang(pending, goal, against, gap, segments=()):
+    """Hang each tap beside a folded line at `goal`, the next part's input pad, as lna915's released board hangs L2 off P1.3: its
+    stub then joins the line where a pad already is, which adds nothing to the hop's path over its floor. Where it would touch
+    something there, it tries the other side of the line at that pad, turned about the line with its stack, and only then slides
+    back along the line toward where its own hop put it. `pending` holds, for each tap, its record, that point and the way the line
+    runs there, and where it is now: each starts again from that point, so a part that moves on can hang its taps again. Returns
+    whether every tap found room clear of `against`, of the taps hung before it, and, but for its own pad that joins the line, of
+    the line's `segments`; where one doesn't, every tap waits at its point."""
+    move = _move_tap
+    hung = []
+    for t in pending:
+        r, point, way = t["r"], t["point"], t["way"]
+        reach = (goal[0] - point[0]) * way[0] + (goal[1] - point[1]) * way[1]
         back = math.copysign(FOLD_STEP_MM, reach)
         tries = [(reach, False), (reach, True)] + [(reach - k * back, False) for k in range(1, int(abs(reach) / FOLD_STEP_MM) + 1)]
         for d, other_side in tries:
-            try_at = (point[0] + d * way[0], point[1] + d * way[1])
-            _shift(r["units"], try_at[0] - spot[0], try_at[1] - spot[1])
-            spot = try_at
-            if other_side != flipped:
-                flip(spot)
-                flipped = other_side
-            if not (_hit(r["main"], others, gap) or any(_hit(u, others, 0.1) for u in r["units"] if u is not r["main"])):
+            move(t, (point[0] + d * way[0], point[1] + d * way[1]), other_side)
+            others = against + hung
+            if not (_hit(r["main"], others, gap) or any(_hit(u, others + [o for o in r["units"] if o is not u], 0.1)
+                                                        for u in r["units"] if u is not r["main"]) or _pads_on_line(r, segments)):
                 break
         else:
-            if flipped:
-                flip(spot)
-            _shift(r["units"], point[0] - spot[0], point[1] - spot[1])
-    return here, segments, done
+            for t2 in pending:
+                move(t2, t2["point"], False)
+            return False
+        hung += r["units"]
+    return True
+
+
+def _move_tap(t, to, side):
+    """Move a tap waiting beside a folded line, as `_hang` holds it, so that it joins the line at `to`, turned to the other side
+    of the line if `side`."""
+    if t["flipped"]:
+        _flip(t["r"]["units"], t["spot"])
+    _shift(t["r"]["units"], to[0] - t["spot"][0], to[1] - t["spot"][1])
+    if side:
+        _flip(t["r"]["units"], to)
+    t["spot"], t["flipped"] = to, side
+
+
+def _rehang(hung, done, extra, gap, segments):
+    """Hang every tap already hung beside a folded line again, in the order they were hung, each at its part's input pad and
+    clear of `segments`, which a later hop adds: lna915's taps hang early, before the hops that fold back past them are laid, and
+    one moving to the other side of the line can need the room the next one took. Each keeps clear of the parts in `done` that
+    aren't taps, of `extra`, and of the taps hung again before it. Where one finds no room, they all go back where they were."""
+    taps = {id(fp) for t in hung for fp in t["r"]["units"]}
+    parts = [fp for fp in done if id(fp) not in taps] + list(extra)
+    was = [(t["spot"], t["flipped"]) for t in hung]
+    placed = []
+    for t in hung:
+        if not _hang([t], t["goal"], parts + placed, gap, segments):
+            for t2, (spot, flipped) in zip(hung, was):
+                _move_tap(t2, spot, flipped)
+            return False
+        placed += t["r"]["units"]
+    return True
+
+
+def _pads_on_line(r, segments):
+    """Whether a tap's pads, or its stack's, sit within the record's band of a line segment: all of them but the tap's own pad,
+    which its stub joins to the line. A courtyard can clear the parts on the line while a pad sits on the line between them, as a
+    choke hung at one part's input pad did across the next hop on a fold."""
+    band = r.get("band") or 0.0
+    if not band or not segments:
+        return False
+
+    def near(box, a, b):
+        # Whether segment a-b passes within `band` of the box: it crosses it, or an end or a corner is that close.
+        x0, y0, x1, y1 = box
+        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        if any(_to_segment(c, a, b) < band for c in corners):
+            return True
+        if any(x0 - band < p[0] < x1 + band and y0 - band < p[1] < y1 + band for p in (a, b)):
+            return True
+        # Crossing the box from side to side, between its corners: the box's diagonals cut the segment.
+        return any(_cross(a, b, corners[k], corners[k + 2]) for k in (0, 1))
+    for u in r["units"]:
+        for pad in u.Pads():
+            if u is r["main"] and pad.GetNumber() == str(r.get("pad")):
+                continue
+            if not pad.IsOnLayer(pcbnew.F_Cu):
+                continue
+            b = pad.GetBoundingBox()
+            x0, y0, x1, y1 = pcbnew.ToMM(b.GetLeft()), pcbnew.ToMM(b.GetTop()), pcbnew.ToMM(b.GetRight()), pcbnew.ToMM(b.GetBottom())
+            if any(near((x0, y0, x1, y1), a, b) for a, b in segments):
+                return True
+    return False
+
+
+def _cross(a, b, c, d):
+    """Whether segments a-b and c-d cross."""
+    def side(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    return side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0
+
+
+def _flip(units, about):
+    """Turn parts 180 degrees about a point, as a tap moves to the other side of the line."""
+    for fp in units:
+        fp.Rotate(pcbnew.VECTOR2I(pcbnew.FromMM(about[0]), pcbnew.FromMM(about[1])), pcbnew.EDA_ANGLE(180.0, pcbnew.DEGREES_T))
 
 
 def _fold_between(port, out_pad, back_pad, records, travel, gap, side=None, judge=None):
@@ -897,83 +1116,78 @@ def _fold_between(port, out_pad, back_pad, records, travel, gap, side=None, judg
     start, finish = _pad_xy(port, out_pad), _pad_xy(port, back_pad)
     room = along(finish) - along(start)
     saved = [[(fp, fp.GetPosition(), fp.GetOrientationDegrees()) for fp in r["units"]] for r in records]
-    # Each record's hop from the line point before it: the last part's exit, passing over taps set beside the line.
-    straight = []
-    last = start
-    for r in records:
-        straight.append(along(r["in"]) - along(last))
-        if not r.get("beside"):
-            last = r["out"]
-    # Each part's length along the straight row, hop included before it, to rank the turn choices.
-    s_in = [along(r["in"]) for r in records]
-    s_out = [along(r["out"]) for r in records]
-
-    def leg(a, b):                     # the straight row's length from the hop into part a to the hop into part b
-        return (s_in[b] if b < n else s_out[-1]) - (s_out[a - 1] if a > 0 else along(start))
-
-    # The line turns only at a two-pad part on the line, never at a tap or at a part with more pads, whose other pins would sit
-    # in the way of a line arriving from the side.
-    corners = {i for i, r in enumerate(records) if r["in"] != r["out"] and len(list(r["main"].Pads())) == 2}
-    choices = []
-    for t1 in range(0, n):
-        for t2 in range(t1 + 1, n):
-            for t3 in range(t2 + 1, n):
-                for t4 in range(t3 + 1, n):
-                    if not corners.issuperset((t1, t2, t3, t4)):
-                        continue
-                    flat = leg(0, t1) + leg(t2, t3) + leg(t4, n)
-                    if flat > room:
-                        continue
-                    choices.append((abs(leg(t1, t2) - leg(t3, t4)) + flat / room, (t1, t2, t3, t4)))
-    choices.sort()
-
     def restore():
         for group in saved:
             for fp, pos, rot in group:
                 fp.SetOrientationDegrees(rot)
                 fp.SetPosition(pos)
 
-    def attempt(turns, sign, extra):
+    def attempt(turns, sign, extra, straight, compact):
         """Place the row along the U; None if a part finds no room within 30 mm, else (miss across, room left, segments)."""
         restore()
         heads = [travel, (sign * across[0], sign * across[1]), travel, (-sign * across[0], -sign * across[1]), travel]
-        got = _lay_fold(records, start, heads, turns, extra, straight, gap, [port], finish)
+        got = _lay_fold(records, start, heads, turns, extra, straight, gap, [port], finish, defer=compact)
         if isinstance(got, int):
             return None
         here, segments, done = got
         return cross(finish) - cross(here), along(finish) - along(here), segments, done
 
+    # The line turns only at a two-pad part on the line, never at a tap or at a part with more pads, whose other pins would sit
+    # in the way of a line arriving from the side.
+    corners = {i for i, r in enumerate(records) if r["in"] != r["out"] and len(list(r["main"].Pads())) == 2}
     sides = [side] if side in (1, -1) else [-1, 1]
     best = None
-    for _score, turns in choices[:FOLD_TRIES]:
-        for sign in sides:
-            extra = {}
-            for _ in range(6):
-                got = attempt(turns, sign, extra)
-                if got is None:
-                    break
-                miss, left, segments, done = got
-                if abs(miss) < 0.01:
-                    # The last hop runs straight into the return port, and its part mustn't touch the port.
-                    if left >= 0.3 and not _hit(records[-1]["main"], [port], gap):
-                        length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in segments)
-                        score = (*(judge(done) if judge else (0, 0.0)), round(length, 2))
-                        if best is None or score < best[0]:
-                            best = (score, turns, sign, dict(extra))
-                    break
-                # Lengthen the across leg that falls short: the first if the row comes back past the port's line, else the second.
-                # The hop that grows is a straight one inside that leg, into a part on the line, so that it stays straight and the
-                # line grows with it; a leg with no such hop can't be evened.
-                a, b = (turns[0], turns[1]) if miss * sign > 0 else (turns[2], turns[3])
-                grow = next((k for k in range(a + 1, b) if not records[k].get("beside")), None)
-                if grow is None:
-                    break
-                extra[grow] = extra.get(grow, 0.0) + abs(miss)
+    # Each record's hop from the line point before it, the last part's exit, passing over taps set beside the line; and each
+    # part's place along the row laid with those hops, to rank the turn choices. The hops are tried as short as the parts and
+    # their taps allow (`_fold_hops`), with each tap hung as its part is placed, and then as the straight row has them, each tap
+    # holding its own room until the row is down (`_lay_fold`): of all the folds that fit, either way, the best wins.
+    for compact in (True, False):
+        straight, s_in, s_out = _fold_hops(records, start, travel, gap, [port], compact)
+
+        def leg(a, b, s_in=s_in, s_out=s_out):     # the row's length from the hop into part a to the hop into part b
+            return (s_in[b] if b < n else s_out[-1]) - (s_out[a - 1] if a > 0 else along(start))
+
+        choices = []
+        for t1 in range(0, n):
+            for t2 in range(t1 + 1, n):
+                for t3 in range(t2 + 1, n):
+                    for t4 in range(t3 + 1, n):
+                        if not corners.issuperset((t1, t2, t3, t4)):
+                            continue
+                        flat = leg(0, t1) + leg(t2, t3) + leg(t4, n)
+                        if flat > room:
+                            continue
+                        choices.append((abs(leg(t1, t2) - leg(t3, t4)) + flat / room, (t1, t2, t3, t4)))
+        choices.sort()
+        for _score, turns in choices[:FOLD_TRIES]:
+            for sign in sides:
+                extra = {}
+                for _ in range(6):
+                    got = attempt(turns, sign, extra, straight, compact)
+                    if got is None:
+                        break
+                    miss, left, segments, done = got
+                    if abs(miss) < 0.01:
+                        # The last hop runs straight into the return port, and its part mustn't touch the port.
+                        if left >= 0.3 and not _hit(records[-1]["main"], [port], gap):
+                            length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in segments)
+                            score = (*(judge(done) if judge else (0, 0.0)), round(length, 2))
+                            if best is None or score < best[0]:
+                                best = (score, turns, sign, dict(extra), straight, compact)
+                        break
+                    # Lengthen the across leg that falls short: the first if the row comes back past the port's line, else the
+                    # second. The hop that grows is a straight one inside that leg, into a part on the line, so that it stays
+                    # straight and the line grows with it; a leg with no such hop can't be evened.
+                    a, b = (turns[0], turns[1]) if miss * sign > 0 else (turns[2], turns[3])
+                    grow = next((k for k in range(a + 1, b) if not records[k].get("beside")), None)
+                    if grow is None:
+                        break
+                    extra[grow] = extra.get(grow, 0.0) + abs(miss)
     if best is None:
         restore()
         return None
     # The best fold, placed again.
-    return attempt(best[1], best[2], best[3])[2]
+    return attempt(*best[1:])[2]
 
 
 FOLD_LEGS = 6            # the most legs along the row an outline fold tries
@@ -1002,13 +1216,8 @@ def _fold_into(first, start, records, travel, axis, room, gap, judge=None):
     across = (-travel[1], travel[0]) if travel[1] else (0.0, 1.0)
     along = lambda p: p[0] * travel[0] + p[1] * travel[1]
     saved = [[(fp, fp.GetPosition(), fp.GetOrientationDegrees()) for fp in r["units"]] for r in records]
-    straight, last = [], start
-    for r in records:
-        straight.append(along(r["in"]) - along(last))
-        if not r.get("beside"):
-            last = r["out"]
-    s_in = [along(r["in"]) for r in records]
-    s_out = [along(r["out"]) for r in records]
+    # The straight row's own hops, each tap holding its room as there: an outline fold has no gap to save length in.
+    straight, s_in, s_out = _fold_hops(records, start, travel, gap, [first], compact=False)
 
     def leg(a, b):
         return (s_in[b] if b < n else s_out[-1]) - (s_out[a - 1] if a > 0 else along(start))
@@ -1051,7 +1260,7 @@ def _fold_into(first, start, records, travel, axis, room, gap, judge=None):
         extra = {}
         for _ in range(FOLD_GROWS):
             restore()
-            got = _lay_fold(records, start, heads, turns, extra, straight, gap, [first], None, FOLD_CAP_MM)
+            got = _lay_fold(records, start, heads, turns, extra, straight, gap, [first], None, FOLD_CAP_MM, defer=False)
             if not isinstance(got, int):
                 return got
             # The leg the stuck part is on: on a leg across, nothing is left to move; on a later leg along, the hop into its
