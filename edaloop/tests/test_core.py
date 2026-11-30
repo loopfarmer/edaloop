@@ -1965,6 +1965,72 @@ def test_describe_blocks_rf_at_a_ferrite_bead_but_not_at_a_thermistor():
     assert not describe._blocks_rf("RT1", {"value": "NTC"}, {"1": "A", "2": "B"})
 
 
+def test_describe_passes_rf_through_a_bridges_resistors_and_an_attenuator_chip_but_not_a_bias_resistor():
+    from edaloop import describe
+    for value, ohm in (("49.9R", 49.9), ("49R9", 49.9), ("4k7", 4700), ("1 k", 1000), ("10 ohm", 10), ("0R", 0), ("10k 1%", 10000), ("22", 22)):
+        assert describe.resistance_ohm(value) == pytest.approx(ohm), value
+    assert describe.resistance_ohm("PAT0816-C-3DB-T5") is None and describe.resistance_ohm("DNP") is None
+    assert not describe._blocks_rf("R72", {"value": "49.9R"}, {"1": "PORT", "2": "BRIDGE"})
+    assert describe._blocks_rf("R9", {"value": "1k"}, {"1": "OUT", "2": "BIAS"})
+    assert describe._blocks_rf("R5", {"value": "49.9R"}, {"1": "PORT", "2": "GND"})       # a termination
+    # A chip attenuator drawn with an R reference: in, out and ground, and a part number for a value.
+    assert not describe._blocks_rf("R40", {"value": "PAT0816-C-3DB-T5"}, {"1": "A", "2": "B", "3": "GND"})
+    assert not describe._blocks_rf("R41", {"value": "6dB pad"}, {"1": "A", "2": "B"})
+    assert describe._blocks_rf("R42", {"value": "DNP"}, {"1": "A", "2": "B"})
+    # A VNA's port: the source reaches J1 through a 3 dB pad and one arm of a resistive bridge, so J1 and J2 join through the source switch.
+    parts = {r: {"value": v} for r, v in {"J1": "SMA", "C1": "100pF", "R1": "49.9R", "R2": "PAT0816-C-3DB-T5", "U1": "SPDT switch",
+                                          "R3": "PAT0816-C-3DB-T5", "R4": "49.9R", "C2": "100pF", "J2": "SMA"}.items()}
+    nets = {"P1": ["J1.1", "C1.1"], "A": ["C1.2", "R1.1"], "B": ["R1.2", "R2.1"], "S1": ["R2.2", "U1.1"], "S2": ["U1.2", "R3.2"],
+            "C": ["R3.1", "R4.2"], "D": ["R4.1", "C2.2"], "P2": ["C2.1", "J2.1"], "GND": ["J1.2", "J2.2", "R2.3", "R3.3", "U1.3"]}
+    assert _chain_ends(describe.find_chains(parts, nets)) == [("J1", "J2")]
+
+
+def _vna_receivers(roles: bool):
+    """Two receivers: J1 into mixer U1's RF input and J2 into mixer U3's, with one synthesiser U2 driving both mixers' LO ports
+    from its two outputs. With `roles`, the symbols say which pins are inputs and which outputs."""
+    parts = {r: {"value": v} for r, v in {"J1": "SMA", "C1": "100pF", "U1": "ADL5801", "C2": "100pF", "U2": "MAX2871", "C3": "100pF",
+                                          "U3": "ADL5801", "C4": "100pF", "J2": "SMA"}.items()}
+    nets = {"P1": ["J1.1", "C1.1"], "RF1": ["C1.2", "U1.15"], "LO1": ["U1.3", "C2.2"], "LOA": ["C2.1", "U2.12"], "LOB": ["U2.14", "C3.1"],
+            "LO2": ["C3.2", "U3.3"], "RF2": ["U3.15", "C4.2"], "P2": ["C4.1", "J2.1"],
+            "GND": ["J1.2", "J2.2", "U1.25", "U2.33", "U3.25"]}
+    if roles:
+        from edaloop.describe import PIN_ROLES, pin_role
+        for mixer in ("U1", "U3"):
+            parts[mixer][PIN_ROLES] = {"15": pin_role("IN+", "bidirectional"), "3": pin_role("LO+", "bidirectional")}
+        parts["U2"][PIN_ROLES] = {"12": pin_role("RFOUTA_P", "bidirectional"), "14": pin_role("RFOUTB_P", "bidirectional")}
+    return parts, nets
+
+
+def test_describe_doesnt_run_a_path_between_a_mixers_two_inputs_or_a_synthesisers_two_outputs():
+    from edaloop import describe
+    assert [describe.pin_role(n, t) for n, t in (("IN+", "bidirectional"), ("LO-", None), ("RFIN", "passive"), ("RFOUTB_P", "bidirectional"),
+                                                  ("OUT-", None), ("RF1", "bidirectional"), ("RF_COM", "bidirectional"), ("X", "input"),
+                                                  ("X", "output"), ("REF_IN", None))] == ["in", "in", "in", "out", "out", None, None, "in", "out", "in"]
+    # With nothing said of the pins, J1 reaches J2 from one mixer's RF input out of its LO port, through the synthesiser and back.
+    parts, nets = _vna_receivers(False)
+    assert _chain_ends(describe.find_chains(parts, nets)) == [("J1", "J2")]
+    # Said, each receiver ends at its own mixer.
+    parts, nets = _vna_receivers(True)
+    notes: list = []
+    assert sorted(_chain_ends(describe.find_chains(parts, nets, notes=notes))) == [("J1", "U1"), ("J2", "U3")]
+    assert "each path ends at the radio it reaches" in notes[-1]
+
+
+def test_describe_reads_pin_roles_from_a_netlist_and_keeps_them_out_of_the_description(tmp_path):
+    from edaloop import describe
+    path = tmp_path / "n.xml"
+    path.write_text('<export><components><comp ref="U1"><value>MIX</value><footprint>L:U1</footprint></comp>'
+                    '<comp ref="J1"><value>SMA</value><footprint>L:J1</footprint></comp><comp ref="J2"><value>SMA</value><footprint>L:J2</footprint></comp>'
+                    '</components><nets><net name="A"><node ref="J1" pin="1"/><node ref="U1" pin="1" pinfunction="RF_IN" pintype="passive"/></net>'
+                    '<net name="B"><node ref="U1" pin="2" pinfunction="LO" pintype="passive"/><node ref="J2" pin="1"/></net>'
+                    '<net name="GND"><node ref="J1" pin="2"/><node ref="J2" pin="2"/><node ref="U1" pin="3" pintype="power_in"/></net></nets></export>')
+    parts, _ = describe.read_netlist(path)
+    assert parts["U1"][describe.PIN_ROLES] == {"1": "in", "2": "in"} and describe.PIN_ROLES not in parts["J1"]
+    d = describe.describe(path, "x", [1, 2])
+    assert [c[1:] for c in d["chain"]] in ([["J1.1", "U1.1"]], [["J2.1", "U1.2"]])
+    assert not any(describe.PIN_ROLES in p for p in d["parts"].values())
+
+
 def test_describe_follows_a_path_between_two_ports_of_one_footprint(tmp_path):
     from edaloop import describe
     # An in-line amplifier: one footprint holds the plug at one end and the jack at the other, so its two signal pins are both RF ports.
@@ -4638,6 +4704,37 @@ def test_known_drc_sets_footprint_copper_apart_and_reports_approvals(tmp_path, m
     assert drc["text"].startswith("1 rule errors") and "hole_clearance" in drc["text"] and "1 more from footprint copper" in drc["text"]
     assert "approves 16 DRC errors" in drc["text"]
     assert "Warnings: {}" in drc["text"]     # both findings are errors, so neither is counted as a warning
+
+
+def test_drc_marks_what_the_kicad_project_excludes_but_never_waives_it(tmp_path, monkeypatch):
+    from edaloop import evaluate
+
+    p = make(tmp_path)
+    # The designer excluded a hole clearance inside a USB connector's own footprint. A later KiCad puts the marker elsewhere, so it no
+    # longer applies the exclusion, but the items are the same two. Another error, on items nobody excluded, stays as it is.
+    (tmp_path / "b.kicad_pro").write_text(json.dumps({"board": {"design_settings": {"drc_exclusions": [
+        ["hole_clearance|154450000|49505000|b42565bd|ff04c100", ""], "copper_edge_clearance|1|2|aaaa|00000000-0000-0000-0000-000000000000"]}}}))
+    hole = {"type": "hole_clearance", "severity": "error", "description": "Hole clearance violation",
+            "items": [{"description": "Pad B12 [GND] of J4 on F.Cu", "uuid": "ff04c100"}, {"description": "NPTH pad of J4", "uuid": "b42565bd"}]}
+    edge = {"type": "copper_edge_clearance", "severity": "error", "excluded": True, "description": "Board edge clearance violation",
+            "items": [{"description": "Segment on Edge.Cuts", "uuid": "aaaa"}]}
+    zones = {"type": "zones_intersect", "severity": "error", "description": "Copper zones intersect",
+             "items": [{"description": "Zone [+6V] on In4.Cu", "uuid": "z1"}, {"description": "Zone [+6V] on In4.Cu", "uuid": "z2"}]}
+    _fake_drc(monkeypatch, [hole, edge, zones])
+    ev = checks.run_check(p, "drc")
+    assert ev.status == "fail" and ev.metrics["excluded_in_project"] == 2 and ev.metrics["exclusions_kicad_missed"] == 1
+    marked = [f for f in ev.findings if f["message"].endswith(checks.PROJECT_EXCLUDED)]
+    assert sorted(f["id"] for f in marked) == ["drc:copper_edge_clearance", "drc:hole_clearance"]
+    assert all(f["severity"] == "error" and not f["waived_by"] for f in ev.findings)
+    assert checks.project_drc_exclusions(tmp_path / "b.kicad_pro") == {("hole_clearance", frozenset({"b42565bd", "ff04c100"})),
+                                                                       ("copper_edge_clearance", frozenset({"aaaa"}))}
+    assert checks.project_drc_exclusions(tmp_path / "missing.kicad_pro") == set()
+    drc = next(r for r in evaluate.checks_score({}, tmp_path, None) if r["item"] == "known.drc")
+    assert drc["result"] == "gap" and drc["text"].startswith("1 rule errors") and "zones_intersect" in drc["text"]
+    assert "2 more the released project excludes in KiCad" in drc["text"] and "1 of them matched by their items" in drc["text"]
+    _fake_drc(monkeypatch, [hole, edge])
+    drc = next(r for r in evaluate.checks_score({}, tmp_path, None) if r["item"] == "known.drc")
+    assert drc["result"] == "pass" and drc["text"].startswith("0 rule errors")
 
 
 def test_known_opens_sets_apart_only_pads_under_their_own_footprint_copper(tmp_path, monkeypatch):

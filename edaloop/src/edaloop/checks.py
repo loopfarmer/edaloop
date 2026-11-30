@@ -210,7 +210,27 @@ def stand_in_footprints(board_path: Path) -> list[dict]:
     return sorted(out, key=lambda x: x["ref"])
 
 
-@check("drc", "verify", tools=("kicad_cli",))
+PROJECT_EXCLUDED = " (excluded in the KiCad project, with no name or reason, so not waived)"
+
+
+def project_drc_exclusions(path: Path) -> set[tuple[str, frozenset]]:
+    """The DRC violations a .kicad_pro excludes, as (type, the uuids of the items it names). KiCad keys each "type|x|y|uuid|uuid", with
+    the marker's position in nm and a zero uuid for a missing second item. A project that can't be read excludes nothing."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return set()
+    rows = ((data.get("board") or {}).get("design_settings") or {}).get("drc_exclusions") or []
+    out = set()
+    for row in rows:
+        key = row[0] if isinstance(row, list) and row else row
+        parts = str(key).split("|")
+        if len(parts) >= 4:
+            out.add((parts[0], frozenset(u for u in parts[3:] if u.strip("0-"))))
+    return out
+
+
+@check("drc", "verify", version=2, tools=("kicad_cli",))
 def drc(p: Project) -> Outcome:
     """KiCad DRC. kicad-cli is the only DRC authority: circuitRF's import carries no rules."""
     out = p.work / "drc.json"
@@ -234,11 +254,21 @@ def drc(p: Project) -> Outcome:
         if d is None or len(this["violations"]) > len(d["violations"]):
             d = this                # the worst run is the evidence
     findings = []
+    excluded = project_drc_exclusions(p.project_file)
+    in_project = missed = 0
     for v in d["violations"]:
         # Every item, not just the first: which side is on no net, or is a hole, decides what the violation means.
         where = " and ".join(i.get("description", "")[:70] for i in v.get("items", []))
         sev = "error" if v["severity"] == "error" else "warning"
-        findings.append(Finding(f"drc:{v['type']}", f"{v['description']} - {where}"[:240], sev))
+        message = f"{v['description']} - {where}"
+        # The KiCad project excludes it. kicad-cli applies an exclusion only where its marker still sits, and a KiCad that places the
+        # marker elsewhere misses it, so it's also matched by the items it names. Either way it has no name and no reason, so it stands.
+        mine = (v["type"], frozenset(i["uuid"] for i in v.get("items", []) if i.get("uuid"))) in excluded
+        if v.get("excluded") or mine:
+            in_project += 1
+            missed += not v.get("excluded")
+            message = message[:240 - len(PROJECT_EXCLUDED)] + PROJECT_EXCLUDED
+        findings.append(Finding(f"drc:{v['type']}", message[:240], sev))
     open_nets = collections.Counter()
     for v in d["unconnected_items"]:
         names = [m[1] for m in (re.search(r"\[([^\]]+)\]", i.get("description", "")) for i in v.get("items", [])) if m]
@@ -259,7 +289,8 @@ def drc(p: Project) -> Outcome:
                                    f"couldn't refill the zones. The {len(d['unconnected_items'])} unconnected item(s) may only be pours left empty: "
                                    "close the outline first"))
     metrics = {"runs": counts_seen, "violations": len(d["violations"]), "unconnected": len(d["unconnected_items"]),
-               "parity": len(d["schematic_parity"]), "by_type": dict(counts), "open_nets": dict(open_nets.most_common()), "refill_blocked": refill_blocked}
+               "parity": len(d["schematic_parity"]), "by_type": dict(counts), "open_nets": dict(open_nets.most_common()), "refill_blocked": refill_blocked,
+               "excluded_in_project": in_project, "exclusions_kicad_missed": missed}
     # kicad-cli also reads the board's custom rules file when there is one, so its bytes, or that there's none, are part of the evidence.
     rules_file = p.board.with_suffix(".kicad_dru")
     return Outcome({**_files(p, p.board, p.project_file, rules_file, p.schematic), "drc_config": _config(p, "drc_config")}, metrics, findings,
