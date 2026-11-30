@@ -1245,8 +1245,9 @@ def test_a_part_with_its_rf_pads_on_one_side_sends_its_output_out_sideways(tmp_p
     boardgen.build(tmp_path / "s.yaml", tmp_path / "b", [])
     pads = {str(p).split("@")[0]: p for p in GeometryBoard(str(tmp_path / "b" / "side_exit.kicad_pcb")).pads}
     xy = {k: tuple(float(v) for v in str(p).split("@(")[1].rstrip(")").split(",")) for k, p in pads.items()}
-    # C2's input sits straight out from pin 8, across the row, not past pins 9 and 10 along it.
-    assert abs(xy["C2.1"][0] - xy["U1.8"][0]) < 0.5 and abs(xy["C2.1"][1] - xy["U1.8"][1]) > 1.0
+    # C2's input sits straight out from pin 8, across the row, not past pins 9 and 10 along it, and level with it along the row,
+    # so the hop is on its pads' axis: started 0.3 mm on, as after any other part, operacake's U2 to C9 hop had to bend.
+    assert abs(xy["C2.1"][0] - xy["U1.8"][0]) < 0.01 and abs(xy["C2.1"][1] - xy["U1.8"][1]) > 1.0
     assert xy["C2.1"][0] < xy["U1.10"][0]
     c = checks.placement_critique(Project(tmp_path / "b"))
     assert c.metrics["rf_hops_over"] == 0, c.findings
@@ -2279,6 +2280,30 @@ def test_pad_on_no_net_is_visible(tmp_path):
     names = {x["name"]: x["net"] for x in Board(f).all_pads()}
     assert names["U1.7"] == ""
     assert sorted(n for n, net in names.items() if not net and not n.endswith(".")) == ["U1.7"]
+
+
+def test_a_pad_at_an_odd_angle_reads_as_the_box_round_it(tmp_path):
+    """lna915's SAW filter sits at 69.9 degrees in its rebuild. Its 0.25 x 0.4 mm pads read as 0.4 mm squares, 0.03 mm short of
+    their turned corners, and the router laid its RF line 0.107 mm from pad 5 under a 0.126 mm rule. The box round the turned
+    pad holds every corner; a circle keeps its own size, and a quarter turn swaps the sides."""
+    f = tmp_path / "b.kicad_pcb"
+    f.write_text("""(kicad_pcb (version 20241229)
+ (footprint "x" (at 0 0 69.9) (property "Reference" "U4")
+  (pad "5" smd rect (at 0 0 69.9) (size 0.25 0.4) (layers "F.Cu") (net "GND"))
+  (pad "6" smd circle (at 1 0 69.9) (size 0.4 0.4) (layers "F.Cu"))
+  (pad "7" smd rect (at 2 0 90) (size 0.25 0.4) (layers "F.Cu"))
+  (pad "8" smd rect (at 3 0 180) (size 0.25 0.4) (layers "F.Cu"))))
+""")
+    pads = {x["name"]: x for x in Board(f).all_pads()}
+    c, s = math.cos(math.radians(69.9)), math.sin(math.radians(69.9))
+    for corner in ((0.125, 0.2), (0.125, -0.2), (-0.125, 0.2), (-0.125, -0.2)):
+        # Each corner of pad 5, turned, falls inside its box.
+        x, y = corner[0] * c + corner[1] * s, -corner[0] * s + corner[1] * c
+        assert abs(x) <= pads["U4.5"]["hw"] + 1e-9 and abs(y) <= pads["U4.5"]["hh"] + 1e-9
+    assert pads["U4.5"]["hw"] == pytest.approx((0.25 * c + 0.4 * s) / 2) and pads["U4.5"]["hw"] > 0.2
+    assert (pads["U4.6"]["hw"], pads["U4.6"]["hh"]) == (0.2, 0.2)
+    assert (pads["U4.7"]["hw"], pads["U4.7"]["hh"]) == (0.2, 0.125)
+    assert (pads["U4.8"]["hw"], pads["U4.8"]["hh"]) == (0.125, 0.2)
 
 
 def test_describe_leaves_out_footprints_that_share_a_reference(tmp_path):

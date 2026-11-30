@@ -641,6 +641,7 @@ def _solve_row(fps, layout, trace=None, laid=None):
     gap, step = layout.get("gap_mm", 0.1), 0.05
     placed, inline, previous = [], [], None
     groups = layout.get("attach") or {}
+    sideways = False
     # How far a fold keeps other pads from its line's centre: half the line and the critic's clearance.
     hops = layout.get("hops")
     band = float(hops["width"]) / 2 + HOP_CLEARANCE_MM if hops else 0.0
@@ -690,7 +691,10 @@ def _solve_row(fps, layout, trace=None, laid=None):
                 _pose(fp, start, line - (py - line), rot)
             group = []
         else:
-            s = previous + 0.3
+            # Past a part that sends its output out sideways, the next part's input sits straight out from that exit pad, level
+            # with it along the row, unless the courtyards need it further on: 0.3 mm on, the hop out of operacake's U2 pin 8 was
+            # off its pads' axis by that much.
+            s = previous + (0.0 if sideways else 0.3)
             while True:
                 at = point(s)
                 _at_pad(fp, rot, entry, at[0] + ox, at[1] + oy)
@@ -721,6 +725,7 @@ def _solve_row(fps, layout, trace=None, laid=None):
         # the tap, and goes past the tap only if their courtyards would touch.
         if not (previous is not None and (ox, oy) != (0.0, 0.0)):
             previous = _pad_xy(fp, leave)[axis] if leave else None
+            sideways = len(row) > 5 and bool(row[5])
         last_ref, last_pad = ref, leave
     if laid is not None and back is None:
         laid.extend(records)
