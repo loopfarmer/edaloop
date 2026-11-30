@@ -3131,6 +3131,36 @@ def test_impedance_section_names_the_pad_it_sits_on(tmp_path, monkeypatch):
     assert checks._pad_land(p, "OUT", 20000, -30115.7) == ""
 
 
+def test_impedance_section_from_a_long_pads_edge_is_on_that_pad(tmp_path, monkeypatch):
+    """operacake: circuitRF put a 15.9 ohm section 'from (65210, -149125) um', the far edge of PA1's 4.19 mm edge-launch
+    pad, 2.095 mm from its centre. That's the pad, and the finding must say so."""
+    class Fake:
+        def __init__(self, path):
+            pass
+
+        def all_pads(self):
+            return [{"name": "C5.2", "net": "RF", "x": 66.9666, "y": 149.125, "hw": 0.254, "hh": 0.2794},
+                    {"name": "PA1.1", "net": "RF", "x": 63.115, "y": 149.125, "hw": 2.095, "hh": 0.89}]
+
+    monkeypatch.setattr(checks, "Board", Fake)
+    p = make(tmp_path)
+    assert checks._pad_land(p, "RF", 65210, -149125) == ", on the land of PA1.1"
+    # Off the pad's end by more than rounding, and more than 1 mm from any centre: on no pad.
+    assert checks._pad_land(p, "RF", 65400, -149125) == ""
+
+
+def test_solver_refusal_is_said_first_not_cut_off_mid_word():
+    """operacake's em_hops: the summary showed 'rder elements (EMerge.ElementOrder: 1), which move...', the start of the
+    log's last 800 characters, and the reason the solver wrote nothing was cut off the end."""
+    log = ("[0] Meshing (EMerge)\n" + "x" * 2000 + "\nwarning: python reached 9.7 GB\nRefused: EMerge was stopped while solving: it "
+           "reached 10.8 GB, this machine's memory limit for a solver (10.8 GB). Nothing was written. The problem is larger than this machine "
+           "can solve without swapping; in order of effect: first-order elements\n")
+    lead = checks._solver_refusal(log)
+    assert lead.startswith("Refused: EMerge was stopped while solving: it reached 10.8 GB") and "Nothing was written" in lead
+    assert lead.endswith("Log: ")
+    assert checks._solver_refusal("[0] Meshing\nTraceback: boom\n") == ""
+
+
 def test_released_kicad_file_is_read_before_any_upgrade(tmp_path):
     from edaloop import evaluate
 
@@ -3966,6 +3996,40 @@ def test_a_part_with_its_rf_pads_on_opposite_corners_sits_square_with_each_pad_f
     assert ranked == [90.0, 0.0, 0.0, 0.0]
     # A part with no square rotation that faces both pads along the row keeps its pad-to-pad turn.
     assert ops._square_rot(fps["U1"], "1", "4", (1.0, 0.0), {**nets, "4": "IN"}, 9.0, 49.6) == 49.6
+
+
+def _sky13322(ref="U3"):
+    """operacake's SKY13322-375LF land, as its imported footprint has it: pins 1-5 down the left, 6-10 up the right, 0.5 mm
+    pitch, 0.8 by 0.25 mm pads, and a ground paddle with its vias."""
+    pads = {str(n): (-1.0, -1.0 + 0.5 * (n - 1), 0.8, 0.25) for n in range(1, 6)}
+    pads.update({str(n): (1.0, 1.0 - 0.5 * (n - 6), 0.8, 0.25) for n in range(6, 11)})
+    return _FakeLandPattern(ref, [(n, x, y, w, h) for n, (x, y, w, h) in pads.items()] + [("0", 0.0, 0.0, 0.76, 2.4)]
+                            + [("0", 0.0, y, 0.4572, 0.4572) for y in (-0.9, -0.3, 0.3, 0.9)])
+
+
+def test_a_part_whose_pad_to_pad_turn_runs_the_line_over_its_own_pin_is_set_square_even_when_the_row_fits(monkeypatch):
+    """operacake's U3 takes RF in on pin 8, mid-side, and out on pin 1, at the far corner of the other side. Aimed pad to pad it
+    turned -153.4 degrees, and the line into pin 8 ran over pin 7 (/U3V3): the RF class route shorted there, and the rebuild
+    stopped. Set square, both pads face along the row and the line jogs 1 mm across it instead."""
+    ops = _fake_placement(monkeypatch)
+    chip = {"1": (-0.5, 0.0, 0.6, 0.6), "2": (0.5, 0.0, 0.6, 0.6)}
+    fps = {"A": _FakePart("A", dict(chip)), "U3": _sky13322(), "B": _FakePart("B", dict(chip))}
+    u3 = {"8": "IN", "1": "OUT", "7": "V3", "9": "V4", "6": "P6", "10": "P10", "2": "V2", "3": "NC", "4": "V1", "5": "P5", "0": "GND"}
+    pins = {"A": {"1": "X", "2": "IN"}, "U3": u3, "B": {"1": "OUT", "2": "Y"}}
+    nets = {"IN": ["A.2", "U3.8"], "OUT": ["U3.1", "B.1"], "X": ["A.1"], "Y": ["B.2"]}
+    spec = {"layout": {"axis": "x", "line": 10.0, "start": 2.0}, "pins": pins, "nets": nets,
+            "chain": [["IN", "A.2", "U3.8"], ["OUT", "U3.1", "B.1"]],
+            "parts": {r: {"value": ""} for r in fps}, "outline": None, "rf_line_width_mm": 0.327, "rf_layout": {}}
+    aimed = ops._rot_for(fps["U3"], "8", "1", (1.0, 0.0))
+    assert not ops._is_square(aimed)
+    half = 0.327 / 2 + ops.EXIT_CLEARANCE_MM
+    assert not ops._exit_clear(fps["U3"], aimed, "8", (-1.0, 0.0), u3, half)
+    rot = {w[0]: w[1] for w in ops._derive_layout(fps, spec)[0][0]}["U3"]
+    assert ops._is_square(rot)
+    assert ops._aimed_clear(fps["U3"], rot, "8", "1", (1.0, 0.0), u3, half)
+    walk = ops._derive_layout(fps, spec)[0][0]
+    lines = ops._row_lines(fps, walk, {}, 10.0, "x")
+    assert abs(lines[-1] - lines[0]) == pytest.approx(1.0)
 
 
 def test_a_part_already_aimed_square_keeps_its_derived_rotation(monkeypatch):

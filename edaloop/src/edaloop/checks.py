@@ -549,15 +549,29 @@ def _unread_net_2d(p: Project, net: str, target: float, f_hz: float, eps: float)
             "rl_db": round(section_rl_db(z, length_um, f_hz, eps, target), 1)}
 
 
+PAD_LAND_EDGE_MM = 0.05     # how far outside a pad's box a section's start may sit and still be on that pad: rounding in circuitRF's um
+
+
 def _pad_land(p: Project, net: str, x_um: float, y_um: float, within_mm: float = 1.0) -> str:
-    """Which pad a low section sits on, when it's one. circuitRF reports y upward, and KiCad downward."""
+    """Which pad a low section sits on, when it's one. circuitRF reports y upward, and KiCad downward.
+
+    circuitRF gives the point a section starts from, which on a long pad, such as an edge-launch SMA's 4.19 mm centre pad, is
+    the pad's far edge, 2 mm from its centre. So a point on or at the edge of a pad's box is on that pad, as well as one near
+    its centre."""
     x, y = x_um / 1000, -y_um / 1000
-    near = [(math.hypot(q["x"] - x, q["y"] - y), q["name"]) for q in Board(p.board).all_pads() if q["net"] == net]
-    near = [n for n in near if n[0] <= within_mm]
-    return f", on the land of {min(near)[1]}" if near else ""
+    near = []
+    for q in Board(p.board).all_pads():
+        if q["net"] != net:
+            continue
+        centre = math.hypot(q["x"] - x, q["y"] - y)
+        edge = (math.hypot(max(abs(q["x"] - x) - q["hw"], 0.0), max(abs(q["y"] - y) - q["hh"], 0.0))
+                if "hw" in q and "hh" in q else centre)
+        if centre <= within_mm or edge <= PAD_LAND_EDGE_MM:
+            near.append((edge, centre, q["name"]))
+    return f", on the land of {min(near)[2]}" if near else ""
 
 
-@check("impedance", "verify", version=2, tools=("circuitrf",))
+@check("impedance", "verify", version=3, tools=("circuitrf",))
 def impedance(p: Project) -> Outcome:
     """circuitRF cross-section Z0 on the real copper; each local dip is priced as return loss at the top of band."""
     cfg = p.section("rf")
@@ -1030,6 +1044,16 @@ def _coupon_cache_dir(cfg: dict, board: Board) -> Path:
     return base / _digest([geometry, board.stackup_digest()])[:16]
 
 
+def _solver_refusal(text: str) -> str:
+    """circuitRF's own reason for writing nothing, its last `Refused:` line, said first. The log's tail, which follows, starts
+    wherever 800 characters back falls, often mid-word, and a summary cut short keeps only its start."""
+    line = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip().startswith("Refused:")), "")
+    if not line:
+        return ""
+    head = ". ".join(line.split(". ")[:2]).rstrip(".")
+    return f"{head[:300]}. Log: "
+
+
 def _em_run(p: Project, cfg: dict, ws: Path, label: str, layout: str, s: dict, cache_dir: Path | None = None) -> tuple[Path, float | None]:
     """One solver setup. A finished result (local or cached globally for identical coupons) is reused."""
     tp = toolchain.paths()
@@ -1059,7 +1083,7 @@ def _em_run(p: Project, cfg: dict, ws: Path, label: str, layout: str, s: dict, c
         text = r.stdout + r.stderr
         # Said first, since the tail of the log is mid-solve and doesn't say why it stopped. Code 137 is SIGKILL, most often the kernel out of memory.
         why = "the solver was killed by the system (code 137), most likely out of memory. " if r.returncode == 137 or "exited with code 137" in text else ""
-        raise RuntimeError(f"{label}: solver produced no result: {why}{text.strip()[-800:]}")
+        raise RuntimeError(f"{label}: solver produced no result: {why}{_solver_refusal(text)}{text.strip()[-800:]}")
     if cached is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp = cache_dir / f".{label}.{os.getpid()}.tmp"
