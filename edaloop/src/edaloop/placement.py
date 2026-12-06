@@ -44,7 +44,21 @@ DEFAULTS = {
     "max_utilisation": 1.0,         # RUDY demand over supply before a tile is reported
     "ground_nets": ["GND"],         # nets the pours connect; never routed as tracks
     "search_cap": None,             # optional max heap pops per A* search (None = uncapped)
-    "cost_weights": {"rf_excess_mm": 1.0, "escape": 5.0, "rf_crossing": 0.2, "limiter_crossing": 5.0, "overflow": 2.0},
+    "thermal_spacing_mm": 8.0,      # desired separation between hot dissipative parts
+    "thermal_min_w": 0.25,          # minimum wattage for thermal crowding checks
+    "decoupling_max_mm": 3.0,       # max distance from power decoupling cap to IC power pin
+    "cost_weights": {
+        "rf_excess_mm": 1.0,
+        "escape": 5.0,
+        "rf_crossing": 0.2,
+        "limiter_crossing": 5.0,
+        "overflow": 2.0,
+        "hsi_length_mm": 0.5,
+        "hsi_skew_mm": 3.0,
+        "power_ir_mm_a": 1.0,
+        "thermal_crowding": 2.0,
+        "decoupling_mm": 1.5,
+    },
 }
 
 
@@ -225,6 +239,8 @@ def _net_paths(board, net, rows, width, cfg, layer_pads, laid=()) -> dict:
         return {"net": net, "missing": missing[0]}
     own = board.net_pads(net)
     a0, z0 = rows[0]
+    if not own:
+        return {"net": net, "missing": f"{a0[0]}.{a0[1]} / {z0[0]}.{z0[1]}"}
     floor = board.floor(net, a0, z0)
     xs, ys = [p.x for p in own], [p.y for p in own]
     span = max(max(xs) - min(xs), max(ys) - min(ys))
@@ -448,6 +464,8 @@ def critique(board: Board, chains: list, width: float = 0.3, net_width: dict | N
         if len(reported) >= 10:
             break
 
+    mixed_metrics, mixed_findings, mixed_cost = _evaluate_mixed_terms(board, by_net, by_ref, ground, cfg, weights)
+    out.findings.extend(mixed_findings)
     ok = [h for h in out.hops if h.get("estimate") is not None]
     out.metrics = {
         "rf_hops": len(out.hops),
@@ -464,10 +482,551 @@ def critique(board: Board, chains: list, width: float = 0.3, net_width: dict | N
         "limiter_crossings": len(near_limiter),
         "peak_utilisation": round(float(util.max()), 2) if util.size else 0.0,
         "overflow": round(overflow, 2),
+        **mixed_metrics,
         "estimate": "geometry only: shortest paths on a grid, straight escapes, spanning trees and RUDY; no router ran",
     }
     out.cost = round(weights["rf_excess_mm"] * excess_total + weights["escape"] * escape_problems +
                      weights["rf_crossing"] * sum(crossings.values()) + weights["limiter_crossing"] * len(near_limiter) +
-                     weights["overflow"] * overflow, 3)
+                     weights["overflow"] * overflow + mixed_cost, 3)
     out.metrics["cost"] = out.cost
     return out
+
+
+def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[str], cfg: dict, weights: dict) -> tuple[dict, list[tuple], float]:
+    """Mixed-weighting physical & electrical placement guidelines (HSI, power IR, decoupling proximity, thermal crowding)."""
+    hsi_pairs = cfg.get("hsi_pairs") or []
+    power_rails = cfg.get("power_rails") or []
+    part_watts = cfg.get("part_watts") or {}
+    if not (hsi_pairs or power_rails or part_watts):
+        return {}, [], 0.0
+
+    findings: list[tuple] = []
+    hsi_len_total = 0.0
+    hsi_skew_excess = 0.0
+    for row in hsi_pairs:
+        pos_net, neg_net = str(row["pos"]), str(row["neg"])
+        name = str(row.get("name") or f"{pos_net}/{neg_net}")
+        p_pads = by_net.get(pos_net, [])
+        n_pads = by_net.get(neg_net, [])
+        if len(p_pads) < 2 or len(n_pads) < 2:
+            continue
+        p_len = sum(math.dist(a, b) for a, b in _mst_edges([(p.x, p.y) for p in p_pads]))
+        n_len = sum(math.dist(a, b) for a, b in _mst_edges([(p.x, p.y) for p in n_pads]))
+        hsi_len_total += 0.5 * (p_len + n_len)
+        max_skew = float(row.get("max_skew_mm", 0.5))
+        skew = abs(p_len - n_len)
+        excess = max(0.0, skew - max_skew)
+        hsi_skew_excess += excess
+        if excess > 1e-6:
+            findings.append((
+                f"placement:hsi:{name}:skew",
+                f"HSI pair {name} pad-to-pad length skew {skew:.2f} mm exceeds {max_skew:.2f} mm",
+                "warning",
+            ))
+
+    power_ir_mm_a = 0.0
+    decoupling_excess = 0.0
+    dec_max = float(cfg.get("decoupling_max_mm", 3.0))
+    seen_caps: set[str] = set()
+    for rail in power_rails:
+        r_net = str(rail.get("net") or "")
+        src_str = str(rail.get("source") or "")
+        s_ref, _, s_pin = src_str.partition(".")
+        src_pad = next((p for p in by_ref.get(s_ref, []) if p.num == s_pin), None)
+        if src_pad is not None:
+            for load_pin, amps in (rail.get("loads") or {}).items():
+                l_ref, _, l_num = str(load_pin).partition(".")
+                l_pad = next((p for p in by_ref.get(l_ref, []) if p.num == l_num), None)
+                if l_pad is not None:
+                    power_ir_mm_a += float(amps) * math.dist((src_pad.x, src_pad.y), (l_pad.x, l_pad.y))
+        ic_pwr_pads = [p for p in by_net.get(r_net, []) if len(by_ref.get(p.ref, [])) >= 4]
+        if ic_pwr_pads:
+            for p in by_net.get(r_net, []):
+                ref = p.ref
+                if ref in seen_caps or not ref.upper().startswith("C"):
+                    continue
+                own = by_ref.get(ref, [])
+                if len(own) == 2 and any(q.net in ground for q in own):
+                    seen_caps.add(ref)
+                    d_ic = min(math.dist((p.x, p.y), (ip.x, ip.y)) for ip in ic_pwr_pads)
+                    if d_ic > dec_max:
+                        decoupling_excess += d_ic - dec_max
+                        findings.append((
+                            f"placement:decoupling:{ref}",
+                            f"decoupling cap {ref} ({r_net}) sits {d_ic:.1f} mm from nearest IC power pin (limit {dec_max:.1f} mm)",
+                            "warning",
+                        ))
+
+    thermal_crowding = 0.0
+    t_min_w = float(cfg.get("thermal_min_w", 0.25))
+    t_space = float(cfg.get("thermal_spacing_mm", 8.0))
+    hot_parts = []
+    for ref, w in part_watts.items():
+        if float(w) >= t_min_w and by_ref.get(ref):
+            ps = by_ref[ref]
+            hot_parts.append((ref, float(w), (sum(q.x for q in ps) / len(ps), sum(q.y for q in ps) / len(ps))))
+    for i, (r1, w1, c1) in enumerate(hot_parts):
+        for r2, w2, c2 in hot_parts[i + 1:]:
+            d = math.dist(c1, c2)
+            if d < t_space:
+                thermal_crowding += w1 * w2 * ((1.0 - d / t_space) ** 2)
+                if d < t_space * 0.6:
+                    findings.append((
+                        f"placement:thermal:{r1}:{r2}",
+                        f"hot parts {r1} ({w1:g} W) and {r2} ({w2:g} W) are {d:.1f} mm apart (desired >= {t_space:.1f} mm)",
+                        "warning",
+                    ))
+
+    extra_cost = (
+        float(weights.get("hsi_length_mm", 0.5)) * hsi_len_total
+        + float(weights.get("hsi_skew_mm", 3.0)) * hsi_skew_excess
+        + float(weights.get("power_ir_mm_a", 1.0)) * power_ir_mm_a
+        + float(weights.get("thermal_crowding", 2.0)) * thermal_crowding
+        + float(weights.get("decoupling_mm", 1.5)) * decoupling_excess
+    )
+    extra_metrics = {
+        "hsi_length_mm": round(hsi_len_total, 2),
+        "hsi_skew_excess_mm": round(hsi_skew_excess, 2),
+        "power_ir_mm_a": round(power_ir_mm_a, 2),
+        "decoupling_excess_mm": round(decoupling_excess, 2),
+        "thermal_crowding": round(thermal_crowding, 3),
+    }
+    return extra_metrics, findings, extra_cost
+
+
+def _assemble_critique(
+    out: Critique,
+    hops_list: list[dict],
+    escape_items: list[tuple[str, list[tuple], int]],
+    crossings: dict[str, int],
+    near_limiter: dict[tuple[str, str], tuple[str, tuple[float, float]]],
+    demand: np.ndarray,
+    contrib: dict,
+    x0: float,
+    y0: float,
+    t: float,
+    route_layers: int,
+    max_over_pct: float,
+    cfg: dict,
+    weights: dict,
+    board: Board,
+    by_net: dict,
+    by_ref: dict,
+    ground: set[str],
+) -> Critique:
+    excess_total = 0.0
+    for hop in hops_list:
+        out.hops.append(hop)
+        net = hop["net"]
+        if hop.get("missing"):
+            out.findings.append((f"placement:rf:{net}:missing", f"{net}: pad {hop['missing']} not on the board", "error"))
+            continue
+        if hop.get("blocked"):
+            out.findings.append((f"placement:rf:{net}:blocked",
+                                 f"{net}: no path on {cfg['rf_layer']} between its pads, around the other pads and the shorter RF lines laid first "
+                                 f"(parts {', '.join(hop['parts'])})", "error"))
+            excess_total += 10 * hop["floor"]
+            continue
+        over = 100 * (hop["estimate"] / hop["floor"] - 1) if hop["floor"] > 0 else 0.0
+        hop["over_pct"] = round(over, 1)
+        excess = max(0.0, hop["estimate"] - hop["floor"] * (1 + max_over_pct / 100))
+        excess_total += excess
+        if over > max_over_pct:
+            why = "no pad is in the way, so the pads are off the straight line" if hop["bends"] == 0 else \
+                f"other pads are in the way: it bends {hop['bends']} time(s)"
+            out.findings.append((f"placement:rf:{net}:over_floor",
+                                 f"{net}: shortest path on {cfg['rf_layer']} is about {hop['estimate']:.2f} mm, {over:.0f}% over its "
+                                 f"floor of {hop['floor']:.2f} mm ({why}; parts {', '.join(hop['parts'])})", "error"))
+
+    escape_problems = 0
+    for _ref, esc_findings, esc_cnt in sorted(escape_items, key=lambda x: x[0]):
+        escape_problems += esc_cnt
+        out.findings.extend(esc_findings)
+
+    for (net, ref), (rf_net, at) in sorted(near_limiter.items()):
+        out.findings.append((f"placement:limiter:{ref}:{net}",
+                             f"{net} has to cross {rf_net} beside limiter {ref}, near ({at[0]:.1f}, {at[1]:.1f}): its copper will run "
+                             f"in the limiter's ground. Move {net}'s parts so it crosses away from {ref}", "warning"))
+
+    supply = route_layers / cfg["track_pitch_mm"]
+    util = demand / supply
+    hot = np.argwhere(util > cfg["max_utilisation"])
+    overflow = float(np.sum(np.maximum(util - cfg["max_utilisation"], 0.0)))
+    reported = []
+    for i, j in sorted(map(tuple, hot), key=lambda c: -util[c]):
+        if any(abs(i - a) <= 2 and abs(j - b) <= 2 for a, b in reported):
+            continue
+        reported.append((i, j))
+        top = ", ".join(n for _, n in sorted(contrib[(i, j)], reverse=True)[:4])
+        out.findings.append((f"placement:congestion:{i}:{j}",
+                             f"routing demand near ({x0 + (i + 0.5) * t:.1f}, {y0 + (j + 0.5) * t:.1f}) is {util[i, j]:.1f}x the "
+                             f"{route_layers}-layer supply (RUDY estimate; most from {top})", "warning"))
+        if len(reported) >= 10:
+            break
+
+    mixed_metrics, mixed_findings, mixed_cost = _evaluate_mixed_terms(board, by_net, by_ref, ground, cfg, weights)
+    out.findings.extend(mixed_findings)
+
+    ok = [h for h in out.hops if h.get("estimate") is not None]
+    out.metrics = {
+        "rf_hops": len(out.hops),
+        "rf_hops_over": sum(f[0].endswith(":over_floor") for f in out.findings),
+        "rf_hops_blocked": sum(f[0].endswith(":blocked") for f in out.findings),
+        "rf_parts_by_net": {h["net"]: h["parts"] for h in out.hops if any(f[0] in (f"placement:rf:{h['net']}:over_floor",
+                                                                                     f"placement:rf:{h['net']}:blocked") for f in out.findings)},
+        "rf_floor_mm": round(sum(h["floor"] for h in ok), 2),
+        "rf_estimate_mm": round(sum(h["estimate"] for h in ok), 2),
+        "rf_excess_mm": round(excess_total, 2),
+        "escape_problems": escape_problems,
+        "rf_crossings": sum(crossings.values()),
+        "rf_crossings_by_net": dict(sorted(crossings.items(), key=lambda kv: -kv[1])[:12]),
+        "limiter_crossings": len(near_limiter),
+        "peak_utilisation": round(float(util.max()), 2) if util.size else 0.0,
+        "overflow": round(overflow, 2),
+        **mixed_metrics,
+        "estimate": "geometry only: shortest paths on a grid, straight escapes, spanning trees and RUDY; no router ran",
+    }
+    base_cost = (weights["rf_excess_mm"] * excess_total + weights["escape"] * escape_problems +
+                 weights["rf_crossing"] * sum(crossings.values()) + weights["limiter_crossing"] * len(near_limiter) +
+                 weights["overflow"] * overflow + mixed_cost)
+    out.cost = round(base_cost, 3)
+    out.metrics["cost"] = out.cost
+    return out
+
+
+class CriticSession:
+    """Cached incremental placement critic for fast candidate move scoring.
+
+    Computes a full baseline once, then on speculative candidate evaluations only recomputes
+    RF hops whose search windows touch moved pads (or changed upstream RF copper), IC escapes for
+    moved parts or shared escape nets, and crossing/RUDY deltas for affected nets.
+    """
+
+    def __init__(
+        self,
+        board: Board,
+        chains: list,
+        width: float = 0.3,
+        net_width: dict | None = None,
+        *,
+        max_over_pct: float = 5.0,
+        parts: dict | None = None,
+        route_layers: int = 3,
+        cfg: dict | None = None,
+    ):
+        self.board = board
+        self.chains = chains
+        self.width = width
+        self.net_width = net_width or {}
+        self.max_over_pct = max_over_pct
+        self.parts = parts
+        self.route_layers = route_layers
+        self.cfg = {**DEFAULTS, **(cfg or {})}
+        self.weights = {**DEFAULTS["cost_weights"], **(self.cfg.get("cost_weights") or {})}
+        self.ground = set(self.cfg["ground_nets"])
+        self.rf_nets = {c[0] for c in chains}
+        self.rows_by_net: dict[str, list] = {}
+        for net, a, z in chains:
+            if (a, z) not in self.rows_by_net.setdefault(net, []):
+                self.rows_by_net[net].append((a, z))
+        self.limiters = {
+            r for r, v in (parts or {}).items()
+            if LIMITER.search(str((v or {}).get("value", "")) + " " + str((v or {}).get("mpn", "")))
+        }
+        self._committed_sig: dict[int, tuple[float, float, float]] = {}
+        self._ref_pads_cache: dict[str, list] = {}
+        self._hop_cache: dict[str, dict] = {}
+        self._hop_win: dict[str, tuple[float, float, float, float]] = {}
+        self._hop_order: list[str] = []
+        self._esc_cache: dict[str, tuple[list[tuple], int]] = {}
+        self._mst_cache: dict[str, list[tuple]] = {}
+        self._rudy_origin: tuple[float, float, int, int] = (0.0, 0.0, 1, 1)
+        self._rudy_per_net: dict[str, list[tuple[int, int, float]]] = {}
+        self._pad_pos_snapshot: dict[str, tuple[float, float, float, float]] = {}
+        self.commit()
+
+    def _refresh_indices(self):
+        by_net, by_ref = {}, {}
+        for p in self.board.pads:
+            if p.net:
+                by_net.setdefault(p.net, []).append(p)
+            by_ref.setdefault(p.ref, []).append(p)
+        return by_net, by_ref
+
+    @staticmethod
+    def _ref_box(pads: list) -> tuple[float, float, float, float]:
+        if not pads:
+            return (0.0, 0.0, 0.0, 0.0)
+        pad_m = max(_reach(p) for p in pads) + 0.5
+        return (min(p.x for p in pads) - pad_m, min(p.y for p in pads) - pad_m,
+                max(p.x for p in pads) + pad_m, max(p.y for p in pads) + pad_m)
+
+    @staticmethod
+    def _hop_search_box(own: list, span: float, margin: float, pad_reach: float) -> tuple[float, float, float, float]:
+        if not own:
+            return (0.0, 0.0, 0.0, 0.0)
+        m = margin * 4.0 + pad_reach
+        xs, ys = [p.x for p in own], [p.y for p in own]
+        return (min(xs) - m, min(ys) - m, max(xs) + m, max(ys) + m)
+
+    @staticmethod
+    def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+        return min(a[2], b[2]) >= max(a[0], b[0]) and min(a[3], b[3]) >= max(a[1], b[1])
+
+    def _eval_escape_for_ref(self, ref: str, pads: list, by_net: dict, by_ref: dict) -> tuple[list[tuple], int]:
+        if len(pads) < self.cfg["min_ic_pads"]:
+            return [], 0
+        escapes = []
+        for pin in pads:
+            if not pin.net or pin.net in self.ground or pin.net in self.rf_nets:
+                continue
+            members = by_net.get(pin.net, [])
+            if len(members) != 2:
+                continue
+            other = members[0] if members[1] is pin else members[1]
+            if other.ref == ref or len(by_ref.get(other.ref, [])) != 2:
+                continue
+            escapes.append((pin, other))
+        half = self.cfg["escape_width_mm"] / 2 + self.cfg["clearance_mm"]
+        cx, cy = sum(q.x for q in pads) / len(pads), sum(q.y for q in pads) / len(pads)
+
+        def stub(pin):
+            a = math.radians(pin.ang)
+            ux, uy = (math.cos(a), -math.sin(a)) if pin.hx >= pin.hy else (math.sin(a), math.cos(a))
+            if ux * (pin.x - cx) + uy * (pin.y - cy) < 0:
+                ux, uy = -ux, -uy
+            reach = max(pin.hx, pin.hy) + half
+            return (pin.x + ux * reach, pin.y + uy * reach)
+
+        legs, esc_findings, problems = {}, [], 0
+        for pin, sat in escapes:
+            s = stub(pin)
+            legs[id(pin)] = (s, (sat.x, sat.y))
+            n = max(2, int(math.dist(s, (sat.x, sat.y)) / 0.05))
+            ts = np.linspace(0, 1, n + 1)
+            px, py = s[0] + ts * (sat.x - s[0]), s[1] + ts * (sat.y - s[1])
+            hit = [q for q in pads if q is not pin and q.net != pin.net and bool(np.any(_rect_distance(px, py, q) < half))]
+            if hit:
+                problems += 1
+                names = ", ".join((q.num or "the exposed pad") + (f" ({q.net})" if q.net and q.num else "") for q in hit[:4])
+                esc_findings.append((f"placement:escape:{ref}.{pin.num}",
+                                     f"{ref} pin {pin.num} ({pin.net}): the straight way to {sat.ref} crosses {ref} pin(s) {names}; "
+                                     f"put {sat.ref} beside pin {pin.num}", "warning"))
+        for i, (p1, s1) in enumerate(escapes):
+            for p2, s2 in escapes[i + 1:]:
+                (a1, b1), (a2, b2) = legs[id(p1)], legs[id(p2)]
+                if _cross(a1, b1, a2, b2) or _cross((p1.x, p1.y), a1, a2, b2) or _cross((p2.x, p2.y), a2, a1, b1):
+                    problems += 1
+                    esc_findings.append((f"placement:escape:{ref}.{p1.num}x{p2.num}",
+                                         f"{ref}: the escapes of pin {p1.num} ({p1.net}) to {s1.ref} and pin {p2.num} ({p2.net}) to {s2.ref} "
+                                         f"cross, so {s1.ref} and {s2.ref} are out of pin order", "warning"))
+        return esc_findings, problems
+
+    def commit(self) -> Critique:
+        """Build/refresh full baseline cache from current `self.board` pad positions."""
+        by_net, by_ref = self._refresh_indices()
+        layer_pads = [p for p in self.board.pads if p.on(self.cfg["rf_layer"])]
+        self._committed_sig = {id(p): (p.x, p.y, p.ang) for p in self.board.pads}
+        self._pad_pos_snapshot = {r: self._ref_box(ps) for r, ps in by_ref.items()}
+
+        self._hop_order = sorted(
+            self.rows_by_net,
+            key=lambda n: self.board.floor(n, *self.rows_by_net[n][0])
+            if all(r in self.board.index for r in self.rows_by_net[n][0]) else 0,
+        )
+        self._hop_cache.clear()
+        self._hop_win.clear()
+        laid = []
+        max_pad_r = max((_reach(p) for p in layer_pads), default=1.0) + self.cfg["clearance_mm"] + 1.0
+        for net in self._hop_order:
+            rows = self.rows_by_net[net]
+            w = self.net_width.get(net, self.width)
+            hop = dict(_net_paths(self.board, net, rows, w, self.cfg, layer_pads, laid))
+            hop["parts"] = sorted({ref for pair in rows for ref, _ in pair})
+            self._hop_cache[net] = hop
+            for pts in hop.get("paths") or []:
+                laid += [(pts[i], pts[i + 1], w) for i in range(len(pts) - 1)]
+            own = self.board.net_pads(net)
+            xs, ys = [p.x for p in own], [p.y for p in own]
+            span = max(max(xs) - min(xs), max(ys) - min(ys)) if xs else 0.0
+            margin = max(self.cfg["window_mm"], 0.25 * span)
+            self._hop_win[net] = self._hop_search_box(own, span, margin, max_pad_r)
+
+        self._esc_cache.clear()
+        for ref, pads in by_ref.items():
+            if len(pads) >= self.cfg["min_ic_pads"]:
+                self._esc_cache[ref] = self._eval_escape_for_ref(ref, pads, by_net, by_ref)
+
+        self._mst_cache.clear()
+        for net, members in by_net.items():
+            if net in self.ground or net in self.rf_nets or len(members) < 2:
+                continue
+            self._mst_cache[net] = _mst_edges([(p.x, p.y) for p in members])
+
+        xs = [p.x for p in self.board.pads]
+        ys = [p.y for p in self.board.pads]
+        t = self.cfg["tile_mm"]
+        x0, y0 = min(xs) - t, min(ys) - t
+        nx, ny = int((max(xs) - x0) / t) + 2, int((max(ys) - y0) / t) + 2
+        self._rudy_origin = (x0, y0, nx, ny)
+        self._rudy_per_net.clear()
+        for net, members in by_net.items():
+            if net in self.ground or net in self.rf_nets or len(members) < 2:
+                continue
+            self._rudy_per_net[net] = self._net_rudy_cells(members, x0, y0, nx, ny, t)
+
+        return self.evaluate(full=True)
+
+    @staticmethod
+    def _net_rudy_cells(members: list, x0: float, y0: float, nx: int, ny: int, t: float) -> list[tuple[int, int, float]]:
+        bx0, bx1 = min(p.x for p in members), max(p.x for p in members)
+        by0, by1 = min(p.y for p in members), max(p.y for p in members)
+        w, h = max(bx1 - bx0, t / 2), max(by1 - by0, t / 2)
+        density = ((bx1 - bx0) + (by1 - by0)) / (w * h)
+        if density <= 0:
+            return []
+        cx0, cx1 = (bx0 + bx1 - w) / 2, (bx0 + bx1 + w) / 2
+        cy0, cy1 = (by0 + by1 - h) / 2, (by0 + by1 + h) / 2
+        cells = []
+        for i in range(max(0, int((cx0 - x0) / t)), min(nx, int((cx1 - x0) / t) + 1)):
+            ox = max(0.0, min(cx1, x0 + (i + 1) * t) - max(cx0, x0 + i * t))
+            for j in range(max(0, int((cy0 - y0) / t)), min(ny, int((cy1 - y0) / t) + 1)):
+                oy = max(0.0, min(cy1, y0 + (j + 1) * t) - max(cy0, y0 + j * t))
+                if ox * oy > 0:
+                    cells.append((i, j, density * ox * oy / (t * t)))
+        return cells
+
+    def evaluate(
+        self,
+        moved_refs: set[str] | None = None,
+        weights_override: dict | None = None,
+        full: bool = False,
+    ) -> Critique:
+        """Score current board state incrementally relative to committed baseline."""
+        weights = {**self.weights, **(weights_override or {})}
+        if moved_refs is None:
+            moved = {p.ref for p in self.board.pads if self._committed_sig.get(id(p)) != (p.x, p.y, p.ang)}
+        else:
+            moved = set(moved_refs)
+
+        by_net, by_ref = self._refresh_indices()
+        layer_pads = [p for p in self.board.pads if p.on(self.cfg["rf_layer"])]
+
+        # If a moved part is now outside original RUDY grid bounds or full recompute was requested, fall back cleanly.
+        xs = [p.x for p in self.board.pads]
+        ys = [p.y for p in self.board.pads]
+        t = self.cfg["tile_mm"]
+        x0, y0, nx, ny = self._rudy_origin
+        if xs and (min(xs) < x0 or max(xs) >= x0 + nx * t or min(ys) < y0 or max(ys) >= y0 + ny * t):
+            res = critique(
+                self.board, self.chains, self.width, self.net_width,
+                max_over_pct=self.max_over_pct, parts=self.parts, route_layers=self.route_layers,
+                cfg={**self.cfg, "cost_weights": weights},
+            )
+            return res
+
+        # 1. Incremental RF hops
+        moved_boxes = [self._pad_pos_snapshot[r] for r in moved if r in self._pad_pos_snapshot] + [
+            self._ref_box(by_ref[r]) for r in moved if r in by_ref
+        ]
+        # Note: floor ordering can change only if an RF net pad itself moved.
+        rf_moved = any(p.net in self.rf_nets for r in moved for p in by_ref.get(r, []))
+        order = (
+            sorted(self.rows_by_net, key=lambda n: self.board.floor(n, *self.rows_by_net[n][0])
+                   if all(r in self.board.index for r in self.rows_by_net[n][0]) else 0)
+            if rf_moved else self._hop_order
+        )
+        dirty_segs_boxes: list[tuple[float, float, float, float]] = []
+        hops_list: list[dict] = []
+        laid: list[tuple] = []
+        for net in order:
+            rows = self.rows_by_net[net]
+            w = self.net_width.get(net, self.width)
+            cached = self._hop_cache.get(net)
+            win = self._hop_win.get(net)
+            need = full or cached is None or win is None or rf_moved
+            if not need and moved_boxes:
+                need = any(self._boxes_overlap(win, b) for b in moved_boxes)
+            if not need and dirty_segs_boxes:
+                need = any(self._boxes_overlap(win, b) for b in dirty_segs_boxes)
+            if need:
+                hop = dict(_net_paths(self.board, net, rows, w, self.cfg, layer_pads, laid))
+                hop["parts"] = sorted({ref for pair in rows for ref, _ in pair})
+                if cached is None or hop.get("paths") != cached.get("paths"):
+                    pts_all = [pt for pts in (hop.get("paths") or []) for pt in pts] + [
+                        pt for pts in ((cached or {}).get("paths") or []) for pt in pts
+                    ]
+                    if pts_all:
+                        pad = w + self.cfg["clearance_mm"] + 0.5
+                        dirty_segs_boxes.append((
+                            min(q[0] for q in pts_all) - pad, min(q[1] for q in pts_all) - pad,
+                            max(q[0] for q in pts_all) + pad, max(q[1] for q in pts_all) + pad,
+                        ))
+            else:
+                hop = dict(cached)
+            hops_list.append(hop)
+            for pts in hop.get("paths") or []:
+                laid += [(pts[i], pts[i + 1], w) for i in range(len(pts) - 1)]
+
+        rf_lines = []
+        for hop in hops_list:
+            for pts in hop.get("paths") or []:
+                rf_lines += [(hop["net"], pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+
+        # 2. Incremental escapes
+        touched_nets = {p.net for r in moved for p in by_ref.get(r, []) if p.net}
+        dirty_ic_refs = set(moved)
+        for ic_ref, ic_pads in by_ref.items():
+            if len(ic_pads) >= self.cfg["min_ic_pads"] and any(p.net in touched_nets for p in ic_pads):
+                dirty_ic_refs.add(ic_ref)
+        escape_items: list[tuple[str, list[tuple], int]] = []
+        for ref, pads in sorted(by_ref.items()):
+            if len(pads) < self.cfg["min_ic_pads"]:
+                continue
+            if not full and ref not in dirty_ic_refs and ref in self._esc_cache:
+                ef, ec = self._esc_cache[ref]
+            else:
+                ef, ec = self._eval_escape_for_ref(ref, pads, by_net, by_ref)
+            escape_items.append((ref, ef, ec))
+
+        # 3. Crossings (recompute MST only for touched nets; fast segment intersection across RF lines)
+        limiter_pads = [p for r in self.limiters for p in by_ref.get(r, [])]
+        crossings, near_limiter = {}, {}
+        for net, members in by_net.items():
+            if net in self.ground or net in self.rf_nets or len(members) < 2:
+                continue
+            edges = (
+                self._mst_cache[net]
+                if not full and net not in touched_nets and net in self._mst_cache
+                else _mst_edges([(p.x, p.y) for p in members])
+            )
+            for a, b in edges:
+                for rf_net, c, d in rf_lines:
+                    at = _cross(a, b, c, d)
+                    if not at:
+                        continue
+                    crossings[net] = crossings.get(net, 0) + 1
+                    close = [p.ref for p in limiter_pads if float(_rect_distance(np.array(at[0]), np.array(at[1]), p)) < self.cfg["limiter_band_mm"]]
+                    if close:
+                        near_limiter.setdefault((net, close[0]), (rf_net, at))
+
+        # 4. Incremental RUDY
+        demand = np.zeros((nx, ny))
+        contrib: dict[tuple[int, int], list[tuple[float, str]]] = {}
+        for net, members in by_net.items():
+            if net in self.ground or net in self.rf_nets or len(members) < 2:
+                continue
+            cells = (
+                self._rudy_per_net[net]
+                if not full and net not in touched_nets and net in self._rudy_per_net
+                else self._net_rudy_cells(members, x0, y0, nx, ny, t)
+            )
+            for i, j, val in cells:
+                demand[i, j] += val
+                contrib.setdefault((i, j), []).append((val, net))
+
+        return _assemble_critique(
+            Critique(), hops_list, escape_items, crossings, near_limiter,
+            demand, contrib, x0, y0, t, self.route_layers, self.max_over_pct,
+            self.cfg, weights, self.board, by_net, by_ref, self.ground,
+        )

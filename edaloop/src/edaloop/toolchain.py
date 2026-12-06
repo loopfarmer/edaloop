@@ -33,6 +33,13 @@ def config_path() -> Path:
     env = os.environ.get("EDALOOP_TOOLCHAIN_CONFIG")
     return Path(env).expanduser() if env else _CONFIG
 
+def _default_rust_bin(name: str) -> str:
+    local = Path(__file__).resolve().parents[3] / name / "target" / "release" / name
+    if local.exists():
+        return str(local)
+    return shutil.which(name) or str(local)
+
+
 DEFAULTS = {
     "kicad_cli": "/opt/homebrew/bin/kicad-cli",
     "kicad_python": "/Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3",
@@ -55,9 +62,10 @@ DEFAULTS = {
     "lessons_skill": str(HOME / ".claude/skills/rf-board-design-lessons"),
     "rule_pack": str(HOME / "kicad_mcp_rules-1.0.0/rules"),
     "ngspice": "ngspice",
-    "boardhand": str(Path(__file__).resolve().parents[3] / "boardhand/target/release/boardhand"),
+    "boardhand": _default_rust_bin("boardhand"),
     "pcbparts_db": str(HOME / "mcp-servers/pcbparts-mcp/data/components.db"),
-    "boardfield": str(Path(__file__).resolve().parents[3] / "boardfield/target/release/boardfield"),
+    "boardfield": _default_rust_bin("boardfield"),
+    "boardroute": _default_rust_bin("boardroute"),
     "krt": str(CACHE / "ext/KiCadRoutingTools"),
     "openscad": "/Applications/OpenSCAD-2021.01.app/Contents/MacOS/OpenSCAD",
 }

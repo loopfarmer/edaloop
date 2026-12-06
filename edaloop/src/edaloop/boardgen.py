@@ -217,20 +217,64 @@ def clearance_problems(bench: dict) -> list[str]:
 
 
 def project_file(bench: dict, name: str) -> dict:
+    from . import power as power_mod
     chains = bench["chain"]
     extra = [c[0] for c in bench.get("extra_chains") or []]
     rf_nets = [c[0] for c in chains] + extra
-    clearance = float((bench.get("layout") or {}).get("clearance_mm", DEFAULT_CLEARANCE_MM))
+    proj_cfg = bench.get("project") or {}
+    hdi_cfg = proj_cfg.get("hdi") or {}
+    hsi_pairs = bench.get("hsi_pairs") or proj_cfg.get("hsi_pairs") or []
+    rails = proj_cfg.get("rails") or []
+    clearance = float((bench.get("layout") or {}).get("clearance_mm", hdi_cfg.get("clearance_mm", DEFAULT_CLEARANCE_MM)))
+    rules = dict(RULES)
+    if hdi_cfg:
+        if hdi_cfg.get("min_track_width_mm") is not None:
+            rules["min_track_width"] = float(hdi_cfg["min_track_width_mm"])
+        if hdi_cfg.get("min_via_diameter_mm") is not None:
+            rules["min_via_diameter"] = float(hdi_cfg["min_via_diameter_mm"])
+        if hdi_cfg.get("min_via_drill_mm") is not None:
+            rules["min_via_drill"] = float(hdi_cfg["min_via_drill_mm"])
     default = {"name": "Default", "clearance": clearance, "track_width": 0.2, "via_diameter": 0.61, "via_drill": 0.254,
                "microvia_diameter": 0.3, "microvia_drill": 0.1, "diff_pair_gap": 0.25, "diff_pair_via_gap": 0.25,
                "diff_pair_width": 0.2, "line_style": 0, "wire_width": 6, "bus_width": 12, "priority": 2147483647,
                "pcb_color": "rgba(0, 0, 0, 0.000)", "schematic_color": "rgba(0, 0, 0, 0.000)"}
     rf = {**default, "name": "RF", "track_width": bench["rf_line_width_mm"], "priority": 0}
-    return {"board": {"design_settings": {"rules": RULES, "rule_severities": SEVERITIES,
+    classes = [default, rf]
+    patterns = [{"netclass": "RF", "pattern": n} for n in rf_nets]
+    if hsi_pairs or hdi_cfg:
+        hsi_clr = float(hdi_cfg.get("clearance_mm", min(clearance, 0.12)))
+        hsi_w = float(hdi_cfg.get("diff_pair_width_mm", 0.14))
+        hsi_g = float(hdi_cfg.get("diff_pair_gap_mm", 0.14))
+        classes.append({
+            **default, "name": "HSI", "clearance": hsi_clr, "track_width": hsi_w,
+            "diff_pair_width": hsi_w, "diff_pair_gap": hsi_g, "diff_pair_via_gap": hsi_g, "priority": 1,
+        })
+        for pair in hsi_pairs:
+            for side in ("pos", "neg"):
+                if pair.get(side):
+                    patterns.append({"netclass": "HSI", "pattern": str(pair[side])})
+    if rails:
+        cu = (bench.get("stackup") or {}).get("copper_um") or [35.0]
+        inner_cu = min(float(x) for x in cu)
+        outer_only = len(cu) <= 2
+        pwr_widths = [
+            power_mod.recommended_rail_width_mm(
+                sum(float(v) for v in (r.get("loads") or {}).values()),
+                inner_cu, outer=outer_only,
+                max_rise_c=float(r.get("max_rise_c", 10.0)),
+                current_margin=float(r.get("current_margin", power_mod.DEFAULT_CURRENT_MARGIN)),
+            )
+            for r in rails if isinstance(r, dict)
+        ]
+        classes.append({**default, "name": "Power", "track_width": max(pwr_widths, default=0.4), "priority": 2})
+        for r in rails:
+            if isinstance(r, dict) and r.get("net"):
+                patterns.append({"netclass": "Power", "pattern": str(r["net"])})
+    return {"board": {"design_settings": {"rules": rules, "rule_severities": SEVERITIES,
                                           "defaults": {"zones": {"min_clearance": 0.3}}}},
             "meta": {"filename": f"{name}.kicad_pro", "version": 3},
-            "net_settings": {"classes": [default, rf], "meta": {"version": 5},
-                             "netclass_patterns": [{"netclass": "RF", "pattern": n} for n in rf_nets]},
+            "net_settings": {"classes": classes, "meta": {"version": 5},
+                             "netclass_patterns": patterns},
             "sheets": [[_uid(name, "root"), "Root"]], "pcbnew": {}, "schematic": {}, "libraries": {}}
 
 
@@ -263,6 +307,14 @@ def project_yaml(bench: dict, name: str, chains: str) -> dict:
             for r in table["rows"] if r["stage"] != "input cable"]}
     cascade["line_loss_db_per_mm"] = cfg.get("line_loss_db_per_mm", 0.004)
     bench_cfg = bench["spice"]
+    hsi_pairs = bench.get("hsi_pairs") or cfg.get("hsi_pairs")
+    hsi_clocks = bench.get("hsi_clocks") or cfg.get("hsi_clocks")
+    pwr_extra = cfg.get("power") if isinstance(cfg.get("power"), dict) else {}
+    from . import pin_contracts as pc_mod
+    has_contracts = bool(cfg.get("pin_contracts") or bench.get("pin_contracts") or any(
+        pc_mod._match_contract(str((p or {}).get("mpn") or ""), str((p or {}).get("value") or ""))
+        for p in (bench.get("parts") or {}).values()
+    ))
     return {"name": name, "board": f"{name}.kicad_pcb", "schematic": f"{name}.kicad_sch",
             "rf": {"chains": chains, "max_over_pct": 5,
                    "impedance": {"target": 50, "tol": 10, "max_freq_ghz": high / 1000 * 1.05, "min_section_rl_db": 20,
@@ -276,9 +328,11 @@ def project_yaml(bench: dict, name: str, chains: str) -> dict:
                    "solvers": [{"solver": "emerge", "quality": "Accurate"},
                                {"solver": "palace", "quality": "Standard"}],
                    **(cfg.get("em") or {})},
-            "power": {"max_rise_c": 10, "rails": cfg["rails"]},
+            "power": {"max_rise_c": 10, "current_margin": 1.5, **pwr_extra, "rails": cfg["rails"]},
             "thermal": {"dx_mm": 0.05, "thermal_dx_mm": 0.2, "sublayers": 3, "h_w_m2k": 10, "supply_v": bench.get("supply_v", 5.0), **(cfg.get("thermal") or {})},
             "route": {"keep_nets": ["GND"], "reference_layers": [reference],
+                      **({"hsi_pairs": hsi_pairs} if hsi_pairs else {}),
+                      **({"hsi_clocks": hsi_clocks} if hsi_clocks else {}),
                       # Supply and control run under whole ground, not across the RF layer, so a board with an inner layer to spare uses it.
                       **({"power_layers": ["F.Cu", "In2.Cu", "B.Cu"], "layer_costs": {"F.Cu": 6.0, "In2.Cu": 1.0, "B.Cu": 1.5}}
                          if len(bench["stackup"]["copper_um"]) > 2 else {"power_layers": ["F.Cu", "B.Cu"]})},
@@ -302,11 +356,13 @@ def project_yaml(bench: dict, name: str, chains: str) -> dict:
             # The RF layout rules' limits, which placement builds to and the rf_layout check measures. Only what the description sets.
             **({"rf_layout": dict(cfg["rf_layout"])} if cfg.get("rf_layout") else {}),
             **({"hdi": dict(cfg["hdi"])} if cfg.get("hdi") else {}),
-            "gate": [*gate, *(["hdi"] if cfg.get("hdi") and "hdi" not in gate else [])], "waivers": []}
+            **({"pin_contracts": cfg.get("pin_contracts") or bench.get("pin_contracts")} if (cfg.get("pin_contracts") or bench.get("pin_contracts")) else {}),
+            "gate": [*gate, *(["hdi"] if cfg.get("hdi") and "hdi" not in gate else []), *(["pin_contracts"] if has_contracts and "pin_contracts" not in gate else [])], "waivers": []}
 
 
-def make(bench_path: Path, out: Path, footprint_dirs: list[Path], quick: bool = False) -> dict:
-    """Description to reviewed layout: build, ground, route, finish, the checks, and a review folder. Stops at the first step that fails.
+def make(bench_path: Path, out: Path, footprint_dirs: list[Path], quick: bool = False,
+         refine: bool = False, guidelines: Path | None = None) -> dict:
+    """Description to reviewed layout: build, (optional edaroute refine), ground, route, finish, the checks, and a review folder.
 
     With `quick`, the three-solver EM check is left out, for iterating. The gate then still reports it as missing, so nothing can be released.
     """
@@ -331,16 +387,40 @@ def make(bench_path: Path, out: Path, footprint_dirs: list[Path], quick: bool = 
         except BuildError as e:
             return {"made": False, "stopped_at": "build", "refused": str(e), **({"detail": e.detail} if e.detail else {})}
         p = Project(out)
+        bench_doc = yaml.safe_load((p.root / "board_description.yaml").read_text()) if (p.root / "board_description.yaml").exists() else {}
+        steps = {"build": {k: built[k] for k in ("parts", "span_mm", "outline_mm", "unlisted_pads", "stand_in_footprints")}}
+        if refine:
+            say("refine")
+            try:
+                from edaroute import refine as er_refine
+            except ImportError as e:
+                raise BuildError("`make --refine` requires edaroute to be importable (pip install -e /path/to/edaroute)") from e
+            rf = p.section("rf")
+            refined_pcb = out / ".refined.kicad_pcb"
+            ref_kw = {"guidelines": guidelines} if guidelines else {}
+            steps["refine"] = er_refine.refine(p.board, p.root / rf["chains"], refined_pcb, budget_s=120.0, **ref_kw)
+            shutil.copy(refined_pcb, p.board)
+            refined_pcb.unlink(missing_ok=True)
         say("ground")
-        steps = {"build": {k: built[k] for k in ("parts", "span_mm", "outline_mm", "unlisted_pads", "stand_in_footprints")}, "ground": ground.pad_vias(p)}
+        steps["ground"] = ground.pad_vias(p)
         say("route")
         rf, cfg = p.section("rf"), p.section("route")
-        routed = route_classes.route(p.board, p.root / rf["chains"], p.section("power").get("rails", []), p.root / ".edaloop" / "route_classes",
-                                     list(cfg.get("keep_nets") or ["GND"]), max_rise_c=float(p.section("power").get("max_rise_c", 10)),
-                                     rf_target_ohm=float((rf.get("impedance") or {}).get("target", 50)),
-                                     reference_layers=tuple(cfg.get("reference_layers") or ("In1.Cu",)),
-                                     power_layers=tuple(cfg["power_layers"]) if cfg.get("power_layers") else None,
-                                     layer_costs=cfg.get("layer_costs"))
+        pwr = p.section("power")
+        routed = route_classes.route(
+            p.board, p.root / rf["chains"], pwr.get("rails", []), p.root / ".edaloop" / "route_classes",
+            list(cfg.get("keep_nets") or ["GND"]), max_rise_c=float(pwr.get("max_rise_c", 10)),
+            rf_target_ohm=float((rf.get("impedance") or {}).get("target", 50)),
+            reference_layers=tuple(cfg.get("reference_layers") or ("In1.Cu",)),
+            power_layers=tuple(cfg["power_layers"]) if cfg.get("power_layers") else None,
+            layer_costs=cfg.get("layer_costs"),
+            hsi_pairs=cfg.get("hsi_pairs") or bench_doc.get("hsi_pairs"),
+            hsi_clocks=cfg.get("hsi_clocks") or bench_doc.get("hsi_clocks"),
+            hsi_cfg=p.section("hdi"),
+            current_margin=float(pwr.get("current_margin", 1.5)),
+            place_rf_fence=True,
+            bench=bench_doc,
+            rf_layout=p.section("rf_layout"),
+        )
         (out / "route.log").write_text(json.dumps(routed, indent=1))
         steps["route"] = {"final_drc": routed.get("final_drc"), "rf_width": routed["rf_width_loop"][-1], "stopped_at": routed.get("stopped_at")}
         if routed.get("stopped_at") and routed.get("steps"):
@@ -361,7 +441,15 @@ def make(bench_path: Path, out: Path, footprint_dirs: list[Path], quick: bool = 
         say("finish")
         steps["finish"] = ground.finish(p)
         p = Project(out)
-        steps["checks"] = controller.run_all(p, skip=("em_crosscheck",) if quick else (), progress=lambda check: say(f"check {check}"))
+        if quick:
+            from .pcbfile import Board as _Board
+            steps["checks"] = controller.run_all(p, skip=("em_crosscheck", "em_hops"), progress=lambda check: say(f"check {check}"))
+            if any(t.kind != "via" for t in _Board(p.board).tracks):
+                say("check em_hops_fast")
+                ev_fast = checks.run_check(p, "em_hops_fast")
+                steps["checks"].append({"check": ev_fast.check, "status": ev_fast.status, "summary": ev_fast.summary, "seconds": ev_fast.seconds})
+        else:
+            steps["checks"] = controller.run_all(p, progress=lambda check: say(f"check {check}"))
         steps["review"] = checks.review_pack(p)
     return {"made": True, "ready_to_release": steps["review"]["ready_to_release"], "next_action": controller.next_action(p), "steps": steps}
 

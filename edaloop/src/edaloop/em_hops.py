@@ -9,10 +9,13 @@ end land. Read the results as what the routing adds to the parts' datasheet figu
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
+import os
 import shutil
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -21,7 +24,7 @@ import skrf
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
-from . import ground, toolchain
+from . import em_reference, ground, toolchain
 
 UM = 1000       # clay's database units per micron
 
@@ -30,6 +33,38 @@ MESH_FAULTS = ("volume is 0", "MeshError")
 WINDOW_RETRIES_MM = (0.37, 0.71)   # not round numbers, so the new edge doesn't land on the same copper
 DEFAULT_WORKERS = 3      # each solver uses several threads itself, so more than this mostly contends
 KILLED = "killed by the system"     # what _em_run says when the solver died to SIGKILL, which is most often the kernel out of memory
+
+
+def hop_cache_dir(digest: str) -> Path:
+    """Global content-addressed EM hop result directory (overridable with EDALOOP_HOP_CACHE)."""
+    base = Path(os.environ["EDALOOP_HOP_CACHE"]).expanduser() if os.environ.get("EDALOOP_HOP_CACHE") else (toolchain.CACHE / "em_hops")
+    return base / digest
+
+
+def _host_memory_gb() -> float | None:
+    try:
+        if os.uname().sysname == "Darwin":
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+            return int(out) / (1024 ** 3)
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text().splitlines():
+                if line.startswith("MemAvailable:") or line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024 ** 2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def effective_workers(requested: int, solver_kind: str = "emerge") -> int:
+    """Memory-aware cap on parallel 3D EM workers so large sweeps avoid SIGKILL OOM."""
+    req = max(1, int(requested))
+    avail_gb = _host_memory_gb()
+    if avail_gb is None:
+        return req
+    per_worker = 2.0 if "openems" in str(solver_kind).lower() else 6.0
+    fit = max(1, int(avail_gb // per_worker))
+    return max(1, min(req, fit))
 
 
 def _layer(n: int) -> dict:
@@ -277,7 +312,18 @@ def hop_metrics(s2p: Path, low_hz: float, high_hz: float) -> dict:
 
 
 def _pours_and_vias(p) -> tuple[dict[int, list[Polygon]], list[tuple], dict]:
-    """Ground fills by clay layer, vias and technology as circuitRF imports them, which is the same reading every EM check uses."""
+    """Ground fills by clay layer, vias and technology as circuitRF imports them (cached per board SHA)."""
+    board_sha = hashlib.sha256(Path(p.board).read_bytes()).hexdigest()[:16]
+    cache_json = p.work / "hop_cells_cache" / f"{board_sha}.json"
+    if cache_json.is_file():
+        cached = json.loads(cache_json.read_text())
+        pours = {
+            int(k): [Polygon(pts).buffer(0) for pts in poly_list]
+            for k, poly_list in cached["pours"].items()
+        }
+        vias = [tuple(v) for v in cached["vias"]]
+        return pours, vias, cached["meta"]
+
     tp = toolchain.paths()
     cells = p.work / "hop_cells"
     shutil.rmtree(cells, ignore_errors=True)
@@ -290,15 +336,22 @@ def _pours_and_vias(p) -> tuple[dict[int, list[Polygon]], list[tuple], dict]:
     data = json.loads(clay.read_text())
     tech = json.loads(tech_file.read_text())
     pours, vias = {}, []
+    pours_raw: dict[str, list[list[list[float]]]] = {}
     keys = {x["Name"]: x["DrawingLayers"][0]["Layer"] for x in tech["Stackup"]["Layers"] if x.get("Kind") == "Conductor"}
     for shape in data["Shapes"]:
         if shape["$type"] == "Poly" and shape.get("Net") == "GND":
             q = shape["Xy"]
-            poly = Polygon([(q[i] / UM / 1000, -q[i + 1] / UM / 1000) for i in range(0, len(q), 2)]).buffer(0)
-            pours.setdefault(shape["Layer"]["Layer"], []).append(poly)
+            coords = [[q[i] / UM / 1000, -q[i + 1] / UM / 1000] for i in range(0, len(q), 2)]
+            poly = Polygon(coords).buffer(0)
+            lyr = shape["Layer"]["Layer"]
+            pours.setdefault(lyr, []).append(poly)
+            pours_raw.setdefault(str(lyr), []).append(coords)
         elif shape["$type"] == "Via" and shape.get("Net") == "GND":
             vias.append((shape["X"] / UM / 1000, -shape["Y"] / UM / 1000))
-    return pours, vias, {"tech": tech, "keys": keys}
+    meta = {"tech": tech, "keys": keys}
+    cache_json.parent.mkdir(parents=True, exist_ok=True)
+    cache_json.write_text(json.dumps({"pours": pours_raw, "vias": vias, "meta": meta}))
+    return pours, vias, meta
 
 
 class OffLayer(Exception):
@@ -673,7 +726,42 @@ def run(p, cfg: dict, board, chains: list, solver: dict, solver_label: str, run_
                 rows.append((row[0], *prepare(*row, reach)))
             except OffLayer as e:
                 found[row[0]] = {"unsolved": str(e), "digest": ""}
-        solved = solve_unique({r[1]: r[2] for r in rows}, lambda ws: run_solver(ws, "cells/HOP/layout/HOP.clay"), int(cfg.get("parallel", DEFAULT_WORKERS)))
+
+        solved: dict[str, object] = {}
+        to_run: dict[str, Path] = {}
+        cached_digests: set[str] = set()
+        for _, digest, ws, _, _, _ in rows:
+            if digest in to_run or digest in solved:
+                continue
+            cached_s2p = hop_cache_dir(digest) / f"{solver_label}.s2p"
+            if cached_s2p.is_file():
+                (ws / "results").mkdir(parents=True, exist_ok=True)
+                dst = ws / "results" / f"{solver_label}.cached.s2p"
+                shutil.copy2(cached_s2p, dst)
+                cached_log = hop_cache_dir(digest) / f"{solver_label}.log"
+                if cached_log.is_file():
+                    shutil.copy2(cached_log, ws / f"{solver_label}.log")
+                solved[digest] = (dst, 0.0)
+                cached_digests.add(digest)
+            else:
+                to_run[digest] = ws
+
+        if to_run:
+            n_workers = effective_workers(int(cfg.get("parallel", DEFAULT_WORKERS)), str(solver.get("solver", "emerge")))
+            fresh = solve_unique(to_run, lambda ws: run_solver(ws, "cells/HOP/layout/HOP.clay"), n_workers)
+            for digest, res in fresh.items():
+                solved[digest] = res
+                if not isinstance(res, str):
+                    s2p_path, _sec = res
+                    cdir = hop_cache_dir(digest)
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    tmp = cdir / f".{solver_label}.{os.getpid()}.tmp"
+                    shutil.copy2(s2p_path, tmp)
+                    os.replace(tmp, cdir / f"{solver_label}.s2p")
+                    ws_log = to_run[digest] / f"{solver_label}.log"
+                    if ws_log.is_file():
+                        shutil.copy2(ws_log, cdir / f"{solver_label}.log")
+
         for net, digest, ws, size, via_count, layers in rows:
             result = solved[digest]
             if isinstance(result, str):
@@ -683,8 +771,17 @@ def run(p, cfg: dict, board, chains: list, solver: dict, solver_label: str, run_
             s2p, seconds = result
             kept_log = ws / f"{solver_label}.log"
             narrowed = kept_log.exists() and "curved edge" in kept_log.read_text()
-            found[net] = {**hop_metrics(s2p, low, high), "seconds": seconds, "port_narrowed": narrowed, "window_mm": list(size), "vias": via_count, "digest": digest,
-                          **layers, "s2p": str(s2p)}
+            found[net] = {
+                **hop_metrics(s2p, low, high),
+                "seconds": seconds,
+                "cached": digest in cached_digests,
+                "port_narrowed": narrowed,
+                "window_mm": list(size),
+                "vias": via_count,
+                "digest": digest,
+                **layers,
+                "s2p": str(s2p),
+            }
         return found
 
     out = solve_all(chains, margin)
@@ -695,4 +792,207 @@ def run(p, cfg: dict, board, chains: list, solver: dict, solver_label: str, run_
             break
         for net, m in solve_all(again, margin + extra).items():
             out[net] = {**m, "window_retried": True}
+    return out
+
+
+# ---------------------------------------------------------------- 2.5D fast screen (--quick)
+
+@functools.lru_cache(maxsize=256)
+def _cached_cpwg_z0(w_um: float, gap_um: float, cu_um: float, h_um: float, er: float) -> tuple[float, float]:
+    res = em_reference.coplanar_z0(max(w_um, 20.0), max(gap_um, 40.0), max(cu_um, 5.0), max(h_um, 25.0), max(er, 1.0))
+    return float(res["z0_ohm"]), float(res["eps_eff_static"])
+
+
+def _abcd_tline(gamma: complex, z0: float, length_m: float) -> np.ndarray:
+    gl = gamma * length_m
+    ch, sh = np.cosh(gl), np.sinh(gl)
+    return np.array([[ch, z0 * sh], [sh / z0, ch]], dtype=complex)
+
+
+def _abcd_shunt_y(y: complex) -> np.ndarray:
+    return np.array([[1.0 + 0j, 0j], [y, 1.0 + 0j]], dtype=complex)
+
+
+def _abcd_series_z(z: complex) -> np.ndarray:
+    return np.array([[1.0 + 0j, z], [0j, 1.0 + 0j]], dtype=complex)
+
+
+def _abcd_to_s2p_row(m: np.ndarray, z_ref: float = 50.0) -> tuple[complex, complex, complex, complex]:
+    a, b, c, d = m[0, 0], m[0, 1], m[1, 0], m[1, 1]
+    den = a + b / z_ref + c * z_ref + d
+    s11 = (a + b / z_ref - c * z_ref - d) / den
+    s21 = 2.0 / den
+    s12 = 2.0 * (a * d - b * c) / den
+    s22 = (-a + b / z_ref - c * z_ref + d) / den
+    return s11, s21, s12, s22
+
+
+def fast_screen_hop(
+    net: str,
+    tracks: list,
+    pads: list[dict],
+    ends: tuple[dict, dict],
+    board,
+    band_ghz: tuple[float, float] = (0.9, 1.5),
+    gap_mm: float = 0.3,
+    ref_layer: str = "In1.Cu",
+    out_s2p: Path | None = None,
+    n_points: int = 21,
+) -> dict:
+    """2.5D quasi-static ABCD screen for an RF hop: segment Z0 + wide-pad C_pad (with ref-plane voids) + vias."""
+    from .thermal import _stack
+
+    layers, gaps_mm = _stack(board)
+    layer_names = [x["name"] for x in layers]
+    thick_map = {x["name"]: float(x["thickness_um"]) for x in layers}
+    if ref_layer not in layer_names:
+        ref_layer = layer_names[1] if len(layer_names) > 1 else layer_names[-1]
+    ref_idx = layer_names.index(ref_layer)
+    h1_mm = max(sum(gaps_mm[:ref_idx]), 0.05) if ref_idx > 0 else 1.5
+    h2_mm = gaps_mm[ref_idx] if ref_idx < len(gaps_mm) else 0.0
+    below_layer = layer_names[ref_idx + 1] if ref_idx + 1 < len(layer_names) else None
+
+    from .pcbfile import _child, _val
+    setup = _child(board.tree, "setup")
+    stackup = _child(setup, "stackup") if setup else None
+    er = 4.3
+    tan_d = 0.02
+    if stackup:
+        ers = [float(_val(x, "epsilon_r")) for x in stackup if isinstance(x, list) and x and x[0] == "layer" and _val(x, "epsilon_r")]
+        tds = [float(_val(x, "loss_tangent")) for x in stackup if isinstance(x, list) and x and x[0] == "layer" and _val(x, "loss_tangent")]
+        if ers:
+            er = ers[0]
+        if tds:
+            tan_d = tds[0]
+
+    def _norm_pad(p: dict) -> dict:
+        if "ref" in p and "w" in p:
+            return p
+        ref, _, pnum = str(p.get("name", "")).partition(".")
+        return {
+            **p,
+            "ref": ref,
+            "pad": pnum or "1",
+            "w": float(p.get("hw", 0.25)) * 2.0,
+            "h": float(p.get("hh", 0.25)) * 2.0,
+            "rot": float(p.get("ang", 0.0)),
+        }
+
+    ends = (_norm_pad(ends[0]), _norm_pad(ends[1]))
+    voids = plane_voids(board, ref_layer)
+    segs = [t for t in tracks if t.kind != "via" and t.net == net]
+    vias = [t for t in tracks if t.kind == "via" and t.net == net]
+    entry_name = f"{ends[0]['ref']}.{ends[0]['pad']}"
+    leave_name = f"{ends[1]['ref']}.{ends[1]['pad']}"
+
+    # Pre-order segments and tap pads along chord from entry to leave.
+    ex, ey = ends[0]["x"], ends[0]["y"]
+    lx, ly = ends[1]["x"], ends[1]["y"]
+    chord = math.hypot(lx - ex, ly - ey) or 1.0
+    ux, uy = (lx - ex) / chord, (ly - ey) / chord
+
+    def proj(px: float, py: float) -> float:
+        return (px - ex) * ux + (py - ey) * uy
+
+    elements: list[tuple[float, str, object]] = []
+    main_w_mm = max((s.width for s in segs), default=0.36)
+    for s in segs:
+        mid = ((s.start[0] + s.end[0]) / 2.0, (s.start[1] + s.end[1]) / 2.0)
+        length_mm = math.dist(s.start, s.end)
+        if length_mm > 1e-4:
+            elements.append((proj(*mid), "seg", (s, length_mm)))
+    for raw_p in pads:
+        p = _norm_pad(raw_p)
+        name = f"{p['ref']}.{p['pad']}"
+        if p.get("net") != net or name in (entry_name, leave_name):
+            continue
+        if min(float(p["w"]), float(p["h"])) > main_w_mm * 1.2:
+            elements.append((proj(p["x"], p["y"]), "pad", p))
+    for v in vias:
+        elements.append((proj(v.start[0], v.start[1]), "via", v))
+    elements.sort(key=lambda item: item[0])
+
+    freqs = np.linspace(float(band_ghz[0]) * 1e9, float(band_ghz[1]) * 1e9, max(3, int(n_points)))
+    c0 = 299792458.0
+    eps0 = 8.8541878128e-12
+    lines_s2p = ["# HZ S RI R 50.0"]
+    s11_arr, s21_arr = [], []
+
+    for f in freqs:
+        omega = 2.0 * math.pi * f
+        mat = np.eye(2, dtype=complex)
+        if not elements:
+            mat = _abcd_tline(1j * omega * math.sqrt(3.2) / c0, 50.0, chord * 1e-3)
+        for _, kind, obj in elements:
+            if kind == "seg":
+                s, length_mm = obj
+                cu_um = thick_map.get(s.layer, 35.0)
+                h_mm = h1_mm if s.layer in ("F.Cu", "B.Cu") else max(sum(gaps_mm) / max(len(gaps_mm), 1), 0.15)
+                z0, eff = _cached_cpwg_z0(round(s.width * 1000, 1), round(gap_mm * 1000, 1), round(cu_um, 1), round(h_mm * 1000, 1), round(er, 3))
+                # Conductor + dielectric attenuation nepers/m
+                alpha_d = math.pi * f * math.sqrt(eff) / c0 * tan_d
+                alpha_c = math.sqrt(max(omega * 4e-7 * math.pi / 5.8e7, 0.0)) / (2.0 * z0 * max(s.width * 1e-3, 1e-4))
+                gamma = (alpha_d + alpha_c) + 1j * (omega * math.sqrt(eff) / c0)
+                mat = mat @ _abcd_tline(gamma, z0, length_mm * 1e-3)
+            elif kind == "pad":
+                p = obj
+                poly = pad_polygon(p)
+                in_void = any(v.intersects(poly) for v in voids)
+                h_eff_mm = (h1_mm + h2_mm) if (in_void and below_layer is not None and h2_mm > 0) else h1_mm
+                area_m2 = float(p["w"]) * float(p["h"]) * 1e-6
+                # Subtract nominal 50-ohm line capacitance over the same footprint span along the signal path
+                c_pad = eps0 * er * 1.12 * area_m2 / (h_eff_mm * 1e-3)
+                c_line = eps0 * er * 1.12 * (main_w_mm * max(float(p["w"]), float(p["h"])) * 1e-6) / (h1_mm * 1e-3)
+                c_excess = max(0.0, c_pad - c_line)
+                if c_excess > 0:
+                    mat = mat @ _abcd_shunt_y(1j * omega * c_excess)
+            elif kind == "via":
+                v = obj
+                # ~0.4 nH per mm of barrel
+                l_via_h = max(h1_mm + h2_mm, 0.4) * 0.4e-9
+                mat = mat @ _abcd_series_z(1j * omega * l_via_h)
+        s11, s21, s12, s22 = _abcd_to_s2p_row(mat)
+        s11_arr.append(abs(s11))
+        s21_arr.append(abs(s21))
+        lines_s2p.append(f"{f:.3f} {s11.real:.6f} {s11.imag:.6f} {s21.real:.6f} {s21.imag:.6f} {s12.real:.6f} {s12.imag:.6f} {s22.real:.6f} {s22.imag:.6f}")
+
+    if out_s2p is not None:
+        out_s2p.parent.mkdir(parents=True, exist_ok=True)
+        out_s2p.write_text("\n".join(lines_s2p) + "\n")
+
+    worst_s11 = max(s11_arr) if s11_arr else 0.0
+    il_vals = [-20.0 * math.log10(max(v, 1e-9)) for v in s21_arr]
+    return {
+        "rl_db": round(float(-20.0 * math.log10(max(worst_s11, 1e-6))), 1),
+        "il_max_db": round(max(il_vals, default=0.0), 3),
+        "il_by_ghz": {f"{f / 1e9:.3f}": round(v, 3) for f, v in zip(freqs, il_vals)},
+        "mode": "fast_2p5d",
+        "assumed": ["2.5D quasi-static ABCD screen; run full 3D em_hops before release"],
+        **({"s2p": str(out_s2p)} if out_s2p is not None else {}),
+    }
+
+
+def run_fast(p, cfg: dict, board, chains: list) -> dict:
+    """Run fast 2.5D quasi-static hop screen across every configured chain hop."""
+    facts = ground._facts(p.board, p.work)
+    pads = facts["pads"]
+    named = {f"{x['ref']}.{x['pad']}": x for x in pads}
+    band = tuple(float(x) for x in cfg["band_ghz"])
+    gap_mm = float(cfg.get("gap_mm", 0.3))
+    ref_layer = str(cfg.get("reference_layer") or (p.section("route").get("reference_layers") or ["In1.Cu"])[0])
+    out_dir = p.work / "em_hops_fast"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = {}
+    for net, entry, leave in chains:
+        ka, kb = f"{entry[0]}.{entry[1]}", f"{leave[0]}.{leave[1]}"
+        if ka not in named or kb not in named:
+            out[net] = {"unsolved": f"missing pad {ka if ka not in named else kb}", "digest": ""}
+            continue
+        safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in net)
+        res = fast_screen_hop(
+            net, list(board.tracks), pads, (named[ka], named[kb]), board,
+            band_ghz=(band[0], band[1]), gap_mm=gap_mm, ref_layer=ref_layer, out_s2p=out_dir / f"{safe}.s2p",
+        )
+        res["seconds"] = 0.0
+        out[net] = res
     return out

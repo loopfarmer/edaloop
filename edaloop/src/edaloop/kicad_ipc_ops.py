@@ -336,6 +336,8 @@ def add_voids(src, spec, dst):
         for item in data["voids"]:
             z = Zone()
             z.type = ZoneType.ZT_RULE_AREA
+            if item.get("name"):
+                z.name = str(item["name"])
             z.layers = [layer(data["layer"])]
             z.outline = polygon(item["pts"])
             rules = RuleAreaSettings()
@@ -348,6 +350,34 @@ def add_voids(src, spec, dst):
                 create(board, zones)
         save(board, src, dst)
     print(json.dumps({"voids": len(data["voids"])}))
+
+
+def add_zones(src, spec, dst):
+    """Add copper pour zones from JSON spec to the board."""
+    data = json.load(open(spec))
+    with board_at(src) as board:
+        by_name = {n.name: n for n in board.get_nets()}
+        zones = []
+        for item in data.get("zones") or []:
+            pts = item.get("pts") or []
+            net = by_name.get(str(item.get("net", "")))
+            if len(pts) < 3 or net is None:
+                continue
+            z = Zone()
+            z.net = net
+            z.layers = [layer(str(item["layer"]))]
+            z.priority = int(item.get("priority", 1))
+            z.clearance = from_mm(float(item.get("clearance_mm", 0.25)))
+            z.min_thickness = from_mm(float(item.get("min_thickness_mm", 0.2)))
+            if item.get("name"):
+                z.name = str(item["name"])
+            z.outline = polygon(pts)
+            zones.append(z)
+        if zones:
+            with commit(board, "add_zones"):
+                create(board, zones)
+        save(board, src, dst)
+    print(json.dumps({"zones": len(zones)}))
 
 
 def update(board, items):
@@ -907,8 +937,19 @@ def plane_coverage(src, nets_csv, layer_name, out):
     with board_at(src) as board:
         where = layer(layer_name)
         parts = []
+        cutout_parts = []
+        rf_pad_pts = [Point(*mm(pad.position)) for fp in board.get_footprints() for pad in fp.definition.pads if pad.net and pad.net.name in nets]
         for zone in board.get_zones():
-            if zone.is_rule_area() or zone.net is None or zone.net.name != "GND" or where not in zone.layers:
+            if zone.is_rule_area():
+                if zone.rule_area_settings.keepout_copper and where in zone.layers:
+                    out_poly = zone.outline
+                    pts = [(to_mm(n.point.x), to_mm(n.point.y)) for n in out_poly.nodes] if out_poly else []
+                    if len(pts) >= 3:
+                        zp = Polygon(pts).buffer(0)
+                        if (zone.name or "").startswith("rf_pad_antipad:") or (zp.area <= 10.0 and any(zp.buffer(0.4).contains(pt) for pt in rf_pad_pts)):
+                            cutout_parts.append(zp)
+                continue
+            if zone.net is None or zone.net.name != "GND" or where not in zone.layers:
                 continue
             for poly in zone.filled_polygons.get(where, []):
                 shell = [(to_mm(n.point.x), to_mm(n.point.y)) for n in poly.outline.nodes]
@@ -918,6 +959,7 @@ def plane_coverage(src, nets_csv, layer_name, out):
                     # invalid and won't test a point against. buffer(0) closes the slits and keeps the area.
                     parts.append(Polygon(shell, [h for h in holes if len(h) >= 3]).buffer(0))
         ground = prep(unary_union(parts)) if parts else None
+        pad_antipads = prep(unary_union(cutout_parts)) if cutout_parts else None
         tracks = [t for t in board.get_tracks() if isinstance(t, Track) and t.layer == BoardLayer.BL_F_Cu and t.net.name in nets]
     found = {}
     for t in tracks:
@@ -931,18 +973,39 @@ def plane_coverage(src, nets_csv, layer_name, out):
         steps = max(1, int(length / 0.05))
         for i in range(steps + 1):
             x, y = x1 + ux * length * i / steps, y1 + uy * length * i / steps
-            hit = 0 if ground is None else sum(
-                ground.contains(Point(x - uy * (-width / 2 + width * k / 12), y + ux * (-width / 2 + width * k / 12))) for k in range(13))
-            if hit / 13 < row["coverage"]:
-                row.update(coverage=hit / 13, at=[round(x, 3), round(y, 3)])
+            pts = [Point(x - uy * (-width / 2 + width * k / 12), y + ux * (-width / 2 + width * k / 12)) for k in range(13)]
+            active = [pt for pt in pts if pad_antipads is None or not pad_antipads.contains(pt)]
+            if not active:
+                continue
+            hit = 0 if ground is None else sum(ground.contains(pt) for pt in active)
+            if hit / len(active) < row["coverage"]:
+                row.update(coverage=hit / len(active), at=[round(x, 3), round(y, 3)])
     json.dump(found, open(out, "w"))
     print(json.dumps({"nets": len(found)}))
 
 
+def lock_nets(src, nets_csv, dst):
+    """Lock all tracks and vias belonging to the named comma-separated nets."""
+    wanted = {n.strip() for n in str(nets_csv).split(",") if n.strip()}
+    with board_at(src) as board:
+        tracks = [t for t in board.get_tracks() if t.net.name in wanted]
+        vias = [v for v in board.get_vias() if v.net.name in wanted]
+        items = []
+        for item in tracks + vias:
+            if not item.locked:
+                item.locked = True
+                items.append(item)
+        if items:
+            with commit(board, "lock_nets"):
+                update(board, items)
+        save(board, src, dst)
+    print(json.dumps({"locked_tracks": len(tracks), "locked_vias": len(vias)}))
+
+
 OPS = {"export_dsn": export_dsn, "import_ses": import_ses, "add_locked": add_locked, "fill_zones": fill_zones,
        "board_facts": board_facts, "add_vias": add_vias, "remove_vias": remove_vias, "plane_coverage": plane_coverage,
-       "z_coupon": z_coupon, "add_voids": add_voids, "remove_tracks": remove_tracks, "strip_inner_pads": strip_inner_pads, "place_silk": place_silk,
-       "build_board": build_board, "export_footprints": export_footprints}
+       "z_coupon": z_coupon, "add_voids": add_voids, "add_zones": add_zones, "remove_tracks": remove_tracks, "strip_inner_pads": strip_inner_pads, "place_silk": place_silk,
+       "build_board": build_board, "export_footprints": export_footprints, "lock_nets": lock_nets}
 
 
 def main(argv):

@@ -684,19 +684,21 @@ def impedance(p: Project) -> Outcome:
 SHORT_NECK_MM = 5.0
 
 
-@check("power", "verify", version=3)
+@check("power", "verify", version=4)
 def power_rails(p: Project) -> Outcome:
-    """Each rail's drop and heating on its real copper, from stated load currents. DRC sees none of this."""
+    """Each rail's drop, via ampacity, and heating on its real copper, from stated load currents with headroom margin."""
     cfg = p.section("power")
     board = Board(p.board)
     thickness = board.copper_thickness_um()
     findings, rows = [], {}
     default_rise = float(cfg.get("max_rise_c", 10))
+    default_margin = float(cfg.get("current_margin", 1.0))
     if not cfg.get("rails"):
         # Nothing to check must not read as nothing wrong.
         findings.append(Finding("power:no_rails", "no rails are described, so no supply was checked. Add each with its source and load currents under power.rails"))
     for rail in cfg.get("rails") or []:
         net = rail["net"]
+        margin = max(1.0, float(rail.get("current_margin", default_margin)))
         tracks = [t for t in board.tracks if t.net == net]
         pads = board.net_pads(net)
         # Each pad's real layers: a through-hole pad joins every copper layer, and a top pad doesn't touch the bottom.
@@ -704,7 +706,9 @@ def power_rails(p: Project) -> Outcome:
         r = power.solve_rail(net, tracks, pads, rail["source"], {k: float(v) for k, v in rail["loads"].items()},
                              thickness_um=thickness, board_height_mm=board.board_height_mm(), pad_layer_map=layer_map)
         rows[net] = {k: getattr(r, k) for k in ("connected", "drops_mv", "worst_drop_mv", "worst_rise_c", "worst_segment",
-                                                "min_width_mm", "total_a", "segments", "vias", "edge_vias")}
+                                                "min_width_mm", "total_a", "segments", "vias", "edge_vias",
+                                                "worst_via_a", "worst_via_rise_c", "via_ampacity_ok")}
+        rows[net]["current_margin"] = margin
         # Joined as KiCad joins it, so the rail is solved on the copper DRC passes, but said: a pad reached only through a
         # via's ring over its edge has no track into it, and the via half in the pad wicks solder.
         for e in r.edge_vias:
@@ -730,9 +734,36 @@ def power_rails(p: Project) -> Outcome:
                                     f"{net}: {s['width_mm']} mm on {s['layer']} carries {s['current_a']} A, rising "
                                     f"{r.worst_rise_c} C by IPC-2221 (limit {limit} C). Needs about {need:.2f} mm" + (f". It's only {span:.1f} mm long, so read thermal_field for this one" if span < SHORT_NECK_MM else ""),
                                     "warning" if span < SHORT_NECK_MM else "error"))
+        elif margin > 1.0 and r.worst_segment is not None:
+            s = r.worst_segment
+            outer = s["layer"] in ("F.Cu", "B.Cu")
+            t_um = thickness.get(s["layer"], 35.0)
+            margined_a = s["current_a"] * margin
+            margined_rise = power.ipc2221_rise_c(margined_a, s["width_mm"], t_um, outer)
+            rows[net]["margined_rise_c"] = round(margined_rise, 2)
+            if margined_rise > limit:
+                need = power.ipc2221_min_width_mm(margined_a, limit, t_um, outer)
+                span = math.dist(s["start"], s["end"])
+                findings.append(Finding(
+                    f"power:{net}:undersized_width",
+                    f"{net}: {s['width_mm']} mm on {s['layer']} passes nominal ({s['current_a']} A) but rises "
+                    f"{margined_rise:.1f} C at {margin:g}x margin ({margined_a:.2f} A; limit {limit} C, needs ~{need:.2f} mm)",
+                    "warning" if span < SHORT_NECK_MM else "error",
+                ))
+        if r.worst_via_a * margin > 0 and r.worst_via_rise_c * (margin ** (1.0 / 0.44)) > limit:
+            findings.append(Finding(
+                f"power:{net}:via_ampacity",
+                f"{net}: worst via barrel carries {r.worst_via_a:.2f} A nominal ({r.worst_via_a * margin:.2f} A at {margin:g}x margin), "
+                f"exceeding {limit} C single-via ampacity; add parallel stitching vias",
+                "error",
+            ))
         max_drop = rail.get("max_drop_mv")
+        margined_drop = round(r.worst_drop_mv * margin, 3)
+        rows[net]["margined_drop_mv"] = margined_drop
         if max_drop is not None and r.worst_drop_mv > float(max_drop):
             findings.append(Finding(f"power:{net}:drop", f"{net}: drop {r.worst_drop_mv} mV exceeds {max_drop} mV"))
+        elif max_drop is not None and margin > 1.0 and margined_drop > float(max_drop):
+            findings.append(Finding(f"power:{net}:drop", f"{net}: {margin:g}x margined drop {margined_drop} mV exceeds {max_drop} mV"))
     worst = max(rows.values(), key=lambda x: x["worst_rise_c"], default=None)
     metrics = {"rails": rows, "worst_rise_c": worst["worst_rise_c"] if worst else None,
                "worst_drop_mv": max((x["worst_drop_mv"] for x in rows.values()), default=None), "method": "resistor network, IPC-2221"}
@@ -900,6 +931,41 @@ def em_hops(p: Project) -> Outcome:
         artifacts.append(str(plot.relative_to(p.root)))
     return Outcome({**_files(p, p.board), **_chain_files(p), "em_hops_config": _config(p, "em_hops_config"), "rf_config": _config(p, "rf_config")}, metrics, findings,
                    {"solver": solver["solver"]}, artifacts)
+
+
+@check("em_hops_fast", "verify", needs_board=True, version=1)
+def em_hops_fast(p: Project) -> Outcome:
+    """Fast 2.5D quasi-static ABCD screen of each RF hop for quick iterations; run full 3D `em_hops` before release."""
+    from . import em_hops as hops
+    from . import route_classes
+    cfg = p.section("em_hops")
+    board = Board(p.board)
+    every = route_classes._load_chains(p.root / p.section("rf")["chains"])[0]
+    wanted = set(cfg.get("nets") or [c[0] for c in every])
+    chains = [c for c in every if c[0] in wanted]
+    results = hops.run_fast(p, cfg, board, chains)
+    min_rl = float(cfg.get("min_rl_db", 15))
+    findings = []
+    solved = {}
+    for net, m in results.items():
+        if "unsolved" in m:
+            findings.append(Finding(f"em_hops_fast:{net}:unsolved", f"{net}: {m['unsolved']}"))
+        else:
+            solved[net] = m
+            if m["rl_db"] < min_rl:
+                findings.append(Finding(f"em_hops_fast:{net}:return_loss",
+                                        f"{net}: 2.5D fast screen return loss {m['rl_db']} dB < {min_rl:g} dB", "warning"))
+    rls = [m["rl_db"] for m in solved.values()]
+    channels = [g for g in ([n for n in group if n in solved] for group in series_groups(every)) if g]
+    metrics = {
+        "hops": solved,
+        "channels": channels,
+        "worst_rl_db": min(rls) if rls else None,
+        "total_il_max_db": round(max((sum(solved[n]["il_max_db"] for n in g) for g in channels), default=0.0), 3),
+        "mode": "fast_2p5d",
+    }
+    return Outcome({**_files(p, p.board), **_chain_files(p), "em_hops_fast_config": _config(p, "em_hops_fast_config"), "rf_config": _config(p, "rf_config")},
+                   metrics, findings, {"screen": "2.5D ABCD"})
 
 
 def net_file_name(net: str, suffix: str, taken: set[str]) -> str:
@@ -1364,7 +1430,7 @@ def spice_benches(p: Project) -> Outcome:
                    metrics, findings, {}, artifacts)
 
 
-@check("hdi", "verify", needs_board=True, version=1)
+@check("hdi", "verify", needs_board=True, version=2)
 def hdi_audit(p: Project) -> Outcome:
     """Audit HDI microvia/buried-via rules, differential-pair length/skew, and zone priority collisions."""
     from . import hdi
@@ -1373,6 +1439,84 @@ def hdi_audit(p: Project) -> Outcome:
     metrics, raw = hdi.audit(board, cfg)
     findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
     return Outcome({**_files(p, p.board), "hdi_config": _config(p, "hdi_config")}, metrics, findings)
+
+
+@check("hsi_integrity", "verify", needs_board=True, version=1)
+def hsi_integrity_check(p: Project) -> Outcome:
+    """Audit HSI diff pairs and clocks for split-plane crossings, return vias at layer changes, and 3W/5W crosstalk."""
+    from . import hdi
+    board = Board(p.board)
+    cfg = p.section("hdi")
+    route_cfg = p.section("route")
+    rf_nets = set(_chain_nets(p)) if p.section("rf").get("chains") and (p.root / p.section("rf")["chains"]).exists() else set()
+    metrics, raw = hdi.audit_hsi_integrity(board, cfg, route_cfg=route_cfg, rf_nets=rf_nets)
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    inputs = {
+        **_files(p, p.board),
+        **_chain_files(p),
+        "hdi_config": _config(p, "hdi_config"),
+        "route_config": _config(p, "route_config"),
+    }
+    return Outcome(inputs, metrics, findings)
+
+
+@check("pin_contracts", "verify", needs_board=True, version=2)
+def pin_contracts_check(p: Project) -> Outcome:
+    """Verify part pin roles (NC, EN/MODE, supervisor SENSE/MR, balun ports), symbol/IBIS pins, and RF chain continuity."""
+    from . import pin_contracts
+    from .scripts.kicad_pcb import load_chains
+    board = Board(p.board)
+    chains = []
+    chains_name = p.section("rf").get("chains")
+    if chains_name and (p.root / chains_name).exists():
+        chains = load_chains(p.root / chains_name)[0]
+    parts_meta = None
+    desc_path = p.root / "board_description.yaml"
+    if desc_path.exists():
+        desc = yaml.safe_load(desc_path.read_text()) or {}
+        parts_meta = desc.get("parts")
+    cfg = p.section("pin_contracts")
+    custom = cfg.get("contracts") if isinstance(cfg, dict) else None
+    sym_paths = sorted(p.root.glob("*.kicad_sym"))
+    ibis_raw = cfg.get("ibis_files") if isinstance(cfg, dict) else None
+    ibis_paths = (
+        {k: p.root / v for k, v in ibis_raw.items()} if isinstance(ibis_raw, dict)
+        else [p.root / x for x in (ibis_raw or [])]
+    )
+    metrics, raw = pin_contracts.audit_pin_contracts(
+        board=board, chains=chains, parts_meta=parts_meta, custom_contracts=custom,
+        sym_paths=sym_paths, ibis_paths=ibis_paths or None,
+    )
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    ibis_files = list(ibis_paths.values()) if isinstance(ibis_paths, dict) else list(ibis_paths)
+    inputs = {
+        **_files(p, p.board, desc_path if desc_path.exists() else None, *sym_paths, *ibis_files),
+        **_chain_files(p),
+        "pin_contracts_config": _config(p, "pin_contracts_config"),
+    }
+    return Outcome(inputs, metrics, findings)
+
+
+@check("pdn", "verify", needs_board=True, version=1)
+def pdn_check(p: Project) -> Outcome:
+    """Frequency-domain PDN Z(f) vs Z_target analysis with capacitor loop inductance and anti-resonance peaks."""
+    from . import pdn
+    board = Board(p.board)
+    power_cfg = p.section("power")
+    pdn_cfg = p.section("pdn")
+    parts_meta = None
+    desc_path = p.root / "board_description.yaml"
+    if desc_path.exists():
+        parts_meta = (yaml.safe_load(desc_path.read_text()) or {}).get("parts")
+    metrics, raw, arts = pdn.audit_pdn(board, power_cfg, pdn_cfg=pdn_cfg, parts_meta=parts_meta, work=p.work)
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    inputs = {
+        **_files(p, p.board, desc_path if desc_path.exists() else None),
+        "power_config": _config(p, "power_config"),
+        "pdn_config": _config(p, "pdn_config"),
+    }
+    artifacts = [str(a.relative_to(p.root)) for a in arts]
+    return Outcome(inputs, metrics, findings, artifacts=artifacts)
 
 
 # ---------------------------------------------------------------- evaluate
@@ -1430,12 +1574,16 @@ CONFIG_DIGESTS = {
     "em_fast_config": lambda p: _digest([{k: p.section("em").get(k) for k in _GEOMETRY_KEYS},
                                          p.section("em").get("fast") or {"solver": "emerge", "quality": "Draft", "adaptive_mesh": 4}]),
     "em_hops_config": lambda p: _digest([p.section("em_hops"), p.section("em_hops").get("solver") or {"solver": "emerge", "quality": "Accurate"}]),
+    "em_hops_fast_config": lambda p: _digest([p.section("em_hops"), p.section("route").get("reference_layers")]),
     "em_hops_table": _hop_table_digest,
     "stackup": lambda p: Board(p.board).stackup_digest(),
     "stages": lambda p: _digest(p.section("cascade")),
     "rule_profile": lambda p: _digest(_rule_profile(p)[1]),
     "spice_config": _spice_digest,
     "hdi_config": lambda p: _digest(p.section("hdi")),
+    "hsi_integrity_config": lambda p: _digest([p.section("hdi"), p.section("route")]),
+    "pin_contracts_config": lambda p: _digest(p.section("pin_contracts")),
+    "pdn_config": lambda p: _digest(p.section("pdn")),
     "requirements": _requirements_digest,
 }
 

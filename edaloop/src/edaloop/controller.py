@@ -18,14 +18,18 @@ REMEDY = {
     "rf_reference": "Move the named net off the reference layer under the RF line, to another layer or round the line by more than reference_margin_mm. Don't move the RF line to dodge it.",
     "rf_layout": "Each finding names a rule in docs/rf-layout-rules.md. Fence gaps and holes: rerun `edaloop ground`, and if a stretch stays open, move what blocks its vias. Placement findings, such as pad gaps, taps and bypass order: change placement, then re-lay the RF.",
     "power": "Widen the named segment, add a parallel path or a pour, or move the load. A short neck between pads: read thermal_field before widening it. No rails described: a person states each rail's source and load currents under power.rails.",
+    "pdn": "Add parallel multi-decade decoupling capacitance, lower mounting/via loop inductance (closer return vias), or stagger capacitor values to damp anti-resonance peaks below Z_target.",
     "thermal_field": "Hotspot or drop: add copper or vias where it names. Not converged or an energy error: refine dx_mm and rerun, since a bad solve is no reading. A missing supply_v or max_part_rise_c is a person's figure to state, not an agent's to choose.",
     "em_fast": "A trend reading only. Change width or gap and rerun, then confirm with em_crosscheck before believing a pass or a failure.",
+    "em_hops_fast": "2.5D ABCD hop screen flagged low return loss; check wide pad capacitance (add In1.Cu antipad voids or narrow tap) and confirm with full 3D em_hops.",
     "em_hops": "Read the worst hop's return loss against its geometry: a pad wider than the line, a via or a tap stub. Change the land or the line, then rerun. Don't change the band or the solver to pass.",
     "spice": "A part with no model: add one to the registry with its provenance, or have a person state an exclusion. A measurement that didn't resolve: fix the bench's probe or the circuit, not the limit.",
     "rules": "Change via or track sizes on the board, or pick the fabricator profile that was actually agreed.",
     "em_crosscheck": "Follow metrics.diagnosis: fix the named outlier solver and rerun, or change the cross-section if the verdict is design_off_target.",
     "cascade": "Change the stage table only with a datasheet or measurement behind it.",
     "hdi": "Fix microvia layer spans/stack depth or aspect ratio in layout/stackup, tune differential-pair skew (hdi.tune_pair_skew), or assign distinct zone priorities on overlapping copper pours.",
+    "hsi_integrity": "Move interfering non-ground tracks or keepouts off the reference plane under HSI/clock traces, add companion GND return vias within 1.2 mm of transition vias, and increase 3W/5W spacing from parallel aggressors.",
+    "pin_contracts": "Fix schematic/netlist pin wiring against the component datasheet (NC pins left open, regulator EN/MODE/FB roles, supervisor SENSE/MR thresholds, balun ports, RF chain endpoints).",
     "requirements": "Clear the stale or missed checks listed. A requirement changes only when a person changes it.",
 }
 
