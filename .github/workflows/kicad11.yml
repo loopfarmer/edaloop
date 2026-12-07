@@ -145,11 +145,15 @@ jobs:
           (work / "zones.json").write_text(json.dumps({"zones": [{"name": "ci_gnd_zone", "net": "GND", "layer": "B.Cu", "priority": 1, "clearance_mm": 0.25, "min_thickness_mm": 0.2, "pts": [[2.0, 2.0], [18.0, 2.0], [18.0, 18.0], [2.0, 18.0]]}]}))
           (work / "voids.json").write_text(json.dumps({"layer": "In1.Cu", "voids": [{"name": "rf_pad_antipad:J1.1", "pts": [[3.0, 9.0], [7.0, 9.0], [7.0, 11.0], [3.0, 11.0]]}]}))
 
-          env = {**os.environ, "EDALOOP_KICAD_CLI": cli, "PYTHONPATH": str(Path("src").resolve())}
+          env = {**os.environ, "EDALOOP_KICAD_CLI": cli, "PYTHONPATH": str(Path("src/edaloop").resolve())}
           ops = str(Path("src/edaloop/kicad_ipc_ops.py").resolve())
 
           def run_op(*args):
-              r = subprocess.run([py, ops, *args], env=env, capture_output=True, text=True, check=True)
+              r = subprocess.run([py, ops, *args], env=env, capture_output=True, text=True)
+              if r.returncode != 0:
+                  print("STDOUT:", r.stdout)
+                  print("STDERR:", r.stderr)
+                  raise SystemExit(f"{args[0]} failed with {r.returncode}")
               return json.loads(r.stdout.strip().splitlines()[-1])
 
           assert run_op("add_locked", str(test_pcb), str(work / "tracks.json"), str(test_pcb))["added"] == 1
