@@ -285,13 +285,331 @@ def audit_zone_priorities(board: Board, cfg: dict | None = None) -> tuple[dict, 
     return {"copper_zones": len(zones), "collisions": collisions, "collision_count": len(collisions)}, findings
 
 
+def _ref_planes_by_layer(board: Board, route_cfg: dict | None = None) -> dict[str, list[str]]:
+    """Adjacent reference plane layer(s) for each copper layer on the board."""
+    layers = board.copper_layers() or ["F.Cu", "B.Cu"]
+    explicit_top = list((route_cfg or {}).get("reference_layers") or [])
+    refs: dict[str, list[str]] = {}
+    if len(layers) <= 2:
+        top, bot = layers[0], layers[-1]
+        refs[top] = explicit_top or [bot]
+        refs[bot] = [top]
+        return refs
+    for i, lyr in enumerate(layers):
+        if i == 0:
+            refs[lyr] = explicit_top or [layers[1]]
+        elif i == len(layers) - 1:
+            refs[lyr] = [layers[-2]]
+        else:
+            refs[lyr] = [layers[i - 1], layers[i + 1]]
+    return refs
+
+
+def _ref_gap_mm(board: Board, layer: str, refs: list[str], default_mm: float = 0.2) -> float:
+    gaps = board.dielectric_gaps_mm()
+    found = [gaps[(layer, r)] for r in refs if (layer, r) in gaps]
+    return min(found) if found else default_mm
+
+
+def _parallel_overlap_mm(
+    a_start: tuple[float, float], a_end: tuple[float, float],
+    b_start: tuple[float, float], b_end: tuple[float, float],
+    cos_min: float = 0.9,
+) -> float:
+    """Projected parallel overlap length (mm) between two nearly collinear segments."""
+    va = (a_end[0] - a_start[0], a_end[1] - a_start[1])
+    vb = (b_end[0] - b_start[0], b_end[1] - b_start[1])
+    la, lb = math.hypot(*va), math.hypot(*vb)
+    if la < 1e-6 or lb < 1e-6:
+        return 0.0
+    ua = (va[0] / la, va[1] / la)
+    ub = (vb[0] / lb, vb[1] / lb)
+    if abs(ua[0] * ub[0] + ua[1] * ub[1]) < cos_min:
+        return 0.0
+    t0 = (b_start[0] - a_start[0]) * ua[0] + (b_start[1] - a_start[1]) * ua[1]
+    t1 = (b_end[0] - a_start[0]) * ua[0] + (b_end[1] - a_start[1]) * ua[1]
+    lo, hi = min(t0, t1), max(t0, t1)
+    return max(0.0, min(la, hi) - max(0.0, lo))
+
+
+def companion_return_vias(
+    signal_vias: list[dict | Track],
+    existing_vias: list | tuple = (),
+    pads: list[dict] = (),
+    tracks: list[Track] = (),
+    ground_net: str = "GND",
+    offset_mm: float = 0.65,
+    via_size: float = 0.56,
+    via_drill: float = 0.254,
+    clearance_mm: float = 0.18,
+    outline: tuple[float, float, float, float] | None = None,
+) -> list[dict]:
+    """Generate DRC-safe companion GND return vias beside HSI / clock layer-transition vias."""
+    from .geometry import point_rect, point_seg
+
+    sig_pts: list[tuple[float, float, float, str]] = []
+    for v in signal_vias:
+        if isinstance(v, Track):
+            sig_pts.append((float(v.start[0]), float(v.start[1]), float(v.width), str(v.net)))
+        else:
+            sig_pts.append((float(v["x"]), float(v["y"]), float(v.get("size", 0.3)), str(v.get("net", ""))))
+    if not sig_pts:
+        return []
+
+    taken_vias: list[tuple[float, float, float]] = [(x, y, s) for x, y, s, _ in sig_pts]
+    for ev in existing_vias:
+        if isinstance(ev, Track):
+            taken_vias.append((float(ev.start[0]), float(ev.start[1]), float(ev.width)))
+        elif isinstance(ev, dict):
+            taken_vias.append((float(ev["x"]), float(ev["y"]), float(ev.get("size", via_size))))
+        elif isinstance(ev, (tuple, list)) and len(ev) >= 2:
+            taken_vias.append((float(ev[0]), float(ev[1]), float(ev[2]) if len(ev) > 2 else via_size))
+
+    segs = [t for t in tracks if t.kind != "via"]
+    g_rad = via_size / 2.0
+
+    def is_clear(cx: float, cy: float) -> bool:
+        if outline is not None:
+            x1, y1, x2, y2 = outline
+            if not (x1 + g_rad + 0.2 <= cx <= x2 - g_rad - 0.2 and y1 + g_rad + 0.2 <= cy <= y2 - g_rad - 0.2):
+                return False
+        for vx, vy, vs in taken_vias:
+            if math.hypot(cx - vx, cy - vy) < g_rad + vs / 2.0 + clearance_mm:
+                return False
+        for p in pads:
+            if p.get("net") == ground_net:
+                continue
+            if point_rect(cx, cy, p) < g_rad + clearance_mm:
+                return False
+        for t in segs:
+            if t.net == ground_net:
+                continue
+            if point_seg(cx, cy, t.start, t.end) < g_rad + t.width / 2.0 + clearance_mm:
+                return False
+        return True
+
+    def try_add(cands: list[tuple[float, float]]) -> bool:
+        for cx, cy in cands:
+            cx_r, cy_r = round(cx, 3), round(cy, 3)
+            if is_clear(cx_r, cy_r):
+                v_out = {
+                    "x": cx_r, "y": cy_r, "size": via_size, "drill": via_drill,
+                    "net": ground_net, "type": "through", "layers": ["F.Cu", "B.Cu"], "locked": True,
+                }
+                placed.append(v_out)
+                taken_vias.append((cx_r, cy_r, via_size))
+                return True
+        return False
+
+    placed: list[dict] = []
+    paired: set[int] = set()
+    # Pair nearby diff-pair vias (< 2.5 mm) so symmetric return vias flank the P/N transition axis.
+    for i, (x1, y1, _, n1) in enumerate(sig_pts):
+        if i in paired:
+            continue
+        best_j, best_d = None, 2.5
+        for j, (x2, y2, _, n2) in enumerate(sig_pts):
+            if j <= i or j in paired or n1 == n2:
+                continue
+            d = math.hypot(x2 - x1, y2 - y1)
+            if 1e-4 < d <= best_d:
+                best_d, best_j = d, j
+        if best_j is not None:
+            paired.add(i)
+            paired.add(best_j)
+            x2, y2, _, _ = sig_pts[best_j]
+            mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            dx, dy = (x2 - x1) / best_d, (y2 - y1) / best_d
+            nx, ny = -dy, dx
+            # Orthogonal flanking return vias on both sides of the pair midpoint, plus radial fallbacks.
+            for side in (1.0, -1.0):
+                cands = [
+                    (mx + side * nx * (offset_mm + r), my + side * ny * (offset_mm + r))
+                    for r in (0.0, 0.2, 0.4)
+                ] + [
+                    ((x1 if side > 0 else x2) + (offset_mm + 0.1) * math.cos(a),
+                     (y1 if side > 0 else y2) + (offset_mm + 0.1) * math.sin(a))
+                    for a in (k * math.pi / 4.0 for k in range(8))
+                ]
+                try_add(cands)
+
+    for i, (vx, vy, vs, _) in enumerate(sig_pts):
+        if i in paired:
+            continue
+        base_r = max(offset_mm, g_rad + vs / 2.0 + clearance_mm + 0.05)
+        cands = [
+            (vx + r * math.cos(k * math.pi / 4.0), vy + r * math.sin(k * math.pi / 4.0))
+            for r in (base_r, base_r + 0.25, base_r + 0.5)
+            for k in range(8)
+        ]
+        try_add(cands)
+    return placed
+
+
+def audit_hsi_integrity(
+    board: Board,
+    cfg: dict | None = None,
+    route_cfg: dict | None = None,
+    rf_nets: set[str] | None = None,
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Audit HSI diff-pairs & clocks for split-plane crossings, transition return vias, and 3W/5W crosstalk."""
+    from .geometry import seg_seg
+
+    c = dict(cfg or {})
+    rc = dict(route_cfg or {})
+    ground_nets = set(c.get("ground_nets") or rc.get("keep_nets") or ["GND"])
+    pairs = list(c.get("diff_pairs") or c.get("hsi_pairs") or rc.get("hsi_pairs") or [])
+    if bool(c.get("auto_discover", False)):
+        known = {(p["pos"], p["neg"]) for p in pairs}
+        routed_nets = {t.net for t in board.tracks if t.kind != "via" and t.net}
+        for row in _discover_pairs(routed_nets):
+            if (row["pos"], row["neg"]) not in known:
+                pairs.append(row)
+    clocks = [str(n) for n in (c.get("hsi_clocks") or c.get("clocks") or rc.get("hsi_clocks") or rc.get("clocks") or [])]
+
+    pair_mates: dict[str, set[str]] = {}
+    hsi_nets: set[str] = set()
+    for p in pairs:
+        pos, neg = str(p["pos"]), str(p["neg"])
+        hsi_nets.update((pos, neg))
+        pair_mates.setdefault(pos, set()).add(neg)
+        pair_mates.setdefault(neg, set()).add(pos)
+    clock_nets = set(clocks)
+    watched_nets = (hsi_nets | clock_nets) - set(rf_nets or ()) - ground_nets
+
+    segs = [t for t in board.tracks if t.kind != "via"]
+    vias = [t for t in board.tracks if t.kind == "via"]
+    gnd_vias = [(v.start[0], v.start[1]) for v in vias if v.net in ground_nets]
+    refs_map = _ref_planes_by_layer(board, rc)
+    layers_list = board.copper_layers() or ["F.Cu", "B.Cu"]
+
+    keepouts_by_layer: dict[str, list[Polygon]] = {}
+    for z in board.zones():
+        if not z["is_keepout"] or len(z["outline"]) < 3:
+            continue
+        poly = Polygon(z["outline"])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if not poly.is_empty:
+            for lyr in z["layers"]:
+                keepouts_by_layer.setdefault(lyr, []).append(poly)
+
+    segs_by_layer: dict[str, list[Track]] = {}
+    for t in segs:
+        segs_by_layer.setdefault(t.layer, []).append(t)
+
+    ref_margin = float(c.get("reference_margin_mm", 0.5))
+    max_ret_mm = float(c.get("return_via_max_mm", 1.2))
+    xtalk_min_run = float(c.get("crosstalk_min_run_mm", 2.0))
+    xtalk_override = c.get("crosstalk_ratio")
+
+    split_crossings = 0
+    missing_return_vias = 0
+    crosstalk_violations = 0
+    findings: list[tuple[str, str, str]] = []
+    seen_ids: set[str] = set()
+
+    def add_finding(fid: str, msg: str, sev: str) -> None:
+        if fid not in seen_ids:
+            seen_ids.add(fid)
+            findings.append((fid, msg, sev))
+
+    from shapely.geometry import LineString
+
+    # 1. Reference-plane split crossings (tracks or keepouts on reference planes under HSI/clock tracks)
+    for t in segs:
+        if t.net not in watched_nets:
+            continue
+        ref_layers = refs_map.get(t.layer, [])
+        t_line = LineString([t.start, t.end])
+        for rl in ref_layers:
+            for intr in segs_by_layer.get(rl, []):
+                if intr.net in ground_nets:
+                    continue
+                if seg_seg(t.start, t.end, intr.start, intr.end) < ref_margin + t.width / 2.0 + intr.width / 2.0:
+                    split_crossings += 1
+                    add_finding(
+                        f"hsi:split_plane:{t.net}",
+                        f"{t.net} on {t.layer} crosses non-ground track '{intr.net}' on reference plane {rl} near ({intr.start[0]:.2f}, {intr.start[1]:.2f})",
+                        "error",
+                    )
+                    break
+            for kp in keepouts_by_layer.get(rl, []):
+                if kp.intersects(t_line):
+                    split_crossings += 1
+                    add_finding(
+                        f"hsi:split_plane:{t.net}",
+                        f"{t.net} on {t.layer} crosses keepout/split void in reference plane {rl} near ({t.start[0]:.2f}, {t.start[1]:.2f})",
+                        "error",
+                    )
+                    break
+
+    # 2. Layer-transition companion GND return via check
+    for v in vias:
+        if v.net not in watched_nets:
+            continue
+        # On 4+ layer boards, transitioning layers changes reference plane (or crosses cavity) unless both ends share a single plane.
+        v_lyrs = list(v.layers) if len(v.layers) >= 2 else [layers_list[0], layers_list[-1]]
+        end_refs = [set(refs_map.get(lyr, [])) for lyr in (v_lyrs[0], v_lyrs[-1])]
+        needs_ret = len(layers_list) > 2 or not (end_refs[0] & end_refs[1])
+        if not needs_ret:
+            continue
+        nearest = min((math.dist(v.start, g) for g in gnd_vias), default=math.inf)
+        if nearest > max_ret_mm:
+            missing_return_vias += 1
+            add_finding(
+                f"hsi:missing_return_via:{v.net}",
+                f"{v.net} transition via at ({v.start[0]:.2f}, {v.start[1]:.2f}) has no GND return via within {max_ret_mm:g} mm (nearest {nearest:.2f} mm)",
+                "error",
+            )
+
+    # 3. 3W / 5W co-planar aggressor-to-victim crosstalk check
+    for vseg in segs:
+        if vseg.net not in watched_nets:
+            continue
+        h_mm = _ref_gap_mm(board, vseg.layer, refs_map.get(vseg.layer, []))
+        ratio = float(xtalk_override) if xtalk_override is not None else (5.0 if vseg.net in clock_nets else 3.0)
+        guard_gap = max(ratio * h_mm, ratio * vseg.width)
+        mates = pair_mates.get(vseg.net, set())
+        for aseg in segs_by_layer.get(vseg.layer, []):
+            if aseg.net == vseg.net or aseg.net in mates or aseg.net in ground_nets:
+                continue
+            center_d = seg_seg(vseg.start, vseg.end, aseg.start, aseg.end)
+            edge_gap = center_d - (vseg.width + aseg.width) / 2.0
+            if edge_gap >= guard_gap:
+                continue
+            ov = _parallel_overlap_mm(vseg.start, vseg.end, aseg.start, aseg.end)
+            if ov >= xtalk_min_run:
+                crosstalk_violations += 1
+                sev = "error" if (edge_gap < 2.0 * h_mm and ov >= 5.0) else "warning"
+                add_finding(
+                    f"hsi:crosstalk:{aseg.net}:{vseg.net}",
+                    f"{aseg.net} runs {ov:.1f} mm parallel to {vseg.net} on {vseg.layer} with {max(0.0, edge_gap):.2f} mm edge gap (guard {guard_gap:.2f} mm, {ratio:g}W/H)",
+                    sev,
+                )
+
+    metrics = {
+        "watched_nets": len(watched_nets),
+        "split_crossings": split_crossings,
+        "missing_return_vias": missing_return_vias,
+        "crosstalk_violations": crosstalk_violations,
+    }
+    return metrics, findings
+
+
 def audit(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]]:
-    """Run all HDI / mixed-signal audits (vias, diff pairs, zone priorities)."""
+    """Run all HDI / mixed-signal audits (vias, diff pairs, zone priorities, and HSI integrity)."""
     c = dict(cfg or {})
     v_metrics, v_find = audit_vias(board, c)
     d_metrics, d_find = audit_diff_pairs(board, c)
     z_metrics, z_find = audit_zone_priorities(board, c)
-    return {"vias": v_metrics, "diff_pairs": d_metrics, "zones": z_metrics}, [*v_find, *d_find, *z_find]
+    all_findings = [*v_find, *d_find, *z_find]
+    metrics = {"vias": v_metrics, "diff_pairs": d_metrics, "zones": z_metrics}
+    if any(c.get(k) for k in ("hsi_pairs", "diff_pairs", "hsi_clocks", "clocks")) or d_metrics["pair_count"] > 0:
+        i_metrics, i_find = audit_hsi_integrity(board, c)
+        metrics["integrity"] = i_metrics
+        all_findings.extend(i_find)
+    return metrics, all_findings
 
 
 def _octilinear_join(a: tuple[float, float], b: tuple[float, float]) -> list[tuple[float, float]]:
@@ -304,7 +622,33 @@ def _octilinear_join(a: tuple[float, float], b: tuple[float, float]) -> list[tup
     return [a, mid, b]
 
 
-def plan_coupled_pair(
+def _pair_segments_clear(segs: list[dict], obstacles, net_pair: tuple[str, str], extra_segs: list[dict] | None = None) -> bool:
+    """Check whether all segments in a pair clear Obstacles (ignoring own partner net except P/N spacing)."""
+    if obstacles is None:
+        return True
+    pos_net, neg_net = net_pair
+    for s in segs:
+        a, b, w = tuple(s["start"]), tuple(s["end"]), float(s["width"])
+        # Temporarily rely on obstacles.clear for foreign items
+        for p in getattr(obstacles, "pads", ()):
+            if p["net"] not in net_pair:
+                from .geometry import seg_rect
+                if seg_rect(a, b, p) < obstacles.clearance + w / 2.0:
+                    return False
+        for t in getattr(obstacles, "tracks", ()):
+            if t.net not in net_pair:
+                from .geometry import seg_seg
+                if seg_seg(a, b, t.start, t.end) < obstacles.clearance + w / 2.0 + t.width / 2.0:
+                    return False
+        for line in list(getattr(obstacles, "lines", ())) + list(extra_segs or ()):
+            if line["net"] not in net_pair:
+                from .geometry import seg_seg
+                if seg_seg(a, b, tuple(line["start"]), tuple(line["end"])) < obstacles.clearance + w / 2.0 + float(line["width"]) / 2.0:
+                    return False
+    return True
+
+
+def _build_coupled_candidate(
     pos_net: str,
     neg_net: str,
     start_pos: tuple[float, float],
@@ -313,27 +657,22 @@ def plan_coupled_pair(
     end_neg: tuple[float, float],
     width_mm: float,
     gap_mm: float,
-    layer: str = "F.Cu",
-    via_layers: tuple[str, str] | None = None,
-    via_size: float = 0.25,
-    via_drill: float = 0.1,
-) -> dict:
-    """Plan coupled parallel octilinear segments (and optional microvia launches) for a differential pair."""
+    layer: str,
+    offset_mm: float = 0.0,
+) -> tuple[list[dict], float, float]:
     ms = ((start_pos[0] + start_neg[0]) / 2.0, (start_pos[1] + start_neg[1]) / 2.0)
     me = ((end_pos[0] + end_neg[0]) / 2.0, (end_pos[1] + end_neg[1]) / 2.0)
     dx, dy = me[0] - ms[0], me[1] - ms[1]
     length = math.hypot(dx, dy)
-    if length < 1e-6:
-        raise ValueError("start and end midpoints coincide")
     ux, uy = dx / length, dy / length
     nx, ny = -uy, ux
-    # Preserve the polarity side chosen at the launch pads.
     side = 1.0 if ((start_pos[0] - ms[0]) * nx + (start_pos[1] - ms[1]) * ny) >= 0 else -1.0
     half = (width_mm + gap_mm) / 2.0
-    p_off, n_off = (side * half * nx, side * half * ny), (-side * half * nx, -side * half * ny)
+    p_off = (side * half * nx, side * half * ny)
+    n_off = (-side * half * nx, -side * half * ny)
     trim = min(length * 0.2, max(half * 2.0, 0.25))
-    cs = (ms[0] + ux * trim, ms[1] + uy * trim)
-    ce = (me[0] - ux * trim, me[1] - uy * trim)
+    cs = (ms[0] + ux * trim + nx * offset_mm, ms[1] + uy * trim + ny * offset_mm)
+    ce = (me[0] - ux * trim + nx * offset_mm, me[1] - uy * trim + ny * offset_mm)
     trunk_pts_pos = [(round(cs[0] + p_off[0], 4), round(cs[1] + p_off[1], 4)),
                      (round(ce[0] + p_off[0], 4), round(ce[1] + p_off[1], 4))]
     trunk_pts_neg = [(round(cs[0] + n_off[0], 4), round(cs[1] + n_off[1], 4)),
@@ -349,14 +688,63 @@ def plan_coupled_pair(
         ]
 
     segments = to_segs(pos_net, pos_pts) + to_segs(neg_net, neg_pts)
+    pos_len = sum(math.dist(a, b) for a, b in zip(pos_pts, pos_pts[1:]))
+    neg_len = sum(math.dist(a, b) for a, b in zip(neg_pts, neg_pts[1:]))
+    return segments, pos_len, neg_len
+
+
+def plan_coupled_pair(
+    pos_net: str,
+    neg_net: str,
+    start_pos: tuple[float, float],
+    start_neg: tuple[float, float],
+    end_pos: tuple[float, float],
+    end_neg: tuple[float, float],
+    width_mm: float,
+    gap_mm: float,
+    layer: str = "F.Cu",
+    via_layers: tuple[str, str] | None = None,
+    via_size: float = 0.25,
+    via_drill: float = 0.1,
+    obstacles=None,
+    clearance_mm: float = 0.1,
+) -> dict:
+    """Plan coupled parallel octilinear segments (and optional microvia launches) for a differential pair.
+
+    When `obstacles` is supplied, tests orthogonal trunk detours and selects the shortest clear path.
+    """
+    ms = ((start_pos[0] + start_neg[0]) / 2.0, (start_pos[1] + start_neg[1]) / 2.0)
+    me = ((end_pos[0] + end_neg[0]) / 2.0, (end_pos[1] + end_neg[1]) / 2.0)
+    if math.hypot(me[0] - ms[0], me[1] - ms[1]) < 1e-6:
+        raise ValueError("start and end midpoints coincide")
+
+    offsets = (0.0,) if obstacles is None else (0.0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.8, -1.8, 2.6, -2.6, 3.6, -3.6)
+    chosen = None
+    best_total = float("inf")
+    fallback = None
+    for off in offsets:
+        segs, pos_len, neg_len = _build_coupled_candidate(
+            pos_net, neg_net, start_pos, start_neg, end_pos, end_neg, width_mm, gap_mm, layer, offset_mm=off,
+        )
+        if fallback is None:
+            fallback = (segs, pos_len, neg_len)
+        if obstacles is None:
+            chosen = (segs, pos_len, neg_len)
+            break
+        if _pair_segments_clear(segs, obstacles, (pos_net, neg_net)):
+            total = pos_len + neg_len
+            if total < best_total:
+                best_total = total
+                chosen = (segs, pos_len, neg_len)
+                if off == 0.0:
+                    break
+    segments, pos_len, neg_len = chosen or fallback
     vias = []
     if via_layers is not None:
         vtype = "micro" if via_layers[0] != via_layers[1] else "through"
         for net, pt in ((pos_net, start_pos), (neg_net, start_neg), (pos_net, end_pos), (neg_net, end_neg)):
             vias.append({"x": round(pt[0], 4), "y": round(pt[1], 4), "size": via_size, "drill": via_drill,
                          "net": net, "type": vtype, "layers": list(via_layers)})
-    pos_len = sum(math.dist(a, b) for a, b in zip(pos_pts, pos_pts[1:]))
-    neg_len = sum(math.dist(a, b) for a, b in zip(neg_pts, neg_pts[1:]))
     return {"segments": segments, "vias": vias, "pos_length_mm": round(pos_len, 4), "neg_length_mm": round(neg_len, 4)}
 
 
@@ -414,3 +802,246 @@ def tune_pair_skew(
     ]
     new_len = sum(math.dist(s["start"], s["end"]) for s in segs)
     return {"segments": segs, "added_mm": round(new_len - length, 5), "bumps": bumps, "amplitude_mm": round(amp, 5)}
+
+
+def _meander_clears(cand_segs: list[dict], partner_segs: list[dict], obstacles, clearance_mm: float) -> bool:
+    from .geometry import seg_rect, seg_seg
+    for cs in cand_segs:
+        a, b, w = tuple(cs["start"]), tuple(cs["end"]), float(cs["width"])
+        net = cs["net"]
+        lyr = cs["layer"]
+        for ps in partner_segs:
+            if ps.get("layer") != lyr:
+                continue
+            if seg_seg(a, b, tuple(ps["start"]), tuple(ps["end"])) < w / 2.0 + float(ps["width"]) / 2.0 + clearance_mm:
+                return False
+        if obstacles is not None:
+            for p in getattr(obstacles, "pads", ()):
+                if p["net"] != net and seg_rect(a, b, p) < obstacles.clearance + w / 2.0:
+                    return False
+            for t in getattr(obstacles, "tracks", ()):
+                if t.net != net and (t.kind == "via" or t.layer == lyr):
+                    if seg_seg(a, b, t.start, t.end) < obstacles.clearance + w / 2.0 + t.width / 2.0:
+                        return False
+            for line in getattr(obstacles, "lines", ()):
+                if line["net"] != net and line.get("layer", lyr) == lyr:
+                    if seg_seg(a, b, tuple(line["start"]), tuple(line["end"])) < obstacles.clearance + w / 2.0 + float(line["width"]) / 2.0:
+                        return False
+    return True
+
+
+def tune_pair_skew_corridor(
+    segments: list[dict],
+    delta_mm: float,
+    obstacles=None,
+    min_gap_mm: float | None = None,
+    max_amp_sweep: tuple[float, ...] = (0.45, 0.75, 1.1, 1.5, 2.2),
+    clearance_mm: float = 0.1,
+    partner_segments: list[dict] | None = None,
+) -> dict:
+    """Corridor-aware multi-segment skew tuning: distributes `delta_mm` across eligible segments while checking clearances."""
+    if delta_mm <= 1e-6:
+        return {"segments": list(segments), "added_mm": 0.0, "tuned_segments": 0}
+    out = [dict(s) for s in segments]
+    partner = list(partner_segments or ())
+    remaining = float(delta_mm)
+    added_total = 0.0
+    tuned_count = 0
+
+    # Longest segments first give the most meander headroom per bump.
+    order = sorted(range(len(out)), key=lambda i: -math.dist(out[i]["start"], out[i]["end"]))
+    for idx in order:
+        if remaining <= 1e-4:
+            break
+        seg = out[idx]
+        length = math.dist(seg["start"], seg["end"])
+        w = float(seg["width"])
+        gap = float(min_gap_mm) if min_gap_mm is not None else 3.0 * w
+        pitch = w + gap
+        usable = length - 2 * max(pitch, 0.2)
+        if usable < pitch:
+            continue
+        max_bumps = max(1, int(usable // (2 * pitch)))
+        placed_res = None
+        for amp_lim in max_amp_sweep:
+            cap_add = min(remaining, 2.0 * max_bumps * amp_lim)
+            if cap_add <= 1e-4:
+                continue
+            for side in (1, -1):
+                try:
+                    res = tune_pair_skew(seg, cap_add, min_gap_mm=gap, max_amp_mm=amp_lim, side=side)
+                except ValueError:
+                    continue
+                if _meander_clears(res["segments"], partner, obstacles, clearance_mm):
+                    placed_res = res
+                    break
+            if placed_res is not None:
+                break
+        if placed_res is not None:
+            out[idx:idx + 1] = placed_res["segments"]
+            # Shift indices if we replaced 1 segment with N segments -> simpler to re-resolve remaining iteratively;
+            # break and recurse on updated list if more skew remains!
+            added_total += placed_res["added_mm"]
+            remaining -= placed_res["added_mm"]
+            tuned_count += 1
+            if remaining > 1e-4:
+                rest = tune_pair_skew_corridor(
+                    out, remaining, obstacles=obstacles, min_gap_mm=min_gap_mm,
+                    max_amp_sweep=max_amp_sweep, clearance_mm=clearance_mm, partner_segments=partner,
+                )
+                return {
+                    "segments": rest["segments"],
+                    "added_mm": round(added_total + rest["added_mm"], 5),
+                    "tuned_segments": tuned_count + rest["tuned_segments"],
+                }
+            break
+    return {"segments": out, "added_mm": round(added_total, 5), "tuned_segments": tuned_count}
+
+
+def balance_pair_vias(
+    pos_segs: list[dict],
+    neg_segs: list[dict],
+    pos_vias: list[dict],
+    neg_vias: list[dict],
+    alt_layer: str = "In4.Cu",
+    via_size: float = 0.25,
+    via_drill: float = 0.1,
+    breakout_hops: int = 3,
+) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+    """Equalize via counts on a differential pair by walking past up to `breakout_hops` short (<1 mm) stubs."""
+    p_segs = [dict(s) for s in pos_segs]
+    n_segs = [dict(s) for s in neg_segs]
+    p_vias = [dict(v) for v in pos_vias]
+    n_vias = [dict(v) for v in neg_vias]
+    diff = len(p_vias) - len(n_vias)
+    if diff == 0:
+        return p_segs, n_segs, p_vias, n_vias
+
+    segs, vias = (n_segs, n_vias) if diff > 0 else (p_segs, p_vias)
+    needed = abs(diff)
+    # Walk segments skipping up to `breakout_hops` short BGA breakout stubs (< 1.0 mm) to find an inner landing segment.
+    chosen_idx = None
+    skipped = 0
+    for idx, s in enumerate(segs):
+        slen = math.dist(s["start"], s["end"])
+        if slen < 1.0 and skipped < breakout_hops and idx + 1 < len(segs):
+            skipped += 1
+            continue
+        if slen >= 0.6:
+            chosen_idx = idx
+            break
+    if chosen_idx is None and segs:
+        chosen_idx = max(range(len(segs)), key=lambda i: math.dist(segs[i]["start"], segs[i]["end"]))
+    if chosen_idx is not None and needed >= 1:
+        s = segs[chosen_idx]
+        ax, ay = s["start"]
+        bx, by = s["end"]
+        slen = math.dist((ax, ay), (bx, by))
+        if slen >= 0.4:
+            # Add a matched hop (or pairs of vias) inside the open segment.
+            p1 = (round(ax + 0.35 * (bx - ax), 4), round(ay + 0.35 * (by - ay), 4))
+            p2 = (round(ax + 0.65 * (bx - ax), 4), round(ay + 0.65 * (by - ay), 4))
+            net, w, lyr = s["net"], float(s["width"]), s["layer"]
+            segs[chosen_idx:chosen_idx + 1] = [
+                {"net": net, "start": [ax, ay], "end": list(p1), "width": w, "layer": lyr},
+                {"net": net, "start": list(p1), "end": list(p2), "width": w, "layer": alt_layer},
+                {"net": net, "start": list(p2), "end": [bx, by], "width": w, "layer": lyr},
+            ]
+            # Even diff adds 2 vias; if odd diff remains, first via transitions once and pairs balance cleanly.
+            vias.append({"x": p1[0], "y": p1[1], "size": via_size, "drill": via_drill, "net": net, "type": "micro", "layers": [lyr, alt_layer]})
+            if needed >= 2:
+                vias.append({"x": p2[0], "y": p2[1], "size": via_size, "drill": via_drill, "net": net, "type": "micro", "layers": [alt_layer, lyr]})
+    return p_segs, n_segs, p_vias, n_vias
+
+
+def route_hsi_pairs(
+    board: Board,
+    pairs_cfg: list[dict],
+    clearance_mm: float = 0.1,
+    allowed_layers: list[str] | None = None,
+    reference_layers: tuple[str, ...] = ("In1.Cu",),
+) -> tuple[list[dict], list[dict], dict]:
+    """Route declared HSI differential pairs with obstacle avoidance, via balance, and corridor skew tuning."""
+    from . import route_classes
+    all_pads = board.all_pads()
+    by_net_pads: dict[str, list[dict]] = {}
+    for pad in all_pads:
+        if pad["net"]:
+            by_net_pads.setdefault(pad["net"], []).append(pad)
+    copper = board.copper_layers() or ["F.Cu", "B.Cu"]
+    candidates = [lyr for lyr in (allowed_layers or copper) if lyr not in reference_layers] or ["F.Cu"]
+    default_layer = candidates[0]
+
+    # Prefer inner stripline layer if board has >2 copper layers and an inner layer is allowed.
+    inner_cands = [lyr for lyr in candidates if lyr not in ("F.Cu", "B.Cu")]
+    if inner_cands:
+        default_layer = inner_cands[0]
+
+    obs_by_layer = {lyr: route_classes.Obstacles(board, lyr, clearance_mm) for lyr in set([default_layer, *candidates])}
+    all_segs: list[dict] = []
+    all_vias: list[dict] = []
+    report: list[dict] = []
+
+    for row in pairs_cfg:
+        pos_net = str(row["pos"])
+        neg_net = str(row["neg"])
+        p_pads = by_net_pads.get(pos_net, [])
+        n_pads = by_net_pads.get(neg_net, [])
+        if len(p_pads) < 2 or len(n_pads) < 2:
+            report.append({"name": row.get("name") or f"{pos_net}/{neg_net}", "status": "skipped_missing_pads"})
+            continue
+        p0, p1 = (p_pads[0]["x"], p_pads[0]["y"]), (p_pads[-1]["x"], p_pads[-1]["y"])
+        # Match nearest negative endpoints to positive endpoints.
+        n_pts = [(q["x"], q["y"]) for q in n_pads]
+        n0 = min(n_pts, key=lambda q: math.dist(p0, q))
+        n1 = max(n_pts, key=lambda q: math.dist(p0, q)) if len(n_pts) > 1 else n0
+        lyr = str(row.get("layer") or default_layer)
+        w = float(row.get("width_mm", 0.14))
+        gap = float(row.get("gap_mm", 0.14))
+        max_skew = float(row.get("max_skew_mm", 0.25))
+        obs = obs_by_layer.setdefault(lyr, route_classes.Obstacles(board, lyr, clearance_mm))
+        via_span = None
+        if lyr not in ("F.Cu", "B.Cu") and "F.Cu" in p_pads[0]["layers"]:
+            via_span = ("F.Cu", lyr)
+
+        planned = plan_coupled_pair(
+            pos_net, neg_net, p0, n0, p1, n1, w, gap, layer=lyr, via_layers=via_span, obstacles=obs, clearance_mm=clearance_mm,
+        )
+        p_segs = [s for s in planned["segments"] if s["net"] == pos_net]
+        n_segs = [s for s in planned["segments"] if s["net"] == neg_net]
+        p_vias = [v for v in planned["vias"] if v["net"] == pos_net]
+        n_vias = [v for v in planned["vias"] if v["net"] == neg_net]
+
+        p_len = sum(math.dist(s["start"], s["end"]) for s in p_segs)
+        n_len = sum(math.dist(s["start"], s["end"]) for s in n_segs)
+        skew = abs(p_len - n_len)
+        if skew > max_skew and skew > 0.05:
+            target_delta = skew - max_skew * 0.5
+            if p_len < n_len:
+                res = tune_pair_skew_corridor(p_segs, target_delta, obstacles=obs, min_gap_mm=max(gap, 0.2), clearance_mm=clearance_mm, partner_segments=n_segs)
+                p_segs = res["segments"]
+            else:
+                res = tune_pair_skew_corridor(n_segs, target_delta, obstacles=obs, min_gap_mm=max(gap, 0.2), clearance_mm=clearance_mm, partner_segments=p_segs)
+                n_segs = res["segments"]
+
+        for s in p_segs + n_segs:
+            obs.add(s)
+        all_segs.extend(p_segs + n_segs)
+        all_vias.extend(p_vias + n_vias)
+        p_final = sum(math.dist(s["start"], s["end"]) for s in p_segs)
+        n_final = sum(math.dist(s["start"], s["end"]) for s in n_segs)
+        report.append({
+            "name": row.get("name") or f"{pos_net}/{neg_net}",
+            "layer": lyr,
+            "pos_mm": round(p_final, 3),
+            "neg_mm": round(n_final, 3),
+            "skew_mm": round(abs(p_final - n_final), 3),
+        })
+    existing_gnd = [t for t in board.tracks if t.kind == "via"]
+    return_vias = companion_return_vias(
+        all_vias, existing_gnd, all_pads, list(board.tracks), ground_net="GND", clearance_mm=max(clearance_mm, 0.15),
+    )
+    all_vias.extend(return_vias)
+    return all_segs, all_vias, {
+        "pairs": report, "segments": len(all_segs), "vias": len(all_vias), "return_vias_placed": len(return_vias),
+    }

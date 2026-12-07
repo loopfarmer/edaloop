@@ -31,12 +31,14 @@ def main(argv=None):
     d.add_argument("--fix", action="store_true", help="set up private shims under ~/.cache/edaloop")
     sub.add_parser("status", help="the gate, with staleness resolved against the current files")
     sub.add_parser("next", help="the one next action")
-    r = sub.add_parser("run", help="run a check, or 'all' for every missing or stale gated check")
-    r.add_argument("check")
+    r = sub.add_parser("run", help="run one or more checks, or 'all' for every missing or stale gated check")
+    r.add_argument("check", nargs="+")
     rt = sub.add_parser("route", help="route the unlocked nets in isolated copies and rank the results")
     rt.add_argument("--runs", type=int, default=3)
     rt.add_argument("--passes", type=int, default=20)
     rt.add_argument("--by-class", action="store_true", help="route RF, then power, then signal, with a sensor after each")
+    rt.add_argument("--router", choices=["auto", "boardroute", "krt", "freerouting"], default="auto",
+                    help="routing engine for non-RF nets (auto uses KRT by default; boardroute uses native Rust PathFinder)")
     st = sub.add_parser("stage", help="run the sensors a routing stage names in edaloop.yaml, quickest first")
     st.add_argument("name")
     a = sub.add_parser("adopt", help="replace the project board with a tournament result")
@@ -61,6 +63,8 @@ def main(argv=None):
     mk.add_argument("-o", "--output", type=Path, required=True)
     mk.add_argument("--footprints", type=Path, action="append", default=[], help="folder holding extra .pretty libraries")
     mk.add_argument("--quick", action="store_true", help="leave out the three-solver EM check, for iterating. Nothing can be released without it")
+    mk.add_argument("--refine", action="store_true", help="run edaroute refine on the placement before ground and routing")
+    mk.add_argument("--guidelines", type=Path, default=None, help="optional edaroute placement guidelines YAML")
     ev = sub.add_parser("eval", help="run the framework against known-good production boards and print a scorecard")
     ev.add_argument("samples", nargs="*", help="sample names from evaluation/samples.yaml, by default all of them")
     ev.add_argument("--level", choices=["describe", "checks", "regenerate"], default="describe", help="describe: import and read each board. checks: also run the checks on its released copper. regenerate: rebuild it from its netlist and compare")
@@ -164,7 +168,8 @@ def main(argv=None):
             return 0
         if args.cmd == "make":
             from . import boardgen
-            result = boardgen.make(args.bench, args.output, args.footprints, args.quick)
+            result = boardgen.make(args.bench, args.output, args.footprints, args.quick,
+                                   refine=args.refine, guidelines=args.guidelines)
             _out(result, True, str)
             return 0 if result.get("made") else 1
         if args.cmd == "fritzing":
@@ -231,14 +236,22 @@ def main(argv=None):
         elif args.cmd == "next":
             _out(controller.next_action(p), True, str)
         elif args.cmd == "run":
-            if args.check == "all":
-                data = controller.run_all(p)
-                _out(data, args.json, lambda x: _table(x, ["check", "status", "seconds", "summary"]))
-            else:
-                ev = checks.run_check(p, args.check)
-                _out(ev.__dict__, args.json, lambda e: f"{e['check']}: {e['status']} - {e['summary']}" + "".join(
-                    f"\n  {'waived ' if f['waived_by'] else ''}{f['severity']}: {f['message']}" for f in e['findings'][:25]))
-                return 0 if ev.status in ("pass", "warn") else 1
+            with toolchain.ipc_session():
+                if len(args.check) == 1 and args.check[0] == "all":
+                    data = controller.run_all(p)
+                    _out(data, args.json, lambda x: _table(x, ["check", "status", "seconds", "summary"]))
+                elif len(args.check) == 1:
+                    ev = checks.run_check(p, args.check[0])
+                    _out(ev.__dict__, args.json, lambda e: f"{e['check']}: {e['status']} - {e['summary']}" + "".join(
+                        f"\n  {'waived ' if f['waived_by'] else ''}{f['severity']}: {f['message']}" for f in e['findings'][:25]))
+                    return 0 if ev.status in ("pass", "warn") else 1
+                else:
+                    for n in args.check:
+                        checks.require_check(n)
+                    data = [checks.run_check(p, n) for n in args.check]
+                    rows = [{"check": e.check, "status": e.status, "seconds": e.seconds, "summary": e.summary} for e in data]
+                    _out(rows if args.json else rows, args.json, lambda x: _table(x, ["check", "status", "seconds", "summary"]))
+                    return 0 if all(e.status in ("pass", "warn") for e in data) else 1
         elif args.cmd == "stage":
             names = (p.section("stages") or {}).get(args.name)
             if not names:
@@ -259,7 +272,8 @@ def main(argv=None):
                                        rf_target_ohm=float((rf.get("impedance") or {}).get("target", 50)),
                                        reference_layers=tuple(cfg.get("reference_layers") or ("In1.Cu",)),
                                        power_layers=tuple(cfg["power_layers"]) if cfg.get("power_layers") else None,
-                                 layer_costs=cfg.get("layer_costs"))
+                                       layer_costs=cfg.get("layer_costs"),
+                                       router=getattr(args, "router", cfg.get("router", "auto")))
             _out(data, True, str)
         elif args.cmd == "route":
             data = route.tournament(p, args.runs, args.passes)

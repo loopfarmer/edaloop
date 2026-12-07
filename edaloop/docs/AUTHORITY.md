@@ -18,6 +18,10 @@ Each question has one authority. Each entry records the evidence behind the choi
 | DC, transient, noise | ngspice on KiCad's netlist | circuitRF has none of these. A part with no model fails the bench. |
 | Heating and drop | `power`, first-order | DRC passed 1.5 A through 0.2 mm, a 49 C rise. |
 | Heating and drop with pours | `thermal_field` (`boardfield`) | The IPC-2221 screen gave 49 C on a trace beside copper where the field solve gave 12 C. Checked against closed forms, not yet against a real board. |
+| AC PDN impedance & decoupling loop ESL | `pdn` (`pdn.py`) | Evaluates 10 kHz–500 MHz $\|Z_{\text{PDN}}(f)\|$ against $Z_{\text{target}}$ from real capacitor values, via/trace mounting loop inductance, and plane cavity capacitance. |
+| Pin roles & RF chain continuity | `pin_contracts` (`pin_contracts.py`) | Boards passed ERC 0 and DRC 0 while balun RF landed on NC pins, regulator EN landed on MODE, or supervisor thresholds never released. Netlist-level pin contracts catch dead wiring before simulation or fab. |
+| HSI return paths & crosstalk | `hsi_integrity` (`hdi.py`) | Split-plane crossings, un-stitched via transitions, and parallel 3W/5W crosstalk pass KiCad DRC cleanly while breaking high-speed differential pairs and sample clocks. |
+| Fast RF hop screen (`--quick`) | `em_hops_fast` (`em_hops.py`) | 2.5D ABCD cross-section + wide-pad shunt capacitance model for fast `--quick` iteration; never substitutes for 3D `em_hops` at release. |
 | RF width | circuitRF in a loop | The chain file said 0.30 mm, which reads 55.4 ohm. A closed-form tool said 0.396 mm. The loop found the board's 0.36 mm. |
 | Router safety | `compare_copper` and the ground-via count | Freerouting scored 0 DRC errors on a board that had lost 53 stitching vias during the strip step. |
 | Requirements and waivers | A person, in `edaloop.yaml` | No MCP tool can change them. |

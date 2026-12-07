@@ -19,10 +19,14 @@ import time
 from pathlib import Path
 
 from . import power, toolchain
+from .geometry import point_rect as _point_rect
+from .geometry import point_seg as _point_seg  # noqa: F401
+from .geometry import seg_rect as _seg_rect
+from .geometry import seg_seg as _seg_seg
 from .pcbfile import Board
 
 KRT_PYTHON = Path.home() / ".cache/edaloop/krt-venv/bin/python"
-MIN_POWER_WIDTH_MM = 0.2
+MIN_POWER_WIDTH_MM = 0.3
 SIGNAL_ATTEMPTS = 4
 RETRY_WITHOUT_GAIN_S = 1200.0
 
@@ -53,49 +57,6 @@ def _nearest_on(points: list[tuple], p: tuple) -> tuple:
         if d < best_d:
             best, best_d = q, d
     return best
-
-
-def _point_rect(px: float, py: float, r: dict) -> float:
-    dx = max(abs(px - r["x"]) - r["hw"], 0.0)
-    dy = max(abs(py - r["y"]) - r["hh"], 0.0)
-    return math.hypot(dx, dy)
-
-
-def _point_seg(px: float, py: float, a: tuple, b: tuple) -> float:
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    u = max(0.0, min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / ((dx * dx + dy * dy) or 1e-12)))
-    return math.hypot(a[0] + u * dx - px, a[1] + u * dy - py)
-
-
-def _seg_rect(a: tuple, b: tuple, r: dict) -> float:
-    """Distance between a segment's centreline and a pad's box. Zero if they cross."""
-    x0, x1, y0, y1 = r["x"] - r["hw"], r["x"] + r["hw"], r["y"] - r["hh"], r["y"] + r["hh"]
-    t0, t1 = 0.0, 1.0
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    crosses = True
-    for p, q in ((-dx, a[0] - x0), (dx, x1 - a[0]), (-dy, a[1] - y0), (dy, y1 - a[1])):
-        if abs(p) < 1e-12:
-            if q < 0:
-                crosses = False
-        else:
-            t = q / p
-            if p < 0:
-                t0 = max(t0, t)
-            else:
-                t1 = min(t1, t)
-    if crosses and t0 <= t1:
-        return 0.0
-    ends = min(_point_rect(*a, r), _point_rect(*b, r))
-    corners = ((x0, y0), (x0, y1), (x1, y0), (x1, y1))
-    return min(ends, *(_point_seg(c[0], c[1], a, b) for c in corners))
-
-
-def _seg_seg(a: tuple, b: tuple, c: tuple, d: tuple) -> float:
-    def cross(o, p, q):
-        return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
-    if cross(a, b, c) * cross(a, b, d) < 0 and cross(c, d, a) * cross(c, d, b) < 0:
-        return 0.0
-    return min(_point_seg(*a, c, d), _point_seg(*b, c, d), _point_seg(*c, a, b), _point_seg(*d, a, b))
 
 
 class Obstacles:
@@ -366,13 +327,54 @@ def _spines(a: tuple, b: tuple) -> list[list[tuple]]:
     return out
 
 
+def _detour_run(
+    net: str,
+    a: dict,
+    b: dict,
+    width: float,
+    necks: list[float],
+    obstacles: Obstacles,
+    layer: str = "F.Cu",
+) -> list[dict] | None:
+    """Try octilinear midpoint detours perpendicular to chord ab when a straight hop collides with obstacles."""
+    pa, pb = (a["x"], a["y"]), (b["x"], b["y"])
+    dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+    length = math.hypot(dx, dy)
+    if length < 1e-3:
+        return None
+    ux, uy = dx / length, dy / length
+    nx, ny = -uy, ux
+    mx, my = (pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0
+    best, best_len = None, float("inf")
+    for off in (0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0):
+        wp = (round(mx + nx * off, 4), round(my + ny * off, 4))
+        for s1 in _spines(pa, wp):
+            for s2 in _spines(wp, pb):
+                pts = _octilinear_path([*s1, *s2[1:]])
+                if pts is None:
+                    continue
+                total = sum(math.dist(p, q) for p, q in zip(pts, pts[1:]))
+                if total >= best_len:
+                    continue
+                segs = []
+                last = len(pts) - 2
+                for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                    w = width if 0 < i < last or len(pts) == 2 else next((n for n in [width, *necks] if obstacles.clear(net, p, q, n)), None)
+                    if w is None or not obstacles.clear(net, p, q, w):
+                        break
+                    segs.append({"net": net, "start": p, "end": q, "width": w, "layer": layer})
+                else:
+                    best, best_len = segs, total
+    return best
+
+
 def plan_hop(net: str, a: dict, b: dict, width: float, necks: list[float], obstacles: Obstacles, layer: str = "F.Cu",
              pads: list[dict] | None = None, courtyards: dict | None = None, clearance: float = 0.2) -> tuple[list[dict], bool]:
     """The copper for one hop of an RF chain, and whether it had to leave a pad along its exit first.
 
     The hop is a spine of straight runs and 45-degree bends, necked where it must be at a fine-pitch end. If that would cross a pad of
     either end's own part on another net, each such end instead leaves its pad straight out, past its part, before it bends: see
-    `escape_run`. If nothing clears that way either, the spine is drawn as it is, and the DRC sensor reports it."""
+    `escape_run`. If the straight run collides with non-own obstacles, an octilinear detour is attempted before falling back to plain."""
     spine = _spine((a["x"], a["y"]), (b["x"], b["y"]))
     last = len(spine) - 2
     plain = [seg for i, (p, q) in enumerate(zip(spine, spine[1:]))
@@ -388,10 +390,15 @@ def plan_hop(net: str, a: dict, b: dict, width: float, necks: list[float], obsta
                                   (other["x"] - pad["x"], other["y"] - pad["y"]))
         else:
             exits[key] = None
-    if not crossing:
-        return plain, False
-    run = escape_run(net, a, b, width, necks, obstacles, exits, layer)
-    return (run, True) if run else (plain, False)
+    if crossing:
+        run = escape_run(net, a, b, width, necks, obstacles, exits, layer)
+        if run:
+            return run, True
+    if any(not obstacles.clear(net, s["start"], s["end"], s["width"]) for s in plain):
+        detour = _detour_run(net, a, b, width, necks, obstacles, layer)
+        if detour:
+            return detour, crossing
+    return plain, False
 
 
 def rf_segments(board: Board, chains: list, width: float, net_width: dict | None = None, layer: str = "F.Cu",
@@ -613,6 +620,142 @@ def _krt(board_in: Path, board_out: Path, nets: list[str], extra: list[str] | No
             "tail": (r.stdout + r.stderr).strip()[-300:] if r.returncode else ""}
 
 
+def _boardroute(
+    board_in: Path,
+    board_out: Path,
+    nets: list[str],
+    allowed_layers: list[str],
+    *,
+    power_widths: dict[str, float] | None = None,
+    layer_costs: dict[str, float] | None = None,
+    reference_layers: tuple[str, ...] = ("In1.Cu",),
+    clearance: float = 0.18,
+    grid_mm: float = 0.15,
+    hsi_pairs: list[dict] | None = None,
+    hsi_clocks: list[str] | None = None,
+    rf_nets: set[str] | list[str] = (),
+    via_size: float = 0.62,
+    via_drill: float = 0.254,
+    lock_routed: bool = False,
+    project: Path | None = None,
+) -> dict:
+    """Run native Rust `boardroute` PathFinder router and write segments/vias via `BoardEditor`."""
+    from .pcbfile import BoardEditor
+    from .thermal import _edge_bbox
+
+    rules = project_rules(project) if project and project.exists() else {}
+    via_drill = float(rules.get("via_drill") or rules.get("min_hole") or via_drill)
+    min_ann = float(rules.get("min_annular") or 0.178)
+    via_size = round(max(float(via_size), float(rules.get("via_size") or 0.56), via_drill + 2.0 * min_ann + 0.02), 3)
+
+    b = Board(board_in)
+    outline = _edge_bbox(b)
+    all_pads = b.all_pads()
+    by_net_pins: dict[str, list[dict]] = {}
+    for p in all_pads:
+        if p["net"]:
+            by_net_pins.setdefault(p["net"], []).append({
+                "x": round(p["x"], 4), "y": round(p["y"], 4), "layers": list(p["layers"]),
+            })
+
+    critical_nets = set(rf_nets) | set(hsi_clocks or ()) | {
+        str(pair[k]) for pair in (hsi_pairs or ()) for k in ("pos", "neg") if k in pair
+    }
+    clock_set = set(hsi_clocks or ()) | {
+        str(pair[k]) for pair in (hsi_pairs or ()) for k in ("pos", "neg") if k in pair
+    }
+
+    layers_spec = []
+    for i, lyr in enumerate(allowed_layers):
+        pref = "H" if i % 2 == 0 else "V"
+        layers_spec.append({"name": lyr, "cost": float((layer_costs or {}).get(lyr, 1.0 + 0.2 * i)), "preferred": pref})
+
+    keepouts = []
+    ref_voids = []
+    ref_set = set(reference_layers or ())
+    for z in b.zones():
+        if not z["is_keepout"] or len(z["outline"]) < 3:
+            continue
+        xs = [q[0] for q in z["outline"]]
+        ys = [q[1] for q in z["outline"]]
+        bounds = [min(xs), min(ys), max(xs), max(ys)]
+        for lyr in z["layers"]:
+            if lyr in ref_set:
+                ref_voids.append({"layer": lyr, "bounds": bounds})
+            else:
+                keepouts.append({"layer": lyr, "bounds": bounds})
+
+    default_w = float(project_rules(project).get("track_width", 0.2)) if project and project.exists() else 0.2
+    net_specs = []
+    for n in nets:
+        pins = by_net_pins.get(n, [])
+        if len(pins) < 2:
+            continue
+        net_specs.append({
+            "name": n,
+            "width_mm": float((power_widths or {}).get(n, default_w)),
+            "clearance_mm": float(clearance),
+            "vias_per_transition": 2 if n in (power_widths or {}) else 1,
+            "is_hsi_or_clock": n in clock_set,
+            "pins": pins,
+        })
+
+    problem = {
+        "grid_mm": float(grid_mm),
+        "outline": [float(v) for v in outline],
+        "layers": layers_spec,
+        "pads": [
+            {"net": p["net"], "x": p["x"], "y": p["y"], "hw": p["hw"], "hh": p["hh"], "ang": 0.0, "layers": p["layers"]}
+            for p in all_pads
+        ],
+        "locked_tracks": [
+            {"net": t.net, "layer": t.layer, "start": list(t.start), "end": list(t.end), "width": t.width, "is_rf_or_hsi": t.net in critical_nets}
+            for t in b.tracks if t.kind != "via"
+        ],
+        "locked_vias": [
+            {"net": t.net, "x": t.start[0], "y": t.start[1], "size": t.width}
+            for t in b.tracks if t.kind == "via"
+        ],
+        "keepouts": keepouts,
+        "ref_voids": ref_voids,
+        "nets": net_specs,
+        "diff_pairs": [],
+        "via_size_mm": float(via_size),
+        "via_drill_mm": float(via_drill),
+        "max_iterations": 12,
+        "ground_net": "GND",
+    }
+
+    work_dir = Path(board_out).parent
+    prob_path = work_dir / f"{Path(board_out).stem}.boardroute_in.json"
+    out_path = work_dir / f"{Path(board_out).stem}.boardroute_out.json"
+    prob_path.write_text(json.dumps(problem))
+
+    r = toolchain.run([toolchain.paths()["boardroute"], prob_path, "-o", out_path], timeout=600)
+    data = json.loads(out_path.read_text()) if out_path.exists() else {}
+    ed = BoardEditor(board_in)
+    if data.get("segments"):
+        ed.add_segments(data["segments"], locked=lock_routed)
+    if data.get("vias"):
+        ed.add_vias(data["vias"], locked=lock_routed)
+    if lock_routed and data.get("routed_nets"):
+        ed.lock_nets(list(data["routed_nets"]))
+    ed.save(board_out)
+    if project and project.exists():
+        shutil.copy2(project, Path(board_out).with_suffix(".kicad_pro"))
+    return {
+        "rc": r.returncode,
+        "router": "boardroute",
+        "successful": len(data.get("routed_nets") or ()),
+        "failed": len(data.get("failed_nets") or ()),
+        "routed_nets": data.get("routed_nets") or [],
+        "failed_nets": data.get("failed_nets") or [],
+        "iterations": data.get("iterations"),
+        "elapsed_ms": data.get("elapsed_ms"),
+        "congestion_resolved": data.get("congestion_resolved", False),
+    }
+
+
 def open_nets(board_path: Path) -> list[str]:
     """Nets DRC still reports open. A net routed first can fail without appearing in the last pass's summary."""
     data = json.loads(board_path.with_suffix(".drc.json").read_text())
@@ -631,14 +774,39 @@ def failed_nets(summary: Path) -> list[str]:
     return sorted({n for n in names if n})
 
 
-def power_widths(rails: list[dict], thickness_um: float, max_rise_c: float, outer: bool = True) -> dict[str, float]:
-    """Track width per rail, from its total current. `outer` is False when the router may lay power on an inner layer:
-    IPC-2221 lets an inner track shed only about half the heat, so it must be wider. The sensor checks what was drawn."""
+def _estimate_rail_length_mm(board: Board | None, net: str, source: str | None) -> float | None:
+    if board is None:
+        return None
+    pads = list(board.net_pads(net).items())
+    if len(pads) < 2:
+        return None
+    src_xy = next((xy[:2] for name, xy in pads if name == source), pads[0][1][:2])
+    return round(max(math.dist(src_xy, xy[:2]) for _, xy in pads), 2)
+
+
+def power_widths(
+    rails: list[dict],
+    thickness_um: float,
+    max_rise_c: float,
+    outer: bool = True,
+    current_margin: float = power.DEFAULT_CURRENT_MARGIN,
+    board: Board | None = None,
+    min_width_mm: float = MIN_POWER_WIDTH_MM,
+) -> dict[str, float]:
+    """Track width per rail combining IPC-2221 heating, IR drop, and `current_margin` headroom."""
     widths = {}
     for rail in rails:
+        net = rail["net"]
         amps = sum(float(v) for v in rail["loads"].values())
-        need = power.ipc2221_min_width_mm(amps, float(rail.get("max_rise_c", max_rise_c)), thickness_um, outer=outer)
-        widths[rail["net"]] = round(max(need, MIN_POWER_WIDTH_MM), 3)
+        rise = float(rail.get("max_rise_c", max_rise_c))
+        margin = float(rail.get("current_margin", current_margin))
+        max_drop_mv = rail.get("max_drop_mv")
+        est_len = _estimate_rail_length_mm(board, net, rail.get("source")) if max_drop_mv is not None else None
+        widths[net] = power.recommended_rail_width_mm(
+            amps, thickness_um, outer=outer, max_rise_c=rise,
+            max_drop_mv=float(max_drop_mv) if max_drop_mv is not None else None,
+            est_length_mm=est_len, current_margin=margin, min_width_mm=min_width_mm,
+        )
     return widths
 
 
@@ -767,21 +935,82 @@ def file_sha256(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _verify_power_margin(
+    board_path: Path,
+    rails: list[dict],
+    thickness: dict[str, float],
+    max_rise_c: float,
+    current_margin: float,
+) -> tuple[bool, dict[str, float]]:
+    """Verify every routed rail meets thermal rise and IR drop at `current_margin`; return (ok, suggested_scale_by_net)."""
+    if not rails:
+        return True, {}
+    board = Board(board_path)
+    height_mm = board.board_height_mm()
+    all_ok = True
+    scales: dict[str, float] = {}
+    all_pads = board.all_pads()
+    for rail in rails:
+        net = rail["net"]
+        margin = max(1.0, float(rail.get("current_margin", current_margin)))
+        tracks = [t for t in board.tracks if t.net == net]
+        pads = board.net_pads(net)
+        if rail.get("source") not in pads:
+            continue
+        loads = {k: float(v) for k, v in rail["loads"].items() if k in pads}
+        if not loads:
+            continue
+        layer_map = power.pad_layers([x for x in all_pads if x["net"] == net], list(thickness))
+        r = power.solve_rail(net, tracks, pads, rail["source"], loads,
+                             thickness_um=thickness, board_height_mm=height_mm, pad_layer_map=layer_map)
+        limit = float(rail.get("max_rise_c", max_rise_c))
+        scale = 1.0
+        if r.worst_segment is not None:
+            s = r.worst_segment
+            outer = s["layer"] in ("F.Cu", "B.Cu")
+            t_um = thickness.get(s["layer"], 35.0)
+            margined_a = s["current_a"] * margin
+            m_rise = power.ipc2221_rise_c(margined_a, s["width_mm"], t_um, outer)
+            if m_rise > limit:
+                need_w = power.ipc2221_min_width_mm(margined_a, limit, t_um, outer)
+                scale = max(scale, need_w / max(s["width_mm"], 0.1))
+        max_drop = rail.get("max_drop_mv")
+        if max_drop is not None and r.worst_drop_mv * margin > float(max_drop):
+            scale = max(scale, (r.worst_drop_mv * margin) / max(float(max_drop), 1e-3))
+        if r.unreached or scale > 1.02:
+            all_ok = False
+            scales[net] = max(1.25, min(2.5, scale))
+    return all_ok, scales
+
+
 def route(project_board: Path, chains_file: Path, rails: list[dict], work: Path, keep_nets: list[str],
           max_rise_c: float = 10.0, rf_target_ohm: float = 50.0, reference_layers: tuple = ("In1.Cu",),
-          power_layers: tuple | None = None, layer_costs: dict | None = None) -> dict:
-    """Run RF, then power, then signal, on copies in `work`. The input board isn't changed.
-
-    `layer_costs` makes a layer dearer without forbidding it. A pad still gets its short stub on the top layer, and the run goes inside."""
+          power_layers: tuple | None = None, layer_costs: dict | None = None,
+          hsi_pairs: list[dict] | None = None, hsi_clocks: list[str] | None = None, hsi_cfg: dict | None = None,
+          current_margin: float = power.DEFAULT_CURRENT_MARGIN, place_rf_fence: bool = False,
+          bench: dict | None = None, rf_layout: dict | None = None,
+          pour_power: bool | None = None, router: str = "auto") -> dict:
+    """Run strict priority routing on copies in `work`:
+    RF -> RF taps -> RF via fence -> HSI diff-pairs/clocks -> margin-optimized Power -> Signal.
+    """
     with toolchain.ipc_session():
-        return _route_impl(project_board, chains_file, rails, work, keep_nets, max_rise_c=max_rise_c,
-                           rf_target_ohm=rf_target_ohm, reference_layers=reference_layers,
-                           power_layers=power_layers, layer_costs=layer_costs)
+        return _route_impl(
+            project_board, chains_file, rails, work, keep_nets,
+            max_rise_c=max_rise_c, rf_target_ohm=rf_target_ohm,
+            reference_layers=reference_layers, power_layers=power_layers, layer_costs=layer_costs,
+            hsi_pairs=hsi_pairs, hsi_clocks=hsi_clocks, hsi_cfg=hsi_cfg,
+            current_margin=current_margin, place_rf_fence=place_rf_fence,
+            bench=bench, rf_layout=rf_layout, pour_power=pour_power, router=router,
+        )
 
 
 def _route_impl(project_board: Path, chains_file: Path, rails: list[dict], work: Path, keep_nets: list[str],
                 max_rise_c: float = 10.0, rf_target_ohm: float = 50.0, reference_layers: tuple = ("In1.Cu",),
-                power_layers: tuple | None = None, layer_costs: dict | None = None) -> dict:
+                power_layers: tuple | None = None, layer_costs: dict | None = None,
+                hsi_pairs: list[dict] | None = None, hsi_clocks: list[str] | None = None, hsi_cfg: dict | None = None,
+                current_margin: float = power.DEFAULT_CURRENT_MARGIN, place_rf_fence: bool = False,
+                bench: dict | None = None, rf_layout: dict | None = None,
+                pour_power: bool | None = None, router: str = "auto") -> dict:
     work.mkdir(parents=True, exist_ok=True)
     # The board this route starts from, so that `finish` can tell whether it was changed after the route was made.
     (work / SOURCE).write_text(json.dumps({"board": project_board.name, "board_sha256": file_sha256(project_board)}))
@@ -797,7 +1026,7 @@ def _route_impl(project_board: Path, chains_file: Path, rails: list[dict], work:
     _op("export_dsn", project_board, stripped, work / "unused.dsn", ",".join(keep_nets), "all")
     current = stripped
 
-    # RF
+    # Stage 1a: RF chains
     chains, width, net_width = _load_chains(chains_file)
     board = Board(current)
     width, history = solve_rf_width(current, chains, width, rf_target_ohm, work)
@@ -829,40 +1058,11 @@ def _route_impl(project_board: Path, chains_file: Path, rails: list[dict], work:
     layer_args = _layer_args(allowed, layer_costs)
     power_layer_args = _layer_args(list(power_layers), layer_costs) if power_layers else layer_args
 
-    # Power
-    thickness = Board(current).copper_thickness_um()
-    inner = min(thickness.values(), default=35.0)
-    # Sized for the worst layer power may take: inner, unless only the outer layers are open to it.
-    power_may_use = list(power_layers) if power_layers else allowed
-    widths = power_widths(rails, inner, max_rise_c, outer=all(lyr in ("F.Cu", "B.Cu") for lyr in power_may_use))
-    for ext in (".kicad_pro", ".kicad_prl", ".kicad_dru"):
-        if (work / f"{stem}{ext}").exists():
-            shutil.copy(work / f"{stem}{ext}", work / f"2_power{ext}")
-    power_out = work / "2_power.kicad_pcb"
-    if widths:
-        result = _krt(current, power_out, list(widths), ["--power-nets", *widths, "--power-nets-widths",
-                                                         *[str(w) for w in widths.values()],
-                                                         "--no-power-tap-neckdown", *power_layer_args], project=work / f"{stem}.kicad_pro")
-        log["steps"].append({"class": "power", "widths_mm": widths, **result})
-        if not power_out.exists():
-            log["stopped_at"] = "power"
-            return log
-        sensor = drc_summary(power_out, set(widths) | rf_names)
-        log["steps"][-1]["drc"] = sensor
-        if sensor["errors_on_nets"]:
-            log["stopped_at"] = "power"
-            return log
-        current = power_out
-
-    # Signal
-    done = rf_names | set(widths) | set(keep_nets)
-    remaining = sorted(n for n in Board(current).net_names() - done if not n.startswith("unconnected-"))
-    # A tap the RF pass couldn't plan goes to the router, on its own net, and the log says so.
+    # Stage 1b: RF taps that couldn't be statically planned go FIRST before HSI & Power
     pads_by_name = {p["name"]: p["net"] for p in Board(current).all_pads()}
-    handed_over = sorted({pads_by_name[n] for n in unreached})
+    handed_over = sorted({pads_by_name[n] for n in unreached if n in pads_by_name})
     log["rf_taps_handed_to_router"] = unreached
     if handed_over:
-        # Still RF, so it routes at the line's width, before the signals can take the room.
         handed = work / "1b_rf_taps.kicad_pcb"
         for ext in (".kicad_pro", ".kicad_prl", ".kicad_dru"):
             if (work / f"{stem}{ext}").exists():
@@ -872,12 +1072,199 @@ def _route_impl(project_board: Path, chains_file: Path, rails: list[dict], work:
         if not handed.exists():
             log["stopped_at"] = "rf_taps"
             return log
+        _op("lock_nets", handed, ",".join(handed_over), handed)
         current = handed
+
+    # Stage 1c: Pre-route RF via fence locked before HSI/Power/Signal
+    if place_rf_fence and bench is not None:
+        from . import ground
+        fence_out = work / "1c_rf_fence.kicad_pcb"
+        shutil.copy(current, fence_out)
+        for ext in (".kicad_pro", ".kicad_prl", ".kicad_dru"):
+            if (work / f"{stem}{ext}").exists():
+                shutil.copy(work / f"{stem}{ext}", fence_out.with_suffix(ext))
+        fence_res = ground.fence_rf(fence_out, bench, rf_layout, rf_names, work / "rf_fence", locked=True)
+        log["steps"].append({"class": "rf_fence", **fence_res})
+        current = fence_out
+
+    # Stage 2: HSI diff-pairs & high-speed clocks (locked)
+    hsi_nets: set[str] = set()
+    if hsi_pairs or hsi_clocks:
+        from . import hdi
+        hsi_out = work / "2_hsi.kicad_pcb"
+        shutil.copy(current, hsi_out)
+        for ext in (".kicad_pro", ".kicad_prl", ".kicad_dru"):
+            if (work / f"{stem}{ext}").exists():
+                shutil.copy(work / f"{stem}{ext}", hsi_out.with_suffix(ext))
+        hsi_report = {}
+        if hsi_pairs:
+            for pair in hsi_pairs:
+                hsi_nets.update([str(pair["pos"]), str(pair["neg"])])
+            hsi_clr = float((hsi_cfg or {}).get("clearance_mm", min(clearance, 0.12)))
+            h_segs, h_vias, h_rep = hdi.route_hsi_pairs(
+                Board(hsi_out), hsi_pairs, clearance_mm=hsi_clr, allowed_layers=allowed, reference_layers=reference_layers,
+            )
+            hsi_report.update(h_rep)
+            if h_segs:
+                h_spec = work / "hsi_segments.json"
+                h_spec.write_text(json.dumps(h_segs))
+                _op("add_locked", hsi_out, h_spec, hsi_out)
+            if h_vias:
+                hv_spec = work / "hsi_vias.json"
+                hv_spec.write_text(json.dumps([{**v, "locked": True} for v in h_vias]))
+                _op("add_vias", hsi_out, hv_spec, hsi_out)
+        clk_nets = sorted({str(n) for n in (hsi_clocks or ())} - rf_names)
+        if clk_nets:
+            hsi_nets.update(clk_nets)
+            clk_res = _krt(hsi_out, hsi_out, clk_nets, layer_args, project=work / f"{stem}.kicad_pro")
+            hsi_report["clocks"] = clk_res
+            b_clk = Board(hsi_out)
+            clk_vias = [v for v in b_clk.tracks if v.kind == "via" and v.net in set(clk_nets)]
+            if clk_vias:
+                ret_vias = hdi.companion_return_vias(
+                    clk_vias, [v for v in b_clk.tracks if v.kind == "via"],
+                    b_clk.all_pads(), list(b_clk.tracks), ground_net="GND",
+                )
+                if ret_vias:
+                    rv_spec = work / "clk_return_vias.json"
+                    rv_spec.write_text(json.dumps(ret_vias))
+                    _op("add_vias", hsi_out, rv_spec, hsi_out)
+                    hsi_report["return_vias_placed"] = int(hsi_report.get("return_vias_placed", 0)) + len(ret_vias)
+        if hsi_nets:
+            _op("lock_nets", hsi_out, ",".join(sorted(hsi_nets)), hsi_out)
+            sensor = drc_summary(hsi_out, hsi_nets | rf_names)
+            log["steps"].append({"class": "hsi", "nets": sorted(hsi_nets), "drc": sensor, **hsi_report})
+            if sensor["errors_on_nets"]:
+                log["stopped_at"] = "hsi"
+                return log
+            current = hsi_out
+
+    # Stage 3: Margin-optimized closed-loop Power + optional polygon-pour power synthesis (locked)
+    b_pwr = Board(current)
+    thickness = b_pwr.copper_thickness_um()
+    inner = min(thickness.values(), default=35.0)
+    power_may_use = list(power_layers) if power_layers else allowed
+    inner_pwr_layers = [lyr for lyr in power_may_use if lyr not in ("F.Cu", "B.Cu") and lyr not in set(reference_layers)]
+    use_pours = bool(pour_power) if pour_power is not None else bool(
+        inner_pwr_layers and any(r.get("pour") is True or (r.get("pour") is not False and sum(float(v) for v in (r.get("loads") or {}).values()) >= 1.5) for r in rails)
+    )
+    poured_nets: list[str] = []
+    power_out = work / "2_power.kicad_pcb"
+    for ext in (".kicad_pro", ".kicad_prl", ".kicad_dru"):
+        if (work / f"{stem}{ext}").exists():
+            shutil.copy(work / f"{stem}{ext}", work / f"2_power{ext}")
+    if use_pours and inner_pwr_layers and rails:
+        plan = power.plan_power_pours(
+            b_pwr, rails, layer=inner_pwr_layers[0], current_margin=current_margin, max_rise_c=max_rise_c,
+        )
+        if plan["zones"]:
+            poured_board = work / "2_power_pours.kicad_pcb"
+            shutil.copy(current, poured_board)
+            zspec = work / "power_zones.json"
+            zspec.write_text(json.dumps({"zones": plan["zones"]}))
+            _op("add_zones", poured_board, zspec, poured_board)
+            if plan["vias"]:
+                vspec = work / "power_pour_vias.json"
+                vspec.write_text(json.dumps(plan["vias"]))
+                _op("add_vias", poured_board, vspec, poured_board)
+            _op("fill_zones", poured_board, poured_board)
+            poured_nets = list(plan["poured_nets"])
+            log["steps"].append({
+                "class": "power_pours", "layer": inner_pwr_layers[0],
+                "zones": len(plan["zones"]), "vias": len(plan["vias"]), "nets": poured_nets,
+            })
+            current = poured_board
+
+    widths = power_widths(
+        rails, inner, max_rise_c,
+        outer=all(lyr in ("F.Cu", "B.Cu") for lyr in power_may_use),
+        current_margin=current_margin, board=Board(current),
+    )
+    track_widths = {k: v for k, v in widths.items() if k not in set(poured_nets)}
+    if track_widths:
+        cur_widths = dict(track_widths)
+        power_result = {}
+        power_sensor = {}
+        if router == "boardroute":
+            power_result = _boardroute(
+                current, power_out, list(cur_widths), list(power_may_use),
+                power_widths=cur_widths, layer_costs=layer_costs, reference_layers=reference_layers,
+                clearance=clearance, hsi_pairs=hsi_pairs, hsi_clocks=hsi_clocks, rf_nets=rf_names,
+                lock_routed=True, project=work / f"{stem}.kicad_pro",
+            )
+            br_leftover = [n for n in cur_widths if n in set(power_result.get("failed_nets") or ())]
+            if br_leftover:
+                krt_fb = _krt(
+                    power_out, power_out, br_leftover,
+                    ["--power-nets", *br_leftover, "--power-nets-widths", *[str(cur_widths[n]) for n in br_leftover],
+                     "--no-power-tap-neckdown", *power_layer_args],
+                    project=work / f"{stem}.kicad_pro",
+                )
+                power_result["krt_fallback"] = krt_fb
+            power_sensor = drc_summary(power_out, set(cur_widths) | rf_names | hsi_nets)
+            ok_margin, _ = _verify_power_margin(power_out, [r for r in rails if r.get("net") in cur_widths], thickness, max_rise_c, current_margin)
+            log["steps"].append({
+                "class": "power", "attempt": 1, "widths_mm": dict(cur_widths),
+                "margin_ok": ok_margin, "drc": power_sensor, **power_result,
+            })
+        else:
+            for p_iter in range(1, 4):
+                power_result = _krt(
+                    current, power_out, list(cur_widths),
+                    ["--power-nets", *cur_widths, "--power-nets-widths", *[str(w) for w in cur_widths.values()],
+                     "--no-power-tap-neckdown", *power_layer_args],
+                    project=work / f"{stem}.kicad_pro",
+                )
+                if not power_out.exists():
+                    log["steps"].append({"class": "power", "attempt": p_iter, "widths_mm": cur_widths, **power_result})
+                    log["stopped_at"] = "power"
+                    return log
+                power_sensor = drc_summary(power_out, set(cur_widths) | rf_names | hsi_nets)
+                if power_sensor["errors_on_nets"]:
+                    log["steps"].append({"class": "power", "attempt": p_iter, "widths_mm": cur_widths, "drc": power_sensor, **power_result})
+                    log["stopped_at"] = "power"
+                    return log
+                unpoured_rails = [r for r in rails if r.get("net") in cur_widths]
+                ok_margin, scales = _verify_power_margin(power_out, unpoured_rails, thickness, max_rise_c, current_margin)
+                log["steps"].append({
+                    "class": "power", "attempt": p_iter, "widths_mm": dict(cur_widths),
+                    "margin_ok": ok_margin, "drc": power_sensor, **power_result,
+                })
+                if ok_margin or not scales or p_iter == 3:
+                    break
+                for net, sc in scales.items():
+                    if net in cur_widths:
+                        cur_widths[net] = round(cur_widths[net] * sc, 3)
+            _op("lock_nets", power_out, ",".join([*cur_widths, *poured_nets]), power_out)
+        current = power_out
+        widths = {**widths, **cur_widths}
+    elif poured_nets:
+        _op("lock_nets", current, ",".join(poured_nets), current)
+
+    # Stage 4: Signal / remaining nets
+    done = rf_names | hsi_nets | set(widths) | set(keep_nets)
+    remaining = sorted(n for n in Board(current).net_names() - done if not n.startswith("unconnected-"))
     final = work / "3_signal.kicad_pcb"
     for ext in (".kicad_pro", ".kicad_prl", ".kicad_dru"):
         if (work / f"{stem}{ext}").exists():
             shutil.copy(work / f"{stem}{ext}", final.with_suffix(ext))
-    if remaining:
+    if remaining and router == "boardroute":
+        project = work / f"{stem}.kicad_pro"
+        br_res = _boardroute(
+            current, final, remaining, allowed,
+            layer_costs=layer_costs, reference_layers=reference_layers,
+            clearance=clearance, hsi_pairs=hsi_pairs, hsi_clocks=hsi_clocks, rf_nets=rf_names,
+            lock_routed=False, project=project,
+        )
+        sensor = drc_summary(final, rf_names)
+        leftover = open_nets(final)
+        if leftover:
+            fb_res = _krt(final, final, leftover, layer_args, project=project)
+            br_res["krt_fallback"] = fb_res
+            sensor = drc_summary(final, rf_names)
+        log["steps"].append({"class": "signal", "nets": len(remaining), **br_res, "drc": sensor})
+        log["best_signal_attempt"] = 1
+    elif remaining:
         project = work / f"{stem}.kicad_pro"
         first: list[str] = []
         best, best_file = None, work / "3_signal_best.kicad_pcb"

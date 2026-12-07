@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [boardhand, boardfield]
+        crate: [boardhand, boardfield, boardroute]
     defaults:
       run:
         working-directory: ${{ matrix.crate }}
@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [boardhand, boardfield]
+        crate: [boardhand, boardfield, boardroute]
     defaults:
       run:
         working-directory: ${{ matrix.crate }}

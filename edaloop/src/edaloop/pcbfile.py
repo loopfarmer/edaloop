@@ -331,3 +331,131 @@ class Board:
                             if cos >= -1e-6:
                                 found.append(f"{name} at ({pa[0]:.2f}, {pa[1]:.2f})")
         return found
+
+
+class BoardEditor:
+    """Batched in-memory KiCad `.kicad_pcb` S-expression mutator (segments, vias, zones, locks, atomic save)."""
+
+    def __init__(self, path: Path):
+        self.src = Path(path)
+        self.text = self.src.read_text()
+        self._appends: list[str] = []
+        self._lock_targets: set[str] = set()
+        self.tree = parse_sexpr(self.text)
+        self.net_name_to_id: dict[str, int] = {}
+        self.id_to_net_name: dict[str, str] = {}
+        for x in self.tree:
+            if isinstance(x, list) and x and x[0] == "net" and len(x) > 2:
+                self.net_name_to_id[str(x[2])] = int(x[1])
+                self.id_to_net_name[str(x[1])] = str(x[2])
+
+    def _net_token(self, net_name: str) -> str:
+        if net_name in self.net_name_to_id:
+            return str(self.net_name_to_id[net_name])
+        return f'"{net_name}"'
+
+    def add_segments(self, segments: list[dict], locked: bool = False) -> int:
+        """Queue `(segment ...)` blocks for atomic write on `save`."""
+        import uuid
+        for s in segments:
+            (x1, y1), (x2, y2) = s["start"], s["end"]
+            w = float(s["width"])
+            lyr = str(s["layer"])
+            net = str(s["net"])
+            is_locked = bool(s.get("locked", locked))
+            lock_tok = " (locked yes)" if is_locked else ""
+            uid = str(uuid.uuid4())
+            self._appends.append(
+                f'\t(segment (start {x1:.4f} {y1:.4f}) (end {x2:.4f} {y2:.4f}) (width {w:.4f}) '
+                f'(layer "{lyr}"){lock_tok} (net {self._net_token(net)}) (uuid "{uid}"))'
+            )
+        return len(segments)
+
+    def add_vias(self, vias: list[dict], locked: bool = False) -> int:
+        """Queue `(via ...)` blocks for atomic write on `save`."""
+        import uuid
+        for v in vias:
+            x, y = float(v["x"]), float(v["y"])
+            sz = float(v.get("size", 0.56))
+            dr = float(v.get("drill", 0.254))
+            lyrs = v.get("layers") or ["F.Cu", "B.Cu"]
+            vtype = str(v.get("type", "through"))
+            type_tok = f" {vtype}" if vtype in ("blind", "micro") else ""
+            net = str(v["net"])
+            is_locked = bool(v.get("locked", locked))
+            lock_tok = " (locked yes)" if is_locked else ""
+            uid = str(uuid.uuid4())
+            self._appends.append(
+                f'\t(via{type_tok} (at {x:.4f} {y:.4f}) (size {sz:.4f}) (drill {dr:.4f}) '
+                f'(layers "{lyrs[0]}" "{lyrs[-1]}"){lock_tok} (net {self._net_token(net)}) (uuid "{uid}"))'
+            )
+        return len(vias)
+
+    def add_zones(self, zones: list[dict]) -> int:
+        """Queue copper pour or keepout `(zone ...)` blocks for atomic write on `save`."""
+        import uuid
+        added = 0
+        for z in zones:
+            pts = z.get("pts") or []
+            if len(pts) < 3:
+                continue
+            net = str(z.get("net", ""))
+            lyr = str(z["layer"])
+            prio = int(z.get("priority", 1))
+            clr = float(z.get("clearance_mm", 0.25))
+            thick = float(z.get("min_thickness_mm", 0.2))
+            name_tok = f' (name "{z["name"]}")' if z.get("name") else ""
+            xy_str = " ".join(f"(xy {float(x):.4f} {float(y):.4f})" for x, y in pts)
+            uid = str(uuid.uuid4())
+            self._appends.append(
+                f'\t(zone (net {self._net_token(net)}) (net_name "{net}") (layer "{lyr}") '
+                f'(uuid "{uid}"){name_tok} (hatch edge 0.5) (priority {prio}) '
+                f'(connect_pads (clearance {clr:.4f})) (min_thickness {thick:.4f}) '
+                f'(fill (thermal_gap {clr:.4f}) (thermal_bridge_width 0.5)) '
+                f'(polygon (pts {xy_str})))'
+            )
+            added += 1
+        return added
+
+    def lock_nets(self, nets: list[str] | set[str]) -> None:
+        """Mark all existing and queued copper on `nets` as locked."""
+        self._lock_targets.update(str(n) for n in nets if str(n).strip())
+
+    def save(self, dst: Path | None = None) -> Path:
+        """Apply queued locks & additions cleanly in a single atomic file write."""
+        out = Path(dst) if dst is not None else self.src
+        text = self.text
+        if self._lock_targets:
+            from .scripts.kicad_pcb import spans
+            root, _ = spans(text)
+            edits: list[tuple[int, int, str]] = []
+            for ch in root[3]:
+                if ch[0] not in ("segment", "arc", "via"):
+                    continue
+                kids = ch[3]
+                net_node = next((c for c in kids if c[0] == "net"), None)
+                if net_node is None:
+                    continue
+                net_raw = text[net_node[1]:net_node[2]].strip("() \t\r\n").split()[-1].strip('"')
+                net_name = self.id_to_net_name.get(net_raw, net_raw)
+                if net_name not in self._lock_targets:
+                    continue
+                if any(c[0] == "locked" for c in kids):
+                    continue
+                edits.append((ch[2] - 1, ch[2] - 1, " (locked yes)"))
+            for a, b, rep in sorted(edits, reverse=True):
+                text = text[:a] + rep + text[b:]
+        if self._appends:
+            rpos = text.rfind(")")
+            if rpos < 0:
+                raise ValueError(f"{self.src}: missing closing ')' in kicad_pcb")
+            text = text[:rpos].rstrip() + "\n" + "\n".join(self._appends) + "\n)\n"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text)
+        if out.resolve() != self.src.resolve():
+            import shutil
+            for ext in (".kicad_pro", ".kicad_prl", ".kicad_dru"):
+                if self.src.with_suffix(ext).exists():
+                    shutil.copy2(self.src.with_suffix(ext), out.with_suffix(ext))
+        return out
+

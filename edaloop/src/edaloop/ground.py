@@ -233,8 +233,84 @@ def maker_patterns(bench: dict, facts: dict, cfg: dict, rf_layout: dict | None =
     return {"paddle": paddle, "counts": {**counts, **per_pad}, "under": under}
 
 
+def _part_watts_map(bench: dict) -> dict[str, float]:
+    """Per-reference power dissipation estimate (W) from thermal.part_watts and high-current rails."""
+    proj = bench.get("project") or {}
+    watts: dict[str, float] = {}
+    for ref, w in ((proj.get("thermal") or {}).get("part_watts") or {}).items():
+        if isinstance(w, (int, float)) and not isinstance(w, bool) and w > 0:
+            watts[str(ref)] = float(w)
+    # Estimate thermal need from rails when part_watts wasn't explicitly stated.
+    for rail in proj.get("rails") or []:
+        if not isinstance(rail, dict):
+            continue
+        volts = float(rail.get("volts") or 0.0)
+        for pin, amps in (rail.get("loads") or {}).items():
+            if not isinstance(amps, (int, float)) or amps < 0.25:
+                continue
+            ref = str(pin).split(".", 1)[0]
+            est_w = float(amps) * max(volts * 0.25, 1.0)
+            watts[ref] = max(watts.get(ref, 0.0), est_w)
+    return watts
+
+
+def auto_thermal_paddles(bench: dict, facts: dict, existing_paddles: dict, rf_layout: dict) -> tuple[dict, dict]:
+    """Automatically assign thermal/ground via arrays to GND exposed pads >= thermal_ep_min_mm
+    and scale perimeter vias for high-dissipation non-EP parts.
+    """
+    min_ep = float(rf_layout.get("thermal_ep_min_mm", rf_rules.DEFAULTS["thermal_ep_min_mm"]))
+    pitch = max(HOLE_PITCH + 0.1, float(rf_layout.get("thermal_via_pitch_mm", rf_rules.DEFAULTS["thermal_via_pitch_mm"])))
+    w_per_via = max(0.05, float(rf_layout.get("thermal_watts_per_via", rf_rules.DEFAULTS["thermal_watts_per_via"])))
+    watts_by_ref = _part_watts_map(bench)
+    parts = bench.get("parts") or {}
+    footprints = (bench.get("layout") or {}).get("footprints") or {}
+
+    auto_paddles: dict[str, list[int]] = {}
+    extra_counts: dict[str, int] = {}
+    by_ref: dict[str, list[dict]] = {}
+    for pad in facts["pads"]:
+        by_ref.setdefault(pad["ref"], []).append(pad)
+
+    for ref, own in by_ref.items():
+        if rf_rules.is_rf_connector({**(parts.get(ref) or {}), "footprint": footprints.get(ref, "")}):
+            continue
+        watts = watts_by_ref.get(ref, 0.0)
+        has_ep = False
+        for pad in own:
+            if pad["net"] != "GND":
+                continue
+            name = f"{ref}.{pad['pad']}"
+            if name in existing_paddles:
+                has_ep = True
+                continue
+            if pad["w"] >= min_ep and pad["h"] >= min_ep and (pad.get("drill") or 0) <= 0:
+                has_ep = True
+                usable_w = max(0.0, pad["w"] - VIA - 0.1)
+                usable_h = max(0.0, pad["h"] - VIA - 0.1)
+                max_cols = max(1, int(math.floor(usable_w / pitch)) + 1)
+                max_rows = max(1, int(math.floor(usable_h / pitch)) + 1)
+                need_vias = max(2 if (max_cols * max_rows >= 2) else 1, math.ceil(watts / w_per_via) if watts > 0 else 4)
+                # Prefer a balanced cols x rows grid up to physical pad capacity.
+                cols = min(max_cols, max(1, math.ceil(math.sqrt(need_vias * (pad["w"] / max(pad["h"], 1e-3))))))
+                rows = min(max_rows, max(1, math.ceil(need_vias / cols)))
+                while cols * rows < need_vias and (cols < max_cols or rows < max_rows):
+                    if cols <= rows and cols < max_cols:
+                        cols += 1
+                    elif rows < max_rows:
+                        rows += 1
+                    else:
+                        cols += 1
+                auto_paddles[name] = [cols, rows]
+        if watts >= 0.25 and not has_ep:
+            want = max(2, min(4, math.ceil(watts / 0.25)))
+            for pad in own:
+                if pad["net"] == "GND" and (pad.get("drill") or 0) <= 0:
+                    extra_counts[f"{ref}.{pad['pad']}"] = want
+    return auto_paddles, extra_counts
+
+
 def pad_vias(p) -> dict:
-    """Vias at each ground pad, before routing, placed so that the RF and bias runs stay free."""
+    """Vias at each ground pad (F.Cu, B.Cu, and thermal EPs), before routing, placed so that the RF and bias runs stay free."""
     bench, cfg = _load(p)
     work = p.root / ".edaloop"
     work.mkdir(exist_ok=True)
@@ -244,16 +320,25 @@ def pad_vias(p) -> dict:
     placed, bare, stubs = [], [], []
     rf_layout = {**rf_rules.DEFAULTS, **p.section("rf_layout")}
     patterned = maker_patterns(bench, facts, cfg, rf_layout)
-    # Datasheet patterns first: vias inside a part's paddle, on a grid.
-    for name, (cols, rows) in patterned["paddle"].items():
-        pad = next(x for x in facts["pads"] if f"{x['ref']}.{x['pad']}" == name)
+    auto_paddles, extra_thermal = auto_thermal_paddles(bench, facts, patterned["paddle"], rf_layout)
+    all_paddles = {**auto_paddles, **patterned["paddle"]}
+    # Datasheet / thermal EP patterns first: vias inside a part's paddle, collision-checked against holes/keepouts/vias.
+    for name, (cols, rows) in all_paddles.items():
+        pad = next((x for x in facts["pads"] if f"{x['ref']}.{x['pad']}" == name), None)
+        if pad is None:
+            continue
+        got_pad = 0
         for i in range(cols):
             for j in range(rows):
                 u = (i - (cols - 1) / 2) * max((pad["w"] - VIA) / max(cols - 1, 1), HOLE_PITCH if cols > 1 else 0)
                 v = (j - (rows - 1) / 2) * max((pad["h"] - VIA) / max(rows - 1, 1), HOLE_PITCH if rows > 1 else 0)
                 x, y = _from_pad(pad, u, v)
-                placed.append((x, y))
-                field.vias.append((x, y))
+                if field.clear(x, y):
+                    placed.append((x, y))
+                    field.vias.append((x, y))
+                    got_pad += 1
+        if got_pad < cols * rows:
+            bare.append({"pad": name, "wanted": cols * rows, "placed": got_pad})
     # Vias the maker draws under the body, tented. A site that's taken slides a little before it's given up.
     for name, (x0, y0) in patterned["under"]:
         for dx, dy in ((0, 0), (0.15, 0), (-0.15, 0), (0, 0.15), (0, -0.15), (0.3, 0), (-0.3, 0), (0, 0.3), (0, -0.3)):
@@ -263,11 +348,15 @@ def pad_vias(p) -> dict:
                 break
         else:
             bare.append({"pad": name, "wanted": 1, "placed": 0})
-    paddles = set(patterned["paddle"])
-    counts = patterned["counts"]
+    paddles = set(all_paddles)
+    counts = dict(patterned["counts"])
+    for k, v in extra_thermal.items():
+        cur = counts.get(k)
+        if cur is None or (isinstance(cur, int) and cur < v):
+            counts[k] = v
     for pad in facts["pads"]:
         name = f"{pad['ref']}.{pad['pad']}"
-        if pad["net"] != "GND" or name in paddles or not pad["front"]:
+        if pad["net"] != "GND" or name in paddles or not (pad.get("front") or pad.get("back")):
             continue
         asked = counts.get(name, counts.get(pad["ref"], 1))
         # "fill" takes every welded site that clears. Short of the floor, it's reported like any other count.
@@ -286,6 +375,7 @@ def pad_vias(p) -> dict:
             # A fine-pitch pin has no room for a welded via. Take a short stub off its end to the nearest via that fits.
             long_u = pad["w"] >= pad["h"]
             half = (pad["w"] if long_u else pad["h"]) / 2
+            stub_layer = "F.Cu" if pad.get("front", True) else "B.Cu"
             for reach, sideways in sorted(((r, s) for r in (0.35, 0.45, 0.55, 0.7, 0.85) for s in (0.0, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4)),
                                           key=lambda x: math.hypot(*x)):
                 for sign in (1, -1):
@@ -296,7 +386,7 @@ def pad_vias(p) -> dict:
                         placed.append((x, y))
                         field.vias.append((x, y))
                         stubs.append({"net": "GND", "start": [round(a[0], 4), round(a[1], 4)],
-                                      "end": [round(x, 4), round(y, 4)], "width": STUB, "layer": "F.Cu"})
+                                      "end": [round(x, 4), round(y, 4)], "width": STUB, "layer": stub_layer})
                         got += 1
         if got < need:
             bare.append({"pad": name, "wanted": "fill" if fill else want, "placed": got})
@@ -305,7 +395,7 @@ def pad_vias(p) -> dict:
         spec = work / "ground_stubs.json"
         spec.write_text(json.dumps(stubs))
         _op("add_locked", p.board, spec, p.board)
-    return {"vias": len(placed), "stubs": len(stubs), "short_of_target": bare}
+    return {"vias": len(placed), "stubs": len(stubs), "thermal_paddles": sorted(all_paddles), "short_of_target": bare}
 
 
 def _prune(board: Path, work: Path) -> dict:
@@ -349,6 +439,83 @@ def tap_voids(pads: list[dict], chain: list, grow_mm: float, line_width_mm: floa
                 continue
             w, h = pad["w"] / 2 + grow_mm, pad["h"] / 2 + grow_mm
             out.append({"pad": name, "pts": [list(_from_pad(pad, u, v)) for u, v in ((w, h), (-w, h), (-w, -h), (w, -h))]})
+    return out
+
+
+def compute_pad_antipad_grow_mm(
+    pad_w_mm: float,
+    pad_h_mm: float,
+    line_w_mm: float,
+    h1_mm: float,
+    h2_mm: float,
+    er: float = 4.3,
+    target_ohm: float = 50.0,
+) -> float:
+    """Analytical cutout margin around a wide RF pad over an upper reference plane (h1) dropping to (h1+h2)."""
+    del er, target_ohm
+    w_pad = max(min(float(pad_w_mm), float(pad_h_mm)), float(line_w_mm))
+    excess = max(0.0, w_pad - float(line_w_mm))
+    # Empirical fringing compensation proportional to deeper-plane span (h1 + h2) + pad excess width
+    raw = 0.08 + 0.14 * max(0.0, float(h1_mm) + float(h2_mm)) * 0.5 + 0.15 * excess
+    return round(max(0.08, min(0.35, raw)), 3)
+
+
+def rf_pad_antipads(
+    pads: list[dict],
+    chain: list,
+    line_width_mm: float,
+    stackup_gaps_mm: list[float] | dict[tuple[str, str], float],
+    *,
+    ref_layer: str = "In1.Cu",
+    copper_layers: tuple[str, ...] = ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu"),
+    grow_mm: float | None = None,
+    include_series_pads: bool = False,
+    width_ratio: float = 1.3,
+) -> list[dict]:
+    """Compute reference-plane ground cutouts under wide SMD pads hanging off RF traces when a lower plane exists."""
+    layers = list(copper_layers)
+    if ref_layer not in layers or len(layers) < 3:
+        return []
+    r_idx = layers.index(ref_layer)
+    if r_idx == 0 or r_idx >= len(layers) - 1:
+        return []
+    if isinstance(stackup_gaps_mm, dict):
+        h1_mm = float(stackup_gaps_mm.get((layers[0], ref_layer)) or stackup_gaps_mm.get((layers[r_idx - 1], ref_layer), 0.2))
+        h2_mm = float(stackup_gaps_mm.get((ref_layer, layers[r_idx + 1]), 0.0))
+    else:
+        gaps = [float(x) for x in stackup_gaps_mm]
+        h1_mm = sum(gaps[:r_idx]) if r_idx <= len(gaps) else 0.2
+        h2_mm = gaps[r_idx] if r_idx < len(gaps) else 0.0
+    if h2_mm <= 0.0:
+        return []
+
+    out = []
+    seen: set[str] = set()
+    for row in chain:
+        net, entry, leave = row[0], str(row[1]), str(row[2])
+        for pad in pads:
+            if not pad.get("front", True):
+                continue
+            name = f"{pad['ref']}.{pad['pad']}"
+            if name in seen or pad.get("net") != net:
+                continue
+            is_endpoint = name in (entry, leave)
+            ratio = 1.5 if (is_endpoint and include_series_pads) else width_ratio
+            if is_endpoint and not include_series_pads:
+                continue
+            if min(float(pad["w"]), float(pad["h"])) <= line_width_mm * ratio:
+                continue
+            seen.add(name)
+            g = float(grow_mm) if grow_mm is not None else compute_pad_antipad_grow_mm(pad["w"], pad["h"], line_width_mm, h1_mm, h2_mm)
+            w, h = pad["w"] / 2.0 + g, pad["h"] / 2.0 + g
+            out.append({
+                "pad": name,
+                "net": net,
+                "layer": ref_layer,
+                "grow_mm": round(g, 3),
+                "name": f"rf_pad_antipad:{name}",
+                "pts": [list(_from_pad(pad, u, v)) for u, v in ((w, h), (-w, h), (-w, -h), (w, -h))],
+            })
     return out
 
 
@@ -428,6 +595,113 @@ def finish(p, as_is: bool = False) -> dict:
         return _finish_impl(p, as_is=as_is)
 
 
+def _corner_guard_sites(segs: list, gap: float) -> list[tuple[float, float]]:
+    """Inner & outer guard-via candidate points at bends (>10 deg) along same-net F.Cu RF traces."""
+    out = []
+    for i, a in enumerate(segs):
+        for b in segs[i + 1:]:
+            if a.net != b.net or a.layer != b.layer:
+                continue
+            for pa, qa in ((a.start, a.end), (a.end, a.start)):
+                for pb, qb in ((b.start, b.end), (b.end, b.start)):
+                    if math.dist(pa, pb) > 0.02:
+                        continue
+                    v1 = (qa[0] - pa[0], qa[1] - pa[1])
+                    v2 = (qb[0] - pb[0], qb[1] - pb[1])
+                    n1, n2 = math.hypot(*v1), math.hypot(*v2)
+                    if n1 < 0.05 or n2 < 0.05:
+                        continue
+                    u1, u2 = (v1[0] / n1, v1[1] / n1), (v2[0] / n2, v2[1] / n2)
+                    dot = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1]))
+                    # Straight continuation gives dot ~ -1 (vectors point opposite ways out of vertex).
+                    if dot < -math.cos(math.radians(10.0)):
+                        continue
+                    bx, by = u1[0] + u2[0], u1[1] + u2[1]
+                    bn = math.hypot(bx, by)
+                    offset = max(a.width, b.width) / 2 + gap + RADIUS + 0.08
+                    if bn > 1e-4:
+                        ux, uy = bx / bn, by / bn
+                        out.append((pa[0] + ux * offset, pa[1] + uy * offset))
+                        out.append((pa[0] - ux * offset, pa[1] - uy * offset))
+    return out
+
+
+def place_rf_fence(
+    board: Board,
+    facts: dict,
+    field: Field,
+    rf_nets_set: set[str],
+    pitch: float,
+    gap: float,
+    rf_layout: dict | None = None,
+) -> tuple[list[tuple[float, float]], int, int]:
+    """Place RF ground fence vias along every RF segment >= fence_min_seg_mm, at corners, and fill gaps/holes."""
+    cfg = {**rf_rules.DEFAULTS, **(rf_layout or {})}
+    min_seg = float(cfg.get("fence_min_seg_mm", 0.25))
+    placed: list[tuple[float, float]] = []
+    rf_segs = [t for t in board.tracks if t.kind != "via" and t.net in rf_nets_set and t.layer == "F.Cu"]
+    for t in rf_segs:
+        (ax, ay), (bx, by) = t.start, t.end
+        length = math.hypot(bx - ax, by - ay)
+        if length < min_seg:
+            continue
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        offset = t.width / 2 + gap + RADIUS + 0.05
+        count = max(1, math.ceil(length / pitch))
+        step = length / count
+        for k in range(count):
+            for side in (1, -1):
+                # A site that's taken slides along the line, or out a little from the pour's edge, before it's given up.
+                for slide, out in ((0, 0), (0.25, 0), (-0.25, 0), (0, 0.15), (0.25, 0.15), (-0.25, 0.15), (0.4, 0), (-0.4, 0), (0, 0.3)):
+                    s = (k + 0.5 + slide) * step
+                    x, y = ax + ux * s - side * uy * (offset + out), ay + uy * s + side * ux * (offset + out)
+                    # A tented via beside the line can sit under a part's body, as long as it clears the pads.
+                    if 0 <= s <= length and field.clear(x, y):
+                        placed.append((x, y))
+                        field.vias.append((x, y))
+                        break
+    for cx, cy in _corner_guard_sites(rf_segs, gap):
+        cx_r, cy_r = round(cx, 2), round(cy, 2)
+        if field.clear(cx_r, cy_r):
+            placed.append((cx_r, cy_r))
+            field.vias.append((cx_r, cy_r))
+    fence = len(placed)
+    filled_in = fill_fence(field, board, facts, rf_nets_set, pitch, placed, cfg=cfg)
+    return placed, fence, filled_in
+
+
+def fence_rf(
+    board_path: Path,
+    bench: dict,
+    rf_layout: dict | None,
+    rf_nets_set: set[str],
+    work: Path,
+    locked: bool = True,
+) -> dict:
+    """Place and lock RF ground-via fence right after Stage 1 RF routing so HSI/Power/Signal must route around it."""
+    work.mkdir(parents=True, exist_ok=True)
+    board = Board(board_path)
+    facts = _facts(board_path, work)
+    tracks = [((t.start[0], t.start[1]), (t.end[0], t.end[1]), t.width / 2) for t in board.tracks if t.kind != "via" and t.net != "GND"]
+    foreign_vias = [t for t in board.tracks if t.kind == "via" and t.net != "GND"]
+    tracks += [((t.start[0], t.start[1]), (t.start[0], t.start[1]), t.width / 2) for t in foreign_vias]
+    ground = [(t.start[0], t.start[1]) for t in board.tracks if t.kind == "via" and t.net == "GND"]
+    field = Field(facts, tracks, ground, [])
+    cfg = {**rf_rules.DEFAULTS, **(rf_layout or {})}
+    high_ghz = bench["band_mhz"][1] / 1000 if bench.get("band_mhz") else None
+    g_cfg = (bench.get("layout") or {}).get("ground") or {}
+    pitch = float(g_cfg.get("fence_pitch_mm") or cfg.get("fence_pitch_mm")
+                  or rf_rules.fence_pitch(high_ghz, float((bench.get("project") or {}).get("eps_eff", 3.25))))
+    gap = float((bench.get("layout") or {}).get("pour_clearance_mm", 0.3))
+    placed, fence, filled_in = place_rf_fence(board, facts, field, rf_nets_set, pitch, gap, cfg)
+    if placed:
+        _write_vias(board_path, placed, locked, work)
+        pruned = _prune(board_path, work)
+    else:
+        pruned = {"removed": 0}
+    return {"fence_vias": fence, "fence_fill_vias": filled_in, **pruned}
+
+
 def _finish_impl(p, as_is: bool = False) -> dict:
     bench, cfg = _load(p)
     work = p.root / ".edaloop"
@@ -454,36 +728,12 @@ def _finish_impl(p, as_is: bool = False) -> dict:
     def under_part(x: float, y: float) -> bool:
         return any(c["x1"] - RADIUS < x < c["x2"] + RADIUS and c["y1"] - RADIUS < y < c["y2"] + RADIUS for c in yards)
 
-    placed = []
     rf_layout = {**rf_rules.DEFAULTS, **p.section("rf_layout")}
     high_ghz = bench["band_mhz"][1] / 1000 if bench.get("band_mhz") else None
     pitch = float(cfg.get("fence_pitch_mm") or rf_layout.get("fence_pitch_mm") or rf_rules.fence_pitch(high_ghz, float((bench.get("project") or {}).get("eps_eff", 3.25))))
     gap = float(bench["layout"].get("pour_clearance_mm", 0.3))
     rf, planed = rf_nets(p, bench)
-    for t in board.tracks:
-        if t.kind == "via" or t.net not in rf:
-            continue
-        (ax, ay), (bx, by) = t.start, t.end
-        length = math.hypot(bx - ax, by - ay)
-        if length < 0.5:
-            continue
-        ux, uy = (bx - ax) / length, (by - ay) / length
-        offset = t.width / 2 + gap + RADIUS + 0.05
-        count = max(1, math.ceil(length / pitch))
-        step = length / count
-        for k in range(count):
-            for side in (1, -1):
-                # A site that's taken slides along the line, or out a little from the pour's edge, before it's given up.
-                for slide, out in ((0, 0), (0.25, 0), (-0.25, 0), (0, 0.15), (0.25, 0.15), (-0.25, 0.15), (0.4, 0), (-0.4, 0), (0, 0.3)):
-                    s = (k + 0.5 + slide) * step
-                    x, y = ax + ux * s - side * uy * (offset + out), ay + uy * s + side * ux * (offset + out)
-                    # A tented via beside the line can sit under a part's body, as long as it clears the pads.
-                    if 0 <= s <= length and field.clear(x, y):
-                        placed.append((x, y))
-                        field.vias.append((x, y))
-                        break
-    fence = len(placed)
-    filled_in = fill_fence(field, board, facts, rf, pitch, placed, cfg=rf_layout)
+    placed, fence, filled_in = place_rf_fence(board, facts, field, rf, pitch, gap, rf_layout)
     grid = float(cfg.get("stitch_pitch_mm", 4.0))
     x1, y1, x2, y2 = facts["outline"]
     y = y1 + 1.2
@@ -503,6 +753,17 @@ def _finish_impl(p, as_is: bool = False) -> dict:
         spec = work / "plane_voids.json"
         spec.write_text(json.dumps({"layer": "In1.Cu", "voids": voids}))
         _op("add_voids", p.board, spec, p.board)
+    elif bench["layout"].get("auto_pad_antipads", True):
+        ref_layer = (cfg.get("reference_layers") or p.section("route").get("reference_layers") or ["In1.Cu"])[0]
+        b_now = Board(p.board)
+        voids = rf_pad_antipads(
+            facts["pads"], bench["chain"], float(bench["rf_line_width_mm"]), b_now.dielectric_gaps_mm(),
+            ref_layer=ref_layer, copper_layers=tuple(b_now.copper_layers() or ("F.Cu", "B.Cu")),
+        )
+        if voids:
+            spec = work / "plane_voids.json"
+            spec.write_text(json.dumps({"layer": ref_layer, "voids": voids}))
+            _op("add_voids", p.board, spec, p.board)
     # An unused inner pad beside any line the plane check judges cuts an antipad into the plane under it.
     strip = _op("strip_inner_pads", p.board, ",".join(sorted(planed)), 1.0, p.board)
     stripped = strip["changed"]

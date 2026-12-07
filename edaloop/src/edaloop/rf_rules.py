@@ -22,6 +22,10 @@ LAND_PATTERNS = [
     (r"^PMA3-83LN\+?", {"pins": {"1": 1, "3": 1, "4": 1, "5": 1, "6": 1, "7": 1, "9": 1, "10": 1}, "paddle": {"13": (2, 3)}, "drawing": "Mini-Circuits PL-456"}),
     (r"^RLM-(33|63)", {"under": [(("1", "6"), ("3", "4"))], "per_ground_pin": 2, "drawing": "Mini-Circuits PL-258"}),
     (r"^HFCN-3100\+?", {"mid": [("2", "5")], "drawing": "Mini-Circuits PL-158"}),
+    (r"^QPL9547", {"paddle": {"9": (2, 2)}, "per_ground_pin": 1, "drawing": "Qorvo QPL9547 2x2mm DFN-8"}),
+    (r"^TQP3M9037", {"paddle": {"9": (2, 2)}, "per_ground_pin": 1, "drawing": "Qorvo TQP3M9037 2x2mm DFN-8"}),
+    (r"^PGA-103\+?", {"paddle": {"4": (2, 2)}, "per_ground_pin": 1, "drawing": "Mini-Circuits SOT-89 Thermal Tab"}),
+    (r"^PE43711", {"paddle": {"25": (3, 3)}, "per_ground_pin": 1, "drawing": "pSemi PE43711 4x4mm QFN-24"}),
 ]
 # An RF connector, by its footprint, part number or value. Its ground pads are where the cable's shield meets the
 # board, so they get as many vias as fit. General RF practice, not a maker's drawing: no connector here has one
@@ -32,10 +36,12 @@ FILTER = re.compile(r"^FL\d|(high|low|band)pass|^(HFCN|LFCN|BFCN)-", re.I)
 SERIES_L_NH = {"0201": 0.25, "0402": 0.35, "0603": 0.45, "0805": 0.6}      # a chip capacitor's own inductance, typical
 VIA_L_NH = 0.25             # a bypass's via to the plane
 
-DEFAULTS = {"fence_band_mm": 1.5, "fence_line_mm": 0.58, "coverage_warn": 1.0, "coverage_error": 0.9, "parallel_gap_mm": 1.0, "parallel_max_mm": 3.0,
+DEFAULTS = {"fence_band_mm": 1.5, "fence_line_mm": 0.58, "fence_min_seg_mm": 0.25, "coverage_warn": 1.0, "coverage_error": 0.9, "parallel_gap_mm": 1.0, "parallel_max_mm": 3.0,
             "top_run_max_mm": 5.0, "tap_max_mm": 3.0, "bypass_max_mm": 3.0, "series_rl_min_db": 20.0, "bypass_max_ohm": 25.0,
             # An RF connector's ground pads: "fill" places as many vias as fit, or give a number. Fewer than the minimum is reported.
             "connector_ground_vias": "fill", "connector_ground_min_vias": 2,
+            # Automatic exposed-pad thermal via grid & power-scaled thermal welding
+            "thermal_ep_min_mm": 1.5, "thermal_via_pitch_mm": 1.0, "thermal_watts_per_via": 0.2,
             # A number puts a shunt tap's RF pad beside the line, this far from the line's edge to the pad's edge, on a stub of the line.
             # {REF: mm} does it for the taps named only, as `describe` writes for a board with some taps beside the line and some on it.
             # 0.1 mm is a common fabricator's minimum solder-mask web, which keeps the land's opening off the line: an assumption, so check

@@ -2227,6 +2227,8 @@ def add_voids(src, spec, dst):
     for item in data["voids"]:
         zone = pcbnew.ZONE(board)
         zone.SetLayer(layer)
+        if item.get("name"):
+            zone.SetZoneName(str(item["name"]))
         zone.SetIsRuleArea(True)
         zone.SetDoNotAllowZoneFills(True)
         zone.SetDoNotAllowTracks(False)
@@ -2240,6 +2242,36 @@ def add_voids(src, spec, dst):
         board.Add(zone)
     pcbnew.SaveBoard(dst, board)
     print(json.dumps({"voids": len(data["voids"])}))
+
+
+def add_zones(src, spec, dst):
+    """Add copper pour zones from JSON spec to the board."""
+    board = pcbnew.LoadBoard(src)
+    data = json.load(open(spec))
+    added = 0
+    for item in data.get("zones") or []:
+        pts = item.get("pts") or []
+        if len(pts) < 3:
+            continue
+        zone = pcbnew.ZONE(board)
+        net = board.FindNet(str(item["net"]))
+        if net is None:
+            continue
+        zone.SetNet(net)
+        zone.SetLayer(board.GetLayerID(str(item["layer"])))
+        zone.SetAssignedPriority(int(item.get("priority", 1)))
+        zone.SetLocalClearance(pcbnew.FromMM(float(item.get("clearance_mm", 0.25))))
+        zone.SetMinThickness(pcbnew.FromMM(float(item.get("min_thickness_mm", 0.2))))
+        if item.get("name"):
+            zone.SetZoneName(str(item["name"]))
+        outline = zone.Outline()
+        outline.NewOutline()
+        for x, y in pts:
+            outline.Append(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))
+        board.Add(zone)
+        added += 1
+    pcbnew.SaveBoard(dst, board)
+    print(json.dumps({"zones": added}))
 
 
 def ends_to_centre(via_xy, via_width, ends, tol=0.001):
@@ -2314,9 +2346,17 @@ def plane_coverage(src, nets_csv, layer_name, out):
     nets = set(nets_csv.split(","))
     layer = board.GetLayerID(layer_name)
     ground = pcbnew.SHAPE_POLY_SET()
+    pad_antipads = pcbnew.SHAPE_POLY_SET()
+    rf_pad_boxes = [pad.GetBoundingBox() for fp in board.Footprints() for pad in fp.Pads() if pad.GetNetname() in nets]
     for zone in board.Zones():
         if zone.GetNetname() == "GND" and zone.IsOnLayer(layer) and not zone.GetIsRuleArea():
             ground.Append(zone.GetFilledPolysList(layer))
+        elif zone.GetIsRuleArea() and zone.GetDoNotAllowZoneFills() and zone.IsOnLayer(layer):
+            zname = str(zone.GetZoneName() or "")
+            bbox = zone.GetBoundingBox()
+            area_mm2 = pcbnew.ToMM(bbox.GetWidth()) * pcbnew.ToMM(bbox.GetHeight())
+            if zname.startswith("rf_pad_antipad:") or (area_mm2 <= 10.0 and any(bbox.Intersects(pb) for pb in rf_pad_boxes)):
+                pad_antipads.Append(zone.Outline())
     found = {}
     for t in board.GetTracks():
         if t.GetClass() != "PCB_TRACK" or t.GetLayer() != pcbnew.F_Cu or t.GetNetname() not in nets:
@@ -2332,9 +2372,13 @@ def plane_coverage(src, nets_csv, layer_name, out):
         steps = max(1, int(length / 0.05))
         for i in range(steps + 1):
             x, y = x1 + ux * length * i / steps, y1 + uy * length * i / steps
-            hit = sum(ground.Contains(pcbnew.VECTOR2I(pcbnew.FromMM(x - uy * (-width / 2 + width * k / 12)), pcbnew.FromMM(y + ux * (-width / 2 + width * k / 12)))) for k in range(13))
-            if hit / 13 < row["coverage"]:
-                row.update(coverage=hit / 13, at=[round(x, 3), round(y, 3)])
+            pts = [pcbnew.VECTOR2I(pcbnew.FromMM(x - uy * (-width / 2 + width * k / 12)), pcbnew.FromMM(y + ux * (-width / 2 + width * k / 12))) for k in range(13)]
+            active = [pt for pt in pts if not pad_antipads.Contains(pt)]
+            if not active:
+                continue
+            hit = sum(ground.Contains(pt) for pt in active)
+            if hit / len(active) < row["coverage"]:
+                row.update(coverage=hit / len(active), at=[round(x, 3), round(y, 3)])
     json.dump(found, open(out, "w"))
     print(json.dumps({"nets": len(found)}))
 
@@ -2355,10 +2399,28 @@ def remove_vias(src, spec, dst):
     print(json.dumps({"removed": removed}))
 
 
+def lock_nets(src, nets_csv, dst):
+    """Lock all tracks and vias belonging to the named comma-separated nets."""
+    board = pcbnew.LoadBoard(src)
+    wanted = {n.strip() for n in str(nets_csv).split(",") if n.strip()}
+    locked_tracks = 0
+    locked_vias = 0
+    for item in board.GetTracks():
+        if item.GetNetname() not in wanted:
+            continue
+        item.SetLocked(True)
+        if item.GetClass() == "PCB_VIA":
+            locked_vias += 1
+        else:
+            locked_tracks += 1
+    pcbnew.SaveBoard(dst, board)
+    print(json.dumps({"locked_tracks": locked_tracks, "locked_vias": locked_vias}))
+
+
 if __name__ == "__main__":
     op = {"export_dsn": export_dsn, "import_ses": import_ses, "add_locked": add_locked, "fill_zones": fill_zones,
           "build_board": build_board, "board_facts": board_facts, "add_vias": add_vias, "remove_vias": remove_vias, "strip_inner_pads": strip_inner_pads, "plane_coverage": plane_coverage,
-          "z_coupon": z_coupon, "place_silk": place_silk, "add_voids": add_voids, "remove_tracks": remove_tracks, "export_footprints": export_footprints}[sys.argv[1]]
+          "z_coupon": z_coupon, "place_silk": place_silk, "add_voids": add_voids, "add_zones": add_zones, "remove_tracks": remove_tracks, "export_footprints": export_footprints, "lock_nets": lock_nets}[sys.argv[1]]
     op(*sys.argv[2:])
     # pcbnew's bindings can segfault during interpreter shutdown, after the work is saved and reported.
     sys.stdout.flush()

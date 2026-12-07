@@ -1,0 +1,22 @@
+[package]
+name = "boardroute"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "MIT"
+description = "Native PathFinder negotiated-congestion octilinear PCB router with RF/HSI/split-plane and crosstalk awareness"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "boardroute"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = false

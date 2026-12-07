@@ -355,7 +355,8 @@ class Board(object):
                 # mis-turns it at any other angle.  Checked against
                 # pcbnew's pad polygons.
                 self.pads.append(Pad(ref, pd[1], ax, ay, hx, hy,
-                                     prot, nk[1] if nk else "",
+                                     prot,
+                                     (nk[2] if len(nk) > 2 else nk[1]) if nk and len(nk) > 1 else "",
                                      lay[1:], pd[2]))
                 # .shape is the pad TYPE (smd, thru_hole); .form is its outline (circle, rect,
                 # oval, roundrect).  A round pad tested as its bounding square reads a corner
@@ -509,19 +510,33 @@ def _pad(text, where):
     return (ref, pin)
 
 
+_CHAIN_META_KEYS = {
+    "chains", "chain", "extra_chains", "width_mm", "rf_line_width_mm", "net_width_mm",
+    "hsi_pairs", "hsi_clocks", "power_rails", "part_watts", "placement",
+    "guidelines", "locked_rotation", "moat_barriers", "rigid_clusters", "pin_contracts",
+}
+_BOARD_DESC_KEYS = _CHAIN_META_KEYS | {
+    "name", "summary", "band_mhz", "supply_v", "outline_mm", "stackup",
+    "parts", "nets", "ports", "open_pins", "spice", "layout", "project",
+    "stages", "design_table",
+}
+
+
 def load_chains(path):
-    """Read a chain spec: each RF net's ENTRY and EXIT pad.
+    """Read a chain spec or board description: each RF net's ENTRY and EXIT pad.
 
     Everything else on the net is a TAP and gets a perpendicular stub off
     the spine. Written out rather than inferred, because a "furthest pair"
     heuristic picks the wrong spine for any multi-pad combining node.
 
-    The spec is YAML, and data only:
+    Accepts either a `chains_<board>.yaml` chain spec:
 
-        width_mm: 0.3              # optional, default 0.30
+        width_mm: 0.3              # optional (or rf_line_width_mm), default 0.30
         net_width_mm: {RF2: 0.5}   # optional
         chains:
-          - {net: RF1, entry: J1.1, exit: U1.2}
+          - {net: RF1, entry: J1.1, exit: U1.2}   # `leave` alias accepted for `exit`
+
+    or a board description YAML using `chain: [[RF1, J1.1, U1.2], ...]`.
 
     Returns (chains, width, net_width), chains as (net, (ref, pin), (ref, pin)).
     A Python chain spec is refused: it would be code run from the project
@@ -536,19 +551,58 @@ def load_chains(path):
         raise ChainSpecError("reading %s needs PyYAML: pip install pyyaml, or run this through edaloop" % path) from None
     with open(path) as fh:
         doc = yaml.safe_load(fh)
-    if not isinstance(doc, dict) or not isinstance(doc.get("chains"), list) or not doc["chains"]:
+    if not isinstance(doc, dict):
         raise ChainSpecError("%s: needs a non-empty 'chains:' list" % path)
+
     chains = []
-    for i, row in enumerate(doc["chains"]):
-        where = "%s: chains[%d]" % (path, i)
-        if not isinstance(row, dict) or set(row) != {"net", "entry", "exit"}:
-            raise ChainSpecError("%s: needs exactly net, entry and exit" % where)
-        chains.append((str(row["net"]), _pad(row["entry"], where), _pad(row["exit"], where)))
-    unknown = set(doc) - {"chains", "width_mm", "net_width_mm"}
+    if "chains" in doc:
+        raw = doc.get("chains")
+        if not isinstance(raw, list) or not raw:
+            raise ChainSpecError("%s: needs a non-empty 'chains:' list" % path)
+        for i, row in enumerate(raw):
+            where = "%s: chains[%d]" % (path, i)
+            if not isinstance(row, dict):
+                raise ChainSpecError("%s: needs exactly net, entry and exit" % where)
+            keys = set(row)
+            has_exit = "exit" in keys and "leave" not in keys and keys == {"net", "entry", "exit"}
+            has_leave = "leave" in keys and "exit" not in keys and keys == {"net", "entry", "leave"}
+            if not (has_exit or has_leave):
+                raise ChainSpecError("%s: needs exactly net, entry and exit" % where)
+            out_pad = row["exit"] if "exit" in row else row["leave"]
+            chains.append((str(row["net"]), _pad(row["entry"], where), _pad(out_pad, where)))
+        allowed = _BOARD_DESC_KEYS if "chain" in doc or "parts" in doc else _CHAIN_META_KEYS
+    elif "chain" in doc:
+        raw = doc.get("chain")
+        if not isinstance(raw, list) or not raw:
+            raise ChainSpecError("%s: needs a non-empty 'chain:' or 'chains:' list" % path)
+        for i, row in enumerate(raw):
+            where = "%s: chain[%d]" % (path, i)
+            if isinstance(row, dict):
+                keys = set(row)
+                if not (keys == {"net", "entry", "exit"} or keys == {"net", "entry", "leave"}):
+                    raise ChainSpecError("%s: needs exactly net, entry and exit" % where)
+                out_pad = row["exit"] if "exit" in row else row["leave"]
+                chains.append((str(row["net"]), _pad(row["entry"], where), _pad(out_pad, where)))
+            elif isinstance(row, (list, tuple)) and len(row) == 3:
+                chains.append((str(row[0]), _pad(row[1], where), _pad(row[2], where)))
+            else:
+                raise ChainSpecError("%s: needs [net, entry, exit]" % where)
+        for j, row in enumerate(doc.get("extra_chains") or []):
+            where = "%s: extra_chains[%d]" % (path, j)
+            if not isinstance(row, (list, tuple)) or len(row) != 3:
+                raise ChainSpecError("%s: needs [net, entry, exit]" % where)
+            chains.append((str(row[0]), _pad(row[1], where), _pad(row[2], where)))
+        allowed = _BOARD_DESC_KEYS
+    else:
+        raise ChainSpecError("%s: needs a non-empty 'chains:' list" % path)
+
+    unknown = set(doc) - allowed
     if unknown:
         raise ChainSpecError("%s: unknown key(s) %s" % (path, ", ".join(sorted(unknown))))
-    width = float(doc.get("width_mm", 0.30))
-    net_width = {str(k): float(v) for k, v in (doc.get("net_width_mm") or {}).items()}
+    width = float(doc.get("width_mm", doc.get("rf_line_width_mm", 0.30)))
+    layout_nw = (doc.get("layout") or {}).get("net_width") if isinstance(doc.get("layout"), dict) else None
+    raw_nw = doc.get("net_width_mm") or layout_nw or {}
+    net_width = {str(k): float(v) for k, v in raw_nw.items()}
     return chains, width, net_width
 
 

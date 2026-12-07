@@ -23,6 +23,7 @@ COPPER_ALPHA = 0.00393
 IPC_K_OUTER, IPC_K_INNER = 0.048, 0.024
 PLATING_UM = 25.0
 WELD_MM = 0.002
+DEFAULT_CURRENT_MARGIN = 1.5
 
 
 def ipc2221_rise_c(current_a: float, width_mm: float, thickness_um: float, outer: bool) -> float:
@@ -36,9 +37,61 @@ def ipc2221_rise_c(current_a: float, width_mm: float, thickness_um: float, outer
 
 def ipc2221_min_width_mm(current_a: float, rise_c: float, thickness_um: float, outer: bool) -> float:
     """The narrowest track that stays within a temperature rise."""
+    if current_a <= 0:
+        return 0.0
     k = IPC_K_OUTER if outer else IPC_K_INNER
     area_mil2 = (current_a / (k * rise_c ** 0.44)) ** (1 / 0.725)
     return area_mil2 / (thickness_um / 25.4) * 0.0254
+
+
+def ir_drop_min_width_mm(current_a: float, length_mm: float, max_drop_mv: float, thickness_um: float) -> float:
+    """Minimum trace width (mm) so resistance rho * L / (W * t) drops at most `max_drop_mv` at `current_a`."""
+    if current_a <= 0 or length_mm <= 0 or max_drop_mv <= 0 or thickness_um <= 0:
+        return 0.0
+    drop_v = max_drop_mv / 1000.0
+    t_mm = thickness_um / 1000.0
+    return (COPPER_RHO_OHM_MM * current_a * length_mm) / (drop_v * t_mm)
+
+
+def via_ampacity_a(drill_mm: float = 0.254, rise_c: float = 10.0, plating_um: float = PLATING_UM) -> float:
+    """Safe continuous current (A) for a plated through-hole via barrel using IPC-2221 inner/barrel cross-section."""
+    plating_mm = plating_um / 1000.0
+    area_mm2 = math.pi * ((drill_mm / 2.0 + plating_mm) ** 2 - (drill_mm / 2.0) ** 2)
+    area_mil2 = area_mm2 / (0.0254 ** 2)
+    return IPC_K_INNER * (rise_c ** 0.44) * (area_mil2 ** 0.725)
+
+
+def min_power_vias(
+    current_a: float,
+    drill_mm: float = 0.254,
+    rise_c: float = 10.0,
+    current_margin: float = DEFAULT_CURRENT_MARGIN,
+    plating_um: float = PLATING_UM,
+) -> int:
+    """Minimum number of parallel vias needed to carry `current_a * current_margin` within `rise_c`."""
+    if current_a <= 0:
+        return 1
+    cap = via_ampacity_a(drill_mm=drill_mm, rise_c=rise_c, plating_um=plating_um)
+    return max(1, math.ceil((current_a * current_margin) / max(cap, 1e-6)))
+
+
+def recommended_rail_width_mm(
+    current_a: float,
+    thickness_um: float,
+    outer: bool,
+    max_rise_c: float = 10.0,
+    max_drop_mv: float | None = None,
+    est_length_mm: float | None = None,
+    current_margin: float = DEFAULT_CURRENT_MARGIN,
+    min_width_mm: float = 0.3,
+) -> float:
+    """Recommended trace width (mm) combining thermal (IPC-2221) and IR-drop margins at `current_a * current_margin`."""
+    design_a = max(0.0, float(current_a)) * max(1.0, float(current_margin))
+    w_therm = ipc2221_min_width_mm(design_a, float(max_rise_c), float(thickness_um), outer=outer)
+    w_ir = 0.0
+    if max_drop_mv is not None and est_length_mm is not None and float(max_drop_mv) > 0 and float(est_length_mm) > 0:
+        w_ir = ir_drop_min_width_mm(design_a, float(est_length_mm), float(max_drop_mv), float(thickness_um))
+    return round(max(float(min_width_mm), w_therm, w_ir), 3)
 
 
 def via_resistance_ohm(drill_mm: float, height_mm: float) -> float:
@@ -78,6 +131,9 @@ class RailResult:
     segments: int
     vias: int
     edge_vias: list = field(default_factory=list)    # vias joined to a pad only through copper over its edge
+    worst_via_a: float = 0.0
+    worst_via_rise_c: float = 0.0
+    via_ampacity_ok: bool = True
 
 
 def pad_layers(all_pads: list[dict], copper_layers: list[str]) -> dict[str, tuple]:
@@ -104,7 +160,7 @@ def solve_rail(net: str, tracks: list, pads: dict, source: str, loads: dict, *, 
         nodes.append((x, y, layer))
         return len(nodes) - 1
 
-    edges = []                 # (a, b, resistance, segment or None)
+    edges = []                 # (a, b, resistance, segment or via_meta or None)
     segs = [t for t in tracks if t.kind != "via"]
     vias = [t for t in tracks if t.kind == "via"]
     layers = sorted({t.layer for t in segs})
@@ -141,6 +197,7 @@ def solve_rail(net: str, tracks: list, pads: dict, source: str, loads: dict, *, 
             node_halfwidth[a] = max(node_halfwidth.get(a, 0.0), seg.width / 2)
             node_halfwidth[b] = max(node_halfwidth.get(b, 0.0), seg.width / 2)
     via_ends = []
+    via_barrel_edges: list[tuple[int, int, float, float]] = []
     for v in vias:
         ends = [node(v.start[0], v.start[1], lyr) for lyr in layers]
         via_ends.append(ends)
@@ -149,9 +206,12 @@ def solve_rail(net: str, tracks: list, pads: dict, source: str, loads: dict, *, 
                 reach = v.width / 2 + node_halfwidth.get(i, 0.0)
                 if math.hypot(nx - v.start[0], ny - v.start[1]) <= reach:
                     edges.append((ends[layers.index(nl)], i, 1e-9, None))
-        r = via_resistance_ohm(v.drill or 0.2, board_height_mm)
+        drill = v.drill or 0.2
+        r = via_resistance_ohm(drill, board_height_mm)
+        per_span_r = max(r / max(len(ends) - 1, 1), 1e-9)
         for a, b in zip(ends, ends[1:]):
-            edges.append((a, b, max(r / max(len(ends) - 1, 1), 1e-9), None))
+            edges.append((a, b, per_span_r, None))
+            via_barrel_edges.append((a, b, per_span_r, drill))
     # Copper touching a pad is joined through the pad, which is treated as a perfect conductor.
     def pad_layers(name):
         return (pad_layer_map or {}).get(name, ("F.Cu", "B.Cu"))
@@ -231,7 +291,184 @@ def solve_rail(net: str, tracks: list, pads: dict, source: str, loads: dict, *, 
             worst_rise = rise
             worst_seg = {"layer": seg.layer, "width_mm": seg.width, "current_a": round(current, 3),
                          "start": seg.start, "end": seg.end}
+    worst_via_a, worst_via_rise = 0.0, 0.0
+    via_ok = True
+    for a, b, vr, drill in via_barrel_edges:
+        if a not in seen or b not in seen:
+            continue
+        va = abs(v(a) - v(b)) / vr
+        if va > worst_via_a:
+            worst_via_a = va
+        cap10 = via_ampacity_a(drill_mm=drill, rise_c=10.0)
+        v_area_mil2 = (math.pi * ((drill / 2.0 + PLATING_UM / 1000.0) ** 2 - (drill / 2.0) ** 2)) / (0.0254 ** 2)
+        vrise = (va / (IPC_K_INNER * (v_area_mil2 ** 0.725))) ** (1.0 / 0.44) if va > 0 else 0.0
+        worst_via_rise = max(worst_via_rise, vrise)
+        if va > cap10:
+            via_ok = False
     drops = {name: round(v(pad_nodes[name]) * 1000, 3) for name in loads if pad_nodes[name] in seen}
     return RailResult(net, not unreached, unreached, drops, max(drops.values(), default=0.0), round(worst_rise, 2),
                       worst_seg, min((s.width for s in segs), default=0.0), round(sum(loads.values()), 4),
-                      len(segs), len(vias), edge_vias)
+                      len(segs), len(vias), edge_vias, round(worst_via_a, 3), round(worst_via_rise, 2), via_ok)
+
+
+def plan_power_pours(
+    board,
+    rails: list[dict],
+    layer: str = "In2.Cu",
+    clearance_mm: float = 0.25,
+    margin_mm: float = 0.6,
+    current_margin: float = DEFAULT_CURRENT_MARGIN,
+    max_rise_c: float = 10.0,
+    pour_threshold_a: float = 1.0,
+    outline: tuple[float, float, float, float] | None = None,
+) -> dict:
+    """Synthesize non-overlapping power pour zones and parallel pad stitching vias on `layer`."""
+    from shapely.geometry import Polygon, box
+
+    from .geometry import point_rect, point_seg
+
+    all_pads = board.all_pads()
+    by_net_pads: dict[str, list[dict]] = {}
+    for p in all_pads:
+        if p.get("net"):
+            by_net_pads.setdefault(p["net"], []).append(p)
+
+    if outline is None:
+        xs = [p["x"] for p in all_pads] + [t.start[0] for t in board.tracks]
+        ys = [p["y"] for p in all_pads] + [t.start[1] for t in board.tracks]
+        if xs and ys:
+            outline = (min(xs) - 1.0, min(ys) - 1.0, max(xs) + 1.0, max(ys) + 1.0)
+        else:
+            outline = (0.0, 0.0, 50.0, 50.0)
+    ox0, oy0, ox1, oy1 = outline
+    board_box = box(ox0 + 0.5, oy0 + 0.5, ox1 - 0.5, oy1 - 0.5)
+
+    selected = []
+    for r in rails:
+        net = str(r.get("net") or "")
+        if not net:
+            continue
+        total_a = sum(float(v) for v in (r.get("loads") or {}).values())
+        if r.get("pour") is True or (r.get("pour") is not False and total_a >= pour_threshold_a):
+            if by_net_pads.get(net):
+                selected.append(r)
+
+    if not selected:
+        return {"zones": [], "vias": [], "poured_nets": []}
+
+    raw_polys: dict[str, Polygon] = {}
+    centroids: dict[str, tuple[float, float]] = {}
+    for r in selected:
+        net = str(r["net"])
+        pads = by_net_pads[net]
+        xs = [p["x"] for p in pads]
+        ys = [p["y"] for p in pads]
+        poly = box(min(xs) - margin_mm, min(ys) - margin_mm, max(xs) + margin_mm, max(ys) + margin_mm).intersection(board_box)
+        raw_polys[net] = poly
+        centroids[net] = (sum(xs) / len(xs), sum(ys) / len(ys))
+
+    # Partition overlaps between poured rails via shifted Voronoi bisector half-planes with >= clearance_mm gap.
+    half_gap = clearance_mm / 2.0 + 0.02
+    span_clip = max(ox1 - ox0, oy1 - oy0, 50.0) * 2.0
+    final_polys: dict[str, Polygon] = {}
+    net_order = sorted(raw_polys)
+    for net in net_order:
+        poly = raw_polys[net]
+        cx, cy = centroids[net]
+        for other in net_order:
+            if other == net:
+                continue
+            if not poly.intersects(raw_polys[other]):
+                continue
+            ocx, ocy = centroids[other]
+            dx, dy = ocx - cx, ocy - cy
+            d = math.hypot(dx, dy)
+            if d < 1e-6:
+                continue
+            ux, uy = dx / d, dy / d
+            mx, my = (cx + ocx) / 2.0 - ux * half_gap, (cy + ocy) / 2.0 - uy * half_gap
+            nx, ny = -uy, ux
+            # Keep half-plane on `net` side of bisector shifted by half_gap.
+            pts = [
+                (mx - ux * span_clip - nx * span_clip, my - uy * span_clip - ny * span_clip),
+                (mx - nx * span_clip, my - ny * span_clip),
+                (mx + nx * span_clip, my + ny * span_clip),
+                (mx - ux * span_clip + nx * span_clip, my - uy * span_clip + ny * span_clip),
+            ]
+            poly = poly.intersection(Polygon(pts))
+        if not poly.is_empty:
+            final_polys[net] = poly
+
+    zones: list[dict] = []
+    vias: list[dict] = []
+    poured_nets: list[str] = []
+    existing_vias = [(t.start[0], t.start[1], t.width) for t in board.tracks if t.kind == "via"]
+    segs = [t for t in board.tracks if t.kind != "via"]
+    via_size, via_drill = 0.56, 0.254
+    v_rad = via_size / 2.0
+
+    def via_clear(vx: float, vy: float, net: str, own_pad: dict) -> bool:
+        if not (ox0 + 0.5 <= vx <= ox1 - 0.5 and oy0 + 0.5 <= vy <= oy1 - 0.5):
+            return False
+        for ex, ey, es in existing_vias:
+            if math.hypot(vx - ex, vy - ey) < v_rad + es / 2.0 + 0.2:
+                return False
+        for p in all_pads:
+            if p is own_pad or p.get("net") == net:
+                continue
+            if point_rect(vx, vy, p) < v_rad + 0.18:
+                return False
+        for t in segs:
+            if t.net != net and point_seg(vx, vy, t.start, t.end) < v_rad + t.width / 2.0 + 0.18:
+                return False
+        return True
+
+    for r in selected:
+        net = str(r["net"])
+        poly = final_polys.get(net)
+        if poly is None or poly.is_empty:
+            continue
+        geoms = [poly] if poly.geom_type == "Polygon" else [g for g in getattr(poly, "geoms", []) if g.geom_type == "Polygon"]
+        largest = max(geoms, key=lambda g: g.area, default=None)
+        if largest is None or largest.area < 0.25:
+            continue
+        coords = [[round(float(x), 3), round(float(y), 3)] for x, y in list(largest.exterior.coords)[:-1]]
+        if len(coords) < 3:
+            continue
+        poured_nets.append(net)
+        zones.append({
+            "net": net,
+            "layer": layer,
+            "priority": int(r.get("pour_priority", 2)),
+            "clearance_mm": clearance_mm,
+            "min_thickness_mm": 0.2,
+            "pts": coords,
+        })
+        # Place parallel stitching vias at source & load pads of this poured rail.
+        pad_currents: dict[str, float] = {str(r["source"]): sum(float(v) for v in (r.get("loads") or {}).values())}
+        for lpad, cur in (r.get("loads") or {}).items():
+            pad_currents[str(lpad)] = max(pad_currents.get(str(lpad), 0.0), float(cur))
+        for pad in by_net_pads.get(net, []):
+            pname = pad["name"]
+            cur_a = pad_currents.get(pname, 0.5)
+            need_n = min_power_vias(cur_a, drill_mm=via_drill, rise_c=max_rise_c, current_margin=current_margin)
+            placed_here = 0
+            cands = [(pad["x"], pad["y"])] + [
+                (pad["x"] + rad * math.cos(k * math.pi / 4.0), pad["y"] + rad * math.sin(k * math.pi / 4.0))
+                for rad in (0.45, 0.75, 1.05, 1.35)
+                for k in range(8)
+            ]
+            for cx, cy in cands:
+                if placed_here >= need_n:
+                    break
+                vx, vy = round(cx, 3), round(cy, 3)
+                if via_clear(vx, vy, net, pad):
+                    vias.append({
+                        "x": vx, "y": vy, "size": via_size, "drill": via_drill,
+                        "net": net, "type": "through", "layers": ["F.Cu", "B.Cu"], "locked": True,
+                    })
+                    existing_vias.append((vx, vy, via_size))
+                    placed_here += 1
+
+    return {"zones": zones, "vias": vias, "poured_nets": poured_nets}
+
