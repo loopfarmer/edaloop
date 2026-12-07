@@ -65,28 +65,41 @@ class DescribeError(Exception):
     pass
 
 
-def read_netlist(path: Path) -> tuple[dict, dict]:
-    """Parts and nets from a KiCad XML netlist, with sheet paths taken off the names."""
+def read_netlist(path: Path, *, pin_maps: dict | None = None) -> tuple[dict, dict]:
+    """Parts and nets from a KiCad XML netlist, resolving KiCad 11 pin-to-pad maps when present."""
+    from . import pin_map as pin_map_mod
+
     root = ET.parse(path).getroot()
     parts = {}
+    local_maps: dict[str, dict[str, list[str]]] = {}
     for comp in root.find("components"):
+        ref = comp.get("ref")
         fields = {f.get("name"): (f.text or "") for f in (comp.find("fields") if comp.find("fields") is not None else [])}
         entry = {"value": comp.findtext("value") or "", "footprint": comp.findtext("footprint") or ""}
         mpn = fields.get("MPN") or fields.get("Partnumber") or fields.get("Manufacturer Part Number")
         if mpn:
             entry["mpn"] = mpn
+        raw_pm = fields.get("Pin_Map") or fields.get("pin_map") or fields.get("pin_to_pad")
+        if raw_pm:
+            local_maps[ref] = pin_map_mod._parse_property_pin_map(raw_pm)
         props = {p.get("name") for p in comp.findall("property")}
         if "dnp" in props:
             entry["dnp"] = True
-        parts[comp.get("ref")] = entry
+        parts[ref] = entry
+    merged_maps = pin_map_mod.merge_pin_maps(local_maps, pin_maps)
     nets = {}
     for net in root.find("nets"):
-        members = [f"{n.get('ref')}.{n.get('pin')}" for n in net]
-        nets[kicad_name(net.get("name").lstrip("/"))] = members
+        members = []
         for n in net:
-            role = pin_role(n.get("pinfunction"), n.get("pintype"))
-            if role and n.get("ref") in parts:
-                parts[n.get("ref")].setdefault(PIN_ROLES, {})[str(n.get("pin"))] = role
+            ref = str(n.get("ref"))
+            pin = str(n.get("pin"))
+            mapped_pads = pin_map_mod.resolve_pin_to_pad(ref, pin, merged_maps)
+            for pad_num in mapped_pads:
+                members.append(f"{ref}.{pad_num}")
+                role = pin_role(n.get("pinfunction"), n.get("pintype"))
+                if role and ref in parts:
+                    parts[ref].setdefault(PIN_ROLES, {})[pad_num] = role
+        nets[kicad_name(net.get("name").lstrip("/"))] = members
     return parts, nets
 
 

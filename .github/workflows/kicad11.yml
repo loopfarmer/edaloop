@@ -122,6 +122,56 @@ jobs:
           if bad:
               sys.exit("\n".join(bad[:20]))
           EOF
+      - name: Verify IPC ops (lock_nets, add_zones, named add_voids, plane_coverage)
+        working-directory: edaloop
+        run: |
+          python3 - "$DEMO" "$KICAD_CLI" <<'PYEOF'
+          import json, os, shutil, subprocess, sys
+          from pathlib import Path
+
+          demo = Path(sys.argv[1])
+          cli = sys.argv[2]
+          py = os.path.abspath(".venv/bin/python") if Path(".venv/bin/python").exists() else sys.executable
+          board = next(demo.glob("*.kicad_pcb"))
+          work = demo / "ipc_verify"
+          work.mkdir(exist_ok=True)
+          test_pcb = work / "ipc_verify.kicad_pcb"
+          shutil.copy2(board, test_pcb)
+          pro = board.with_suffix(".kicad_pro")
+          if pro.exists():
+              shutil.copy2(pro, test_pcb.with_suffix(".kicad_pro"))
+
+          (work / "tracks.json").write_text(json.dumps([{"net": "IN", "start": [5.0, 10.0], "end": [10.0, 10.0], "width": 0.35, "layer": "F.Cu"}]))
+          (work / "zones.json").write_text(json.dumps({"zones": [{"name": "ci_gnd_zone", "net": "GND", "layer": "B.Cu", "priority": 1, "clearance_mm": 0.25, "min_thickness_mm": 0.2, "pts": [[2.0, 2.0], [18.0, 2.0], [18.0, 18.0], [2.0, 18.0]]}]}))
+          (work / "voids.json").write_text(json.dumps({"layer": "In1.Cu", "voids": [{"name": "rf_pad_antipad:J1.1", "pts": [[3.0, 9.0], [7.0, 9.0], [7.0, 11.0], [3.0, 11.0]]}]}))
+
+          env = {**os.environ, "EDALOOP_KICAD_CLI": cli, "PYTHONPATH": str(Path("src/edaloop").resolve())}
+          ops = str(Path("src/edaloop/kicad_ipc_ops.py").resolve())
+
+          def run_op(*args):
+              r = subprocess.run([py, ops, *args], env=env, capture_output=True, text=True)
+              if r.returncode != 0:
+                  print("STDOUT:", r.stdout)
+                  print("STDERR:", r.stderr)
+                  raise SystemExit(f"{args[0]} failed with {r.returncode}")
+              return json.loads(r.stdout.strip().splitlines()[-1])
+
+          assert run_op("add_locked", str(test_pcb), str(work / "tracks.json"), str(test_pcb))["added"] == 1
+          assert run_op("lock_nets", str(test_pcb), "IN,VDD", str(test_pcb))["locked_tracks"] >= 1
+          assert run_op("add_zones", str(test_pcb), str(work / "zones.json"), str(test_pcb))["zones"] == 1
+          assert run_op("add_voids", str(test_pcb), str(work / "voids.json"), str(test_pcb))["voids"] == 1
+          assert run_op("fill_zones", str(test_pcb), str(test_pcb))["zones"] >= 1
+          assert run_op("board_facts", str(test_pcb), str(work / "facts.json"))["pads"] >= 1
+          facts = json.loads((work / "facts.json").read_text())
+          znames = {z.get("name") for z in facts.get("zones", [])}
+          assert "ci_gnd_zone" in znames and "rf_pad_antipad:J1.1" in znames, znames
+          cov_res = run_op("plane_coverage", str(test_pcb), "IN", "In1.Cu", str(work / "cov.json"))
+          assert cov_res["nets"] >= 1
+          cov_data = json.loads((work / "cov.json").read_text())
+          assert "IN" in cov_data and 0.0 <= cov_data["IN"]["coverage"] <= 1.0
+          shutil.rmtree(work, ignore_errors=True)
+          print("CI IPC verify OK:", cov_data["IN"])
+          PYEOF
       - name: KiCad checks on gain_block_demo
         working-directory: edaloop
         run: |

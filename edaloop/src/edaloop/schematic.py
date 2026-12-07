@@ -154,8 +154,9 @@ def add_part(sheet: Sheet, ref: str, part: dict, footprint: str, at: tuple, pins
         f'(uuid {_q(_uid(sheet.name, "symbol", ref))}) '
         f'(property "Reference" {_q(ref)} (at {fx} {fy} 0) (effects (font (size 1.27 1.27)) (justify left))) '
         f'(property "Value" {_q(shown_value(ref, part))} (at {fx} {fy + 2.54} 0) (effects (font (size 1.27 1.27)) (justify left))) '
-        f'(property "Footprint" {_q(footprint)} (at {at[0]} {at[1]} 0) {HIDE}) (property "Datasheet" "" (at {at[0]} {at[1]} 0) {HIDE}) '
-        f'(property "MPN" {_q(part.get("mpn", ""))} (at {fx} {fy + 5.08} 0) {(HIDE if not part.get("mpn") or ref[0] in "RCL" else LEFT)}) {numbers} '
+        f'(property "Footprint" {_q(footprint)} (at {at[0]} {at[1]} 0) {HIDE}) (property "Datasheet" {_q(part.get("datasheet", ""))} (at {at[0]} {at[1]} 0) {HIDE}) '
+        + (f'(pin_map {" ".join(f"(pin {_q(sp)} (pad {_q(pd)}))" for sp, pd in sorted(part["pin_map"].items()))}) ' if isinstance(part.get("pin_map"), dict) and part["pin_map"] else "")
+        + f'(property "MPN" {_q(part.get("mpn", ""))} (at {fx} {fy + 5.08} 0) {(HIDE if not part.get("mpn") or ref[0] in "RCL" else LEFT)}) {numbers} '
         f'(instances (project {_q(sheet.project)} (path {_q(sheet.path)} (reference {_q(ref)}) (unit 1)))))')
 
 
@@ -526,3 +527,48 @@ def check_netlist(xml_path: Path, bench: dict) -> list[str]:
     refs = {c.get("ref") for c in root.find("components")}
     problems += [f"{r}: missing from the schematic" for r in bench["parts"] if r not in refs]
     return problems
+
+
+def format_kicad_table(
+    headers: list[str],
+    rows: list[list[str]],
+    x: float,
+    y: float,
+    *,
+    col_width_mm: float = 28.0,
+    row_height_mm: float = 5.08,
+    name: str = "table",
+) -> str:
+    """Render a native KiCad `(table ...)` S-expression block for stackup, PDN, or connector tables."""
+    ncols = max(len(headers), max((len(r) for r in rows), default=0), 1)
+    all_rows = [headers, *rows] if headers else list(rows)
+    col_widths = " ".join(f"{col_width_mm:.2f}" for _ in range(ncols))
+    row_heights = " ".join(f"{row_height_mm:.2f}" for _ in all_rows)
+    cells = []
+    for r_i, row in enumerate(all_rows):
+        for c_i in range(ncols):
+            txt = str(row[c_i]) if c_i < len(row) else ""
+            cx = round(x + c_i * col_width_mm, 3)
+            cy = round(y + r_i * row_height_mm, 3)
+            bold = " (bold yes)" if r_i == 0 and headers else ""
+            cells.append(
+                f'(table_cell {_q(txt)} (exclude_from_sim yes) (at {cx} {cy} 0) '
+                f'(size {col_width_mm:.2f} {row_height_mm:.2f}) '
+                f'(effects (font (size 1.27 1.27){bold}) (justify left)) '
+                f'(uuid {_q(_uid(name, "cell", str(r_i), str(c_i)))}))'
+            )
+    return (
+        f'(table (column_count {ncols}) '
+        f'(column_widths {col_widths}) (row_heights {row_heights}) '
+        f'(cells {" ".join(cells)}))'
+    )
+
+
+def format_field_text_box(text: str, x: float, y: float, *, width_mm: float = 60.0, height_mm: float = 15.0, name: str = "note") -> str:
+    """Render a KiCad `(text_box ...)` supporting `${REF:FIELD}` dynamic property references."""
+    return (
+        f'(text_box {_q(text)} (exclude_from_sim yes) (at {x:.2f} {y:.2f} 0) '
+        f'(size {width_mm:.2f} {height_mm:.2f}) (stroke (width 0.1524) (type solid)) '
+        f'(effects (font (size 1.27 1.27)) (justify left top)) '
+        f'(uuid {_q(_uid(name, "textbox", f"{x:.2f}:{y:.2f}"))}))'
+    )

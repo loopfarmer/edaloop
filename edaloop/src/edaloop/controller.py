@@ -30,6 +30,11 @@ REMEDY = {
     "hdi": "Fix microvia layer spans/stack depth or aspect ratio in layout/stackup, tune differential-pair skew (hdi.tune_pair_skew), or assign distinct zone priorities on overlapping copper pours.",
     "hsi_integrity": "Move interfering non-ground tracks or keepouts off the reference plane under HSI/clock traces, add companion GND return vias within 1.2 mm of transition vias, and increase 3W/5W spacing from parallel aggressors.",
     "pin_contracts": "Fix schematic/netlist pin wiring against the component datasheet (NC pins left open, regulator EN/MODE/FB roles, supervisor SENSE/MR thresholds, balun ports, RF chain endpoints).",
+    "part_lifecycle": "Replace NRND/EOL/obsolete or unreleased components in the governed `.kicad_dbl`, `Datasheets.md`, or Remote Symbol Provider catalog.",
+    "symbolic": "Adjust component values or feedback topology in the symbolic linear stage to satisfy gain, bandwidth, and LHP stability bounds.",
+    "doc_hygiene": "Fill missing `MPN`/`Datasheet` fields, resolve stand-in ASSUMED footprints, and label test points cleanly in schematic/board properties.",
+    "dft": "Add bottom-side or dedicated pogo testpoints on missing rails, enforce >= 1.9 mm probe pitch, and keep tall parts clear of probe targets.",
+    "rigid_flex": "Move vias/pads out of flex bend zones, orient crossing traces perpendicular to the bend axis, and ensure bend radius meets IPC-2223.",
     "requirements": "Clear the stale or missed checks listed. A requirement changes only when a person changes it.",
 }
 

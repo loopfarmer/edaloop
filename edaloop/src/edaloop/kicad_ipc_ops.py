@@ -943,7 +943,8 @@ def plane_coverage(src, nets_csv, layer_name, out):
             if zone.is_rule_area():
                 if zone.rule_area_settings.keepout_copper and where in zone.layers:
                     out_poly = zone.outline
-                    pts = [(to_mm(n.point.x), to_mm(n.point.y)) for n in out_poly.nodes] if out_poly else []
+                    ring = getattr(out_poly, "outline", out_poly)
+                    pts = [(to_mm(n.point.x), to_mm(n.point.y)) for n in ring.nodes] if ring and hasattr(ring, "nodes") else []
                     if len(pts) >= 3:
                         zp = Polygon(pts).buffer(0)
                         if (zone.name or "").startswith("rf_pad_antipad:") or (zp.area <= 10.0 and any(zp.buffer(0.4).contains(pt) for pt in rf_pad_pts)):
