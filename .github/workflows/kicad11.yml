@@ -131,7 +131,7 @@ jobs:
 
           demo = Path(sys.argv[1])
           cli = sys.argv[2]
-          py = str(Path(".venv/bin/python").resolve()) if Path(".venv/bin/python").exists() else sys.executable
+          py = os.path.abspath(".venv/bin/python") if Path(".venv/bin/python").exists() else sys.executable
           board = next(demo.glob("*.kicad_pcb"))
           work = demo / "ipc_verify"
           work.mkdir(exist_ok=True)
