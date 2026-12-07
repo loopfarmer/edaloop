@@ -13,15 +13,13 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
-import threading
-import time
-import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+
+from .scripts import api_server
 
 HOME = Path.home()
 CACHE = HOME / ".cache" / "edaloop"
@@ -164,7 +162,11 @@ def kicad_op(*args, timeout=600) -> subprocess.CompletedProcess:
     return run([p["ipc_python"], IPC_OPS, *args], env=env, timeout=timeout)
 
 
-_IPC_READY_PREFIX = "KiCad API server listening at "
+def _ipc_ping(python: str, sock_url: str) -> bool:
+    """Whether the api-server at `sock_url` answers kicad-python running under `python`."""
+    probe = run([python, "-c", f"from kipy import KiCad; k=KiCad(socket_path={sock_url!r}, timeout_ms=500); k.ping(); k.close()"],
+                timeout=5)
+    return probe.returncode == 0
 
 
 @contextmanager
@@ -172,6 +174,8 @@ def ipc_session(timeout_s: float = 30.0):
     """Share one headless `kicad-cli api-server` across multiple `kicad_op` calls when using the KiCad 11 IPC backend.
 
     Re-entrant: nested sessions reuse the outer `$EDALOOP_IPC_SOCKET`. No-op under SWIG or when `api-server`/`kipy` aren't usable.
+    The server runs in its own process group and is stopped with it, so a kicad-cli that's a wrapper script (the nightly
+    PPA's kicad-cli-nightly doesn't `exec`) leaves no orphaned server behind.
     """
     if os.environ.get("EDALOOP_IPC_SOCKET") or kicad_backend() != "ipc":
         yield None
@@ -180,68 +184,16 @@ def ipc_session(timeout_s: float = 30.0):
     if not _imports(p["ipc_python"], "kipy") or not has_api_server(p["kicad_cli"]):
         yield None
         return
-    sock_dir = Path(tempfile.gettempdir()) / "kicad" / "edaloop-ipc"
-    sock_dir.mkdir(parents=True, exist_ok=True)
-    sock_path = sock_dir / f"edaloop-{os.getpid()}-{uuid.uuid4().hex[:8]}.sock"
-    if sock_path.exists():
-        sock_path.unlink()
-    sock_url = f"ipc://{sock_path}"
-    proc = subprocess.Popen(
-        [p["kicad_cli"], "api-server", "--socket", str(sock_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        bufsize=1,
-    )
-    ready = threading.Event()
-    logs: list[str] = []
-
-    def _drain():
-        if proc.stdout is None:
-            return
-        for line in proc.stdout:
-            text = line.rstrip("\n")
-            logs.append(text)
-            if _IPC_READY_PREFIX in text:
-                ready.set()
-
-    reader = threading.Thread(target=_drain, daemon=True)
-    reader.start()
     prev_sock = os.environ.get("EDALOOP_IPC_SOCKET")
-    try:
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(f"kicad-cli api-server exited ({proc.returncode}): {' | '.join(logs[-5:])}")
-            if sock_path.exists():
-                probe = run(
-                    [p["ipc_python"], "-c", f"from kipy import KiCad; k=KiCad(socket_path={sock_url!r}, timeout_ms=500); k.ping(); k.close()"],
-                    timeout=5,
-                )
-                if probe.returncode == 0:
-                    break
-            time.sleep(0.05)
-        else:
-            raise TimeoutError(f"Timed out waiting for kicad-cli api-server socket at {sock_path}")
+    with api_server.serve(p["kicad_cli"], lambda url: _ipc_ping(p["ipc_python"], url), timeout_s=timeout_s) as sock_url:
         os.environ["EDALOOP_IPC_SOCKET"] = sock_url
-        yield sock_url
-    finally:
-        if prev_sock is None:
-            os.environ.pop("EDALOOP_IPC_SOCKET", None)
-        else:
-            os.environ["EDALOOP_IPC_SOCKET"] = prev_sock
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
         try:
-            sock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            yield sock_url
+        finally:
+            if prev_sock is None:
+                os.environ.pop("EDALOOP_IPC_SOCKET", None)
+            else:
+                os.environ["EDALOOP_IPC_SOCKET"] = prev_sock
 
 
 def missing_for_make() -> list[dict]:

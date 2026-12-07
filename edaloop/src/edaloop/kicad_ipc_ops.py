@@ -21,6 +21,7 @@ import shutil
 import sys
 from contextlib import contextmanager
 
+from scripts.api_server import serve as serve_api
 from scripts.kicad_pcb import set_properties, to_local
 
 try:
@@ -34,6 +35,7 @@ try:
     from kipy.proto.board.board_types_pb2 import BoardLayer, UnconnectedLayerRemoval, ViaType, ZoneType
     from kipy.proto.common.commands import base_commands_pb2, editor_commands_pb2
     from kipy.proto.common.types import KIID, DocumentType, base_types_pb2, jobs_pb2
+    from kipy.server import find_kicad_cli
     from kipy.util import pack_any
     from kipy.util.units import from_mm, to_mm
 except ImportError as missing:      # refused in main(), with how to install it
@@ -48,12 +50,42 @@ REQUEST_TIMEOUT_MS = 900_000
 UNPORTED = {}
 
 
+def _answers(sock_url):
+    """Whether a kicad-cli api-server is answering at `sock_url`."""
+    try:
+        k = KiCad(socket_path=sock_url, timeout_ms=500)
+    except Exception:  # noqa: BLE001 - not up yet is the expected answer while it starts
+        return False
+    try:
+        k.ping()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        k.close()
+
+
 @contextmanager
 def board_at(src):
-    """A headless KiCad with `src` open, and the board. Reuses $EDALOOP_IPC_SOCKET when set, else manages its own server."""
+    """A headless KiCad with `src` open, and the board. Reuses $EDALOOP_IPC_SOCKET when set, else manages its own server.
+
+    Its own server is started by scripts.api_server rather than by kicad-python's KiCad(headless=True), which stops only
+    the process it launched: a kicad-cli that's a wrapper script running the real one without `exec`, as the nightly PPA's
+    kicad-cli-nightly is, would leave the server running. api_server stops the server's whole process group."""
     sock = os.environ.get("EDALOOP_IPC_SOCKET")
-    if sock:
-        kicad = KiCad(socket_path=sock, timeout_ms=REQUEST_TIMEOUT_MS)
+    if not sock:
+        with serve_api(find_kicad_cli(os.environ.get("EDALOOP_KICAD_CLI") or None), _answers) as url, _open(url, src) as board:
+            yield board
+        return
+    with _open(sock, src) as board:
+        yield board
+
+
+@contextmanager
+def _open(sock, src):
+    """`src` opened on the api-server at `sock`, closed again after."""
+    kicad = KiCad(socket_path=sock, timeout_ms=REQUEST_TIMEOUT_MS)
+    try:
         doc = kicad.open_document(os.path.abspath(src), DocumentType.DOCTYPE_PCB)
         try:
             yield Board(kicad._client, doc)
@@ -62,12 +94,6 @@ def board_at(src):
                 kicad.close_document(doc)
             except Exception:  # noqa: BLE001 - closing must not mask a prior error or skip kicad.close()
                 pass
-            kicad.close()
-        return
-    kicad = KiCad(headless=True, kicad_cli_path=os.environ.get("EDALOOP_KICAD_CLI") or None,
-                  file_path=os.path.abspath(src), timeout_ms=REQUEST_TIMEOUT_MS)
-    try:
-        yield kicad.get_board()
     finally:
         kicad.close()
 

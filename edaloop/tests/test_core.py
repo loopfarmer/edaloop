@@ -5546,6 +5546,50 @@ def test_kicad_10s_cli_isnt_taken_for_one_with_an_api_server(tmp_path, monkeypat
     assert subprocess.run([str(cli)]).returncode == 0
 
 
+def test_an_ipc_session_leaves_no_api_server_behind_a_kicad_cli_wrapper_that_doesnt_exec(tmp_path, monkeypatch):
+    # The nightly PPA's kicad-cli-nightly is a shell script that runs the real kicad-cli as a child, without exec. Stopping
+    # the shell alone orphaned the server: 135 of them, 13 GB, built up in one session.
+    import sys
+    if os.name != "posix":
+        pytest.skip("process groups are POSIX")
+    pids = tmp_path / "pids"
+    cli = tmp_path / "kicad-cli"
+    # Stands in for the real server: makes the socket and outlives the wrapper unless it's killed too.
+    cli.write_text(f'#!/bin/sh\n{sys.executable} -c "import os, time\n'
+                   f'open(\'{pids}\', \'w\').write(str(os.getpid()))\nopen(\'$3\', \'w\').close()\ntime.sleep(300)"\n'
+                   'echo server exited\n')
+    cli.chmod(0o755)
+    python = tmp_path / "python"            # kicad-python's interpreter: its readiness probe answers yes
+    python.write_text("#!/bin/sh\nexit 0\n")
+    python.chmod(0o755)
+    monkeypatch.delenv("EDALOOP_IPC_SOCKET", raising=False)
+    monkeypatch.setattr(toolchain, "kicad_backend", lambda: "ipc")
+    monkeypatch.setattr(toolchain, "_imports", lambda python, module: True)
+    monkeypatch.setattr(toolchain, "has_api_server", lambda c: True)
+    monkeypatch.setattr(toolchain, "paths", lambda: {"kicad_cli": str(cli), "ipc_python": str(python)})
+
+    def alive(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    with toolchain.ipc_session(timeout_s=10) as url:
+        assert url and os.environ["EDALOOP_IPC_SOCKET"] == url
+        server = int(pids.read_text())
+        assert alive(server)
+    assert "EDALOOP_IPC_SOCKET" not in os.environ
+    assert not alive(server), "the api-server outlived its session"
+    assert not Path(url.removeprefix("ipc://")).exists()
+
+
 def test_the_ipc_api_adds_and_removes_a_via_and_reads_it_back(tmp_path):
     import subprocess
     import sys

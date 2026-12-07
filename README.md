@@ -202,6 +202,11 @@ each one starts a headless `kicad-cli api-server` on its board, makes its change
 in `toolchain.yaml` picks the path: `auto` (the default) uses `pcbnew` wherever `kicad_python` still imports it, `swig`
 and `ipc` force one. `doctor` says which it found.
 
+The nightly PPA's `/usr/bin/kicad-cli-nightly` is a shell script that runs the real `kicad-cli` as a child without
+`exec`, so stopping the process that was started leaves the server running. edaloop starts each api-server in its own
+process group and stops the whole group, so `kicad_cli` can name that wrapper. Anything else that drives `kicad-cli api-server`
+through it, kicad-python's `KiCad(headless=True)` included, leaves servers behind.
+
 Until kicad-python 0.10 is on PyPI, build it from a checkout of
 [kicad-python](https://gitlab.com/kicad/code/kicad-python) whose `kicad` submodule is at your KiCad's commit, with
 `protoc` 25 or older (`grpcio-tools` 1.62 has one), and install it into edaloop's environment with
