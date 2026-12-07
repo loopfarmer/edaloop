@@ -67,6 +67,10 @@ def _child(node, name):
     return next((x for x in node if isinstance(x, list) and x and x[0] == name), None)
 
 
+def _children(node, name):
+    return [x for x in node if isinstance(x, list) and x and x[0] == name]
+
+
 def _val(node, name, default=None):
     c = _child(node, name)
     return c[1] if c and len(c) > 1 else default

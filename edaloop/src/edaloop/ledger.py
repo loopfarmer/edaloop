@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -45,6 +46,7 @@ class Evidence:
     artifacts: list[str] = field(default_factory=list)
     seconds: float = 0.0
     when: str = ""
+    variant: str = ""
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
@@ -67,8 +69,62 @@ class Ledger:
             return []
         return [Evidence(**json.loads(ln)) for ln in self.path.read_text().splitlines() if ln.strip()]
 
-    def latest(self) -> dict[str, Evidence]:
+    def latest(self, variant: str | None = None) -> dict[str, Evidence]:
         latest: dict[str, Evidence] = {}
         for ev in self.all():
+            if variant is not None and ev.variant != variant:
+                continue
             latest[ev.check] = ev
         return latest
+
+
+def attach_git_note(
+    repo_root: Path,
+    ledger: Ledger,
+    *,
+    ref: str = "HEAD",
+    notes_ref: str = "refs/notes/edaloop",
+    waivers: list[dict] | None = None,
+) -> dict:
+    """Attach a compact JSON evidence + waiver digest to a Git commit via `git notes`."""
+    latest = ledger.latest()
+    payload = {
+        "notes_ref": notes_ref,
+        "checks": {
+            k: {
+                "status": ev.status,
+                "summary": ev.summary,
+                "board_sha": next((v for ik, v in ev.inputs.items() if ik.endswith(".kicad_pcb")), ""),
+                "variant": ev.variant,
+                "when": ev.when,
+            }
+            for k, ev in sorted(latest.items())
+        },
+        "waivers": list(waivers or ()),
+    }
+    msg = json.dumps(payload, indent=2, sort_keys=True)
+    r = subprocess.run(
+        ["git", "-C", str(repo_root), "notes", f"--ref={notes_ref}", "add", "-f", "-m", msg, ref],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"git notes add failed: {r.stderr.strip()}")
+    return {"attached": True, "ref": ref, "notes_ref": notes_ref, "check_count": len(payload["checks"])}
+
+
+def read_git_note(
+    repo_root: Path,
+    *,
+    ref: str = "HEAD",
+    notes_ref: str = "refs/notes/edaloop",
+) -> dict | None:
+    """Read an attached `edaloop` JSON digest from `git notes`, or return `None` if absent."""
+    r = subprocess.run(
+        ["git", "-C", str(repo_root), "notes", f"--ref={notes_ref}", "show", ref],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return json.loads(r.stdout)

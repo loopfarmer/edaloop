@@ -214,3 +214,35 @@ class Running:
     def __exit__(self, *exc):
         self.server.shutdown()
         self.server.server_close()
+
+
+def lookup_governed_metadata(
+    mpn: str,
+    *,
+    datasheet_specs: dict | None = None,
+    dbl_rows: list[dict] | None = None,
+    prism_rows: list[dict] | None = None,
+) -> dict | None:
+    """Resolve part ratings, lifecycle, height, and source provenance across Datasheet/DBL/Prism feeds."""
+    key = str(mpn or "").strip().upper()
+    if not key:
+        return None
+    for row in prism_rows or ():
+        if str(row.get("mpn") or "").strip().upper() == key:
+            return {"source": "prism_remote", **row}
+    for row in dbl_rows or ():
+        cand = str(row.get("MPN") or row.get("mpn") or "").strip().upper()
+        if cand == key:
+            return {"source": "kicad_dbl", **row}
+    spec = (datasheet_specs or {}).get(mpn)
+    if spec is not None:
+        return {
+            "source": spec.source,
+            "mpn": spec.mpn,
+            "lifecycle": spec.lifecycle,
+            "height_mm": spec.height_mm,
+            "max_current_a": spec.max_current_a,
+            "r_th_ja_c_per_w": spec.r_th_ja_c_per_w,
+            "provenance": spec.provenance,
+        }
+    return None

@@ -20,7 +20,8 @@ from pathlib import Path
 
 import yaml
 
-from . import toolchain
+from . import pcbfile, toolchain
+from . import pin_map as pin_map_mod
 
 LIBRARY = Path(__file__).parent / "spice_models"
 _VALUE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(p|n|u|µ|m|k|K|M|R|G)?(\d*)\s*(F|H|Ω|ohm|Ohm)?\b", re.I)
@@ -110,6 +111,94 @@ def _has_noise(lines: list[str]) -> bool:
     return any(re.match(r"^\s*\.?noise\b", ln, re.I) for ln in lines)
 
 
+def extract_schematic_groups(schematic: Path) -> dict[str, set[str]]:
+    """Parse KiCad `.kicad_sch` `(group "name" (members ...))` declarations -> refdes sets."""
+    p = Path(schematic)
+    if not p.exists():
+        return {}
+    root = pcbfile.parse_sexpr(p.read_text(errors="replace"))
+    if not isinstance(root, list):
+        return {}
+    uuid_to_ref: dict[str, str] = {}
+    for sym in pcbfile._children(root, "symbol"):
+        uid = pcbfile._val(sym, "uuid", "")
+        ref = ""
+        for pr in pcbfile._children(sym, "property"):
+            if len(pr) >= 3 and pr[1] == "Reference":
+                ref = str(pr[2])
+                break
+        if uid and ref:
+            uuid_to_ref[str(uid)] = ref
+    groups: dict[str, set[str]] = {}
+    for grp in pcbfile._children(root, "group"):
+        if len(grp) < 2:
+            continue
+        gname = str(grp[1])
+        mnode = pcbfile._child(grp, "members") or []
+        refs = {uuid_to_ref[str(m)] for m in mnode[1:] if str(m) in uuid_to_ref}
+        if refs:
+            groups[gname] = refs
+    return groups
+
+
+def filter_parts_for_view(
+    parts: list[Part],
+    *,
+    bench: dict | None = None,
+    schematic_groups: dict[str, set[str]] | None = None,
+    variant: str | None = None,
+    variant_defs: dict | None = None,
+) -> tuple[list[Part], list[dict[str, str]]]:
+    """Select active SPICE view parts (by schematic `groups:`) and auto-exclude DNP/mechanicals with logs."""
+    from .jobset import resolve_variant_parts
+
+    exclusions: list[dict[str, str]] = []
+    wanted_groups = [str(g) for g in ((bench or {}).get("groups") or ())]
+    allowed_refs: set[str] | None = None
+    if wanted_groups and schematic_groups:
+        allowed_refs = set()
+        for g in wanted_groups:
+            allowed_refs |= schematic_groups.get(g, set())
+        allowed_refs |= {str(r) for r in ((bench or {}).get("include_refs") or ())}
+
+    var_by_ref: dict[str, dict] = {}
+    if variant and variant_defs:
+        raw = [{"ref": p.ref, "value": p.value, "mpn": p.mpn} for p in parts]
+        for vp in resolve_variant_parts(raw, variant, variant_defs):
+            var_by_ref[vp["ref"]] = vp
+
+    kept: list[Part] = []
+    for part in parts:
+        vmeta = var_by_ref.get(part.ref, {})
+        if vmeta.get("dnp"):
+            exclusions.append({"ref": part.ref, "reason": f"DNP in variant '{variant}'"})
+            continue
+        if re.match(r"^(?:FID|MH|H|TP)\d*$", part.ref, re.I) or "FIDUCIAL" in part.value.upper():
+            exclusions.append({"ref": part.ref, "reason": "non-electrical fiducial/mounting/testpoint"})
+            continue
+        if allowed_refs is not None and part.ref not in allowed_refs:
+            exclusions.append({"ref": part.ref, "reason": f"outside simulation group view {wanted_groups}"})
+            continue
+        if vmeta and (vmeta.get("value") != part.value or vmeta.get("mpn") != part.mpn):
+            kept.append(Part(part.ref, str(vmeta.get("value", part.value)), str(vmeta.get("mpn", part.mpn)), dict(part.pins)))
+        else:
+            kept.append(part)
+    return kept, exclusions
+
+
+def simulation_coverage(all_groups: dict[str, set[str]], benches: list[dict]) -> dict:
+    """Measure what fraction of schematic component groups are exercised by declared SPICE benches."""
+    covered = set()
+    for b in benches:
+        for g in b.get("groups") or ():
+            if g in all_groups:
+                covered.add(str(g))
+    all_names = sorted(all_groups)
+    uncovered = [g for g in all_names if g not in covered]
+    pct = round(100.0 * len(covered) / len(all_names), 1) if all_names else 100.0
+    return {"total_groups": len(all_names), "covered_groups": sorted(covered), "uncovered_groups": uncovered, "coverage_pct": pct}
+
+
 def bench_template(kind: str, **params) -> dict:
     """Build a ready-to-run bench dict tailored to ngspice-47 features (`noise`, `pss`, or `sequencer`)."""
     name = str(params.get("name") or kind)
@@ -173,6 +262,31 @@ def bench_template(kind: str, **params) -> dict:
             "analysis": [f".tran {tstep} {tstop}"],
             "measure": list(params.get("measure") or []),
         }
+    if kind == "xspice_noise":
+        out_node = str(params.get("output", "out"))
+        src = str(params.get("source", "Vin"))
+        sweep = str(params.get("sweep", "dec 10 100 10Meg"))
+        return {
+            "name": name,
+            "klu": False,
+            "kicad_compat": True,
+            "stimulus": list(params.get("stimulus") or []),
+            "analysis": [f".noise v({out_node}) {src} {sweep}"],
+            "measure": [".control", "setplot noise2", "print onoise_total", "quit", ".endc"],
+        }
+    if kind == "vdmos_switching":
+        tstep = str(params.get("tstep", "5n"))
+        tstop = str(params.get("tstop", "5u"))
+        sw_node = str(params.get("sw_node", "sw"))
+        return {
+            "name": name,
+            "klu": True,
+            "kicad_compat": True,
+            "save": [f"v({sw_node})"],
+            "stimulus": list(params.get("stimulus") or []),
+            "analysis": [f".tran {tstep} {tstop}"],
+            "measure": [f".meas tran v_overshoot max v({sw_node})"],
+        }
     raise BenchError(f"unknown bench template kind {kind!r}")
 
 
@@ -201,7 +315,16 @@ def resolve(part: Part, overrides: dict, registry: dict) -> dict:
     return {"kind": "missing", "provenance": "none", "note": ""}
 
 
-def build_deck(title: str, parts: list[Part], models: dict[str, dict], bench: dict, *, spice_cfg: dict | None = None) -> str:
+def build_deck(
+    title: str,
+    parts: list[Part],
+    models: dict[str, dict],
+    bench: dict,
+    *,
+    spice_cfg: dict | None = None,
+    pin_maps: dict[str, dict[str, list[str]]] | None = None,
+    exclusions: list[dict[str, str]] | None = None,
+) -> str:
     ground_nets = bench.get("ground_nets") if bench.get("ground_nets") is not None else (spice_cfg or {}).get("ground_nets")
     analysis_lines = [str(x) for x in bench.get("analysis", [])]
     measure_lines = [str(x) for x in bench.get("measure", [])]
@@ -216,6 +339,11 @@ def build_deck(title: str, parts: list[Part], models: dict[str, dict], bench: di
     if want_klu and not is_noise and "klu" not in [o.lower() for o in opts]:
         opts.append("klu")
     lines = [f"* {title}", ".option " + " ".join(opts)]
+    if bench.get("kicad_compat") or (spice_cfg or {}).get("kicad_compat"):
+        lines.append("* ngspice-47 newcompat.ki: KiCad global/local ground compatibility")
+        lines.append(".option ngbehavior=ki")
+    for ex in exclusions or ():
+        lines.append(f"* excluded {ex['ref']}: {ex['reason']}")
     save = bench.get("save") if bench.get("save") is not None else (spice_cfg or {}).get("save")
     if save:
         save_str = " ".join(str(x) for x in save) if isinstance(save, (list, tuple)) else str(save)
@@ -238,10 +366,18 @@ def build_deck(title: str, parts: list[Part], models: dict[str, dict], bench: di
             lines.append(f"{part.ref[0]}{part.ref} {nodes[0]} {nodes[1]} {value}")
         else:
             order = model["pins"]            # the model's pin order, as design pin names
-            missing = [p for p in order if str(p) not in part.pins]
+            resolved_nodes = []
+            missing = []
+            for p in order:
+                cands = [str(p), *pin_map_mod.resolve_pin_to_pad(part.ref, str(p), pin_maps)]
+                hit = next((part.pins[c] for c in cands if c in part.pins), None)
+                if hit is None:
+                    missing.append(p)
+                else:
+                    resolved_nodes.append(_node(hit, ground_nets))
             if missing:
                 raise BenchError(f"{part.ref}: pins {missing} of its model are not in the design")
-            nodes = " ".join(_node(part.pins[str(p)], ground_nets) for p in order)
+            nodes = " ".join(resolved_nodes)
             if model.get("device"):
                 lines.append(f"{model['device']}{part.ref} {nodes} {model['model']}")
             else:

@@ -30,8 +30,47 @@ def part_kind(ref: str) -> str:
     return letters[0] if letters[:1] in ("R", "C", "L") else "other"
 
 
-def part_boxes(facts: dict, heights: dict | None = None) -> list[dict]:
-    """One box per part, turned with its footprint and sized from its pads."""
+_STEP_PT = re.compile(
+    r"CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*\)\s*\)"
+)
+
+
+def step_bbox_mm(step_path: Path) -> tuple[float, float, float] | None:
+    """Extract `(dx, dy, dz)` bounding dimensions in mm from an ASCII ISO-10303-21 STEP file."""
+    p = Path(step_path)
+    if not p.exists() or not p.is_file():
+        return None
+    text = p.read_text(errors="replace")
+    pts = [(float(x), float(y), float(z)) for x, y, z in _STEP_PT.findall(text)]
+    if not pts:
+        return None
+    xs = [q[0] for q in pts]
+    ys = [q[1] for q in pts]
+    zs = [q[2] for q in pts]
+    return (round(max(xs) - min(xs), 4), round(max(ys) - min(ys), 4), round(max(zs) - min(zs), 4))
+
+
+def _resolve_step_height(ref: str, value: str, step_dirs: list[Path] | None) -> float | None:
+    for d in step_dirs or ():
+        dp = Path(d)
+        if not dp.exists():
+            continue
+        for cand in (dp / f"{ref}.step", dp / f"{ref}.stp", dp / f"{value}.step", dp / f"{value}.stp"):
+            if cand.exists():
+                bb = step_bbox_mm(cand)
+                if bb and bb[2] > 0:
+                    return bb[2]
+    return None
+
+
+def part_boxes(
+    facts: dict,
+    heights: dict | None = None,
+    *,
+    datasheet_heights: dict | None = None,
+    step_dirs: list[Path] | None = None,
+) -> list[dict]:
+    """One box per part, turned with its footprint and sized from its pads, with height provenance."""
     yards = {y["ref"]: y for y in facts["courtyards"]}
     by: dict[str, list[dict]] = {}
     for pad in facts["pads"]:
@@ -56,10 +95,21 @@ def part_boxes(facts: dict, heights: dict | None = None) -> list[dict]:
             vs += [v - hh, v + hh]
         u0, u1, v0, v1 = min(us), max(us), min(vs), max(vs)
         kind = part_kind(ref)
-        given = (heights or {}).get(ref)
+        val = yard.get("value", "")
+        step_h = _resolve_step_height(ref, val, step_dirs)
+        cfg_h = (heights or {}).get(ref)
+        ds_h = (datasheet_heights or {}).get(ref)
+        if cfg_h is not None:
+            tall, src = float(cfg_h), "config"
+        elif step_h is not None:
+            tall, src = float(step_h), "step"
+        elif ds_h is not None:
+            tall, src = float(ds_h), "datasheet"
+        else:
+            tall, src = float(TYPE_HEIGHT[kind]), "assumed_by_kind"
         out.append({"ref": ref, "kind": kind, "x": cx0 + (u0 + u1) / 2 * c + (v0 + v1) / 2 * s, "y": cy0 - (u0 + u1) / 2 * s + (v0 + v1) / 2 * c,
                     "w": max(u1 - u0, 0.2), "h": max(v1 - v0, 0.2), "rot": float(yard.get("rot", 0.0)), "back": bool(yard.get("back")),
-                    "tall": float(given if given is not None else TYPE_HEIGHT[kind]), "height_given": given is not None, "value": yard.get("value", "")})
+                    "tall": tall, "height_given": src != "assumed_by_kind", "height_source": src, "value": val})
     return out
 
 
@@ -411,3 +461,158 @@ def build(p, output: Path | None = None, render: bool = True) -> dict:
     elif render:
         result["note_render"] = "OpenSCAD isn't installed where edaloop looks, so only the .scad was written"
     return result
+
+
+def audit_dft(
+    board_path: Path,
+    *,
+    rails: list[dict] | None = None,
+    required_nets: list[str] | None = None,
+    min_pitch_mm: float = 1.9,
+    min_pad_mm: float = 0.8,
+    tall_height_mm: float = 5.0,
+    tall_clearance_mm: float = 2.5,
+    heights: dict | None = None,
+    datasheet_heights: dict | None = None,
+    step_dirs: list[Path] | None = None,
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Automated Design-for-Test audit (`prod-to-go`–style) using Board geometry & 3D heights."""
+    from .pcbfile import Board
+    from .thermal import _edge_bbox
+
+    b = Board(board_path)
+    outline = _edge_bbox(b)
+    all_pads = b.all_pads()
+    findings: list[tuple[str, str, str]] = []
+
+    by_net: dict[str, list[dict]] = {}
+    testpoints: list[dict] = []
+    part_pads: dict[str, list[dict]] = {}
+    for p in all_pads:
+        ref, _, _ = p["name"].partition(".")
+        part_pads.setdefault(ref, []).append(p)
+        if p["net"]:
+            by_net.setdefault(p["net"], []).append(p)
+        if re.match(r"^(?:TP|TEST|PROBE)\d*", ref, re.I):
+            testpoints.append(p)
+
+    # Probeable points: explicit TP* pads first, fallback to rail pads on B.Cu / THT
+    probe_list: list[dict] = []
+    wanted_nets = list(dict.fromkeys([
+        *[str(r.get("net")) for r in (rails or ()) if r.get("net")],
+        *[str(n) for n in (required_nets or ())],
+        *(["GND"] if "GND" in by_net else []),
+    ]))
+    for net in wanted_nets:
+        tps = [p for p in testpoints if p["net"] == net]
+        cands = tps or [p for p in by_net.get(net, []) if "B.Cu" in p["layers"]]
+        if not cands:
+            findings.append((f"dft:missing_probe:{net}", f"net '{net}' has no underside or dedicated testpoint pad", "error"))
+            continue
+        best = max(cands, key=lambda q: min(q["hw"], q["hh"]) * 2.0)
+        pad_d = round(min(best["hw"], best["hh"]) * 2.0, 3)
+        side = "bottom" if "B.Cu" in best["layers"] else "top"
+        probe_list.append({
+            "pad": best["name"],
+            "net": net,
+            "x_mm": round(best["x"], 3),
+            "y_mm": round(best["y"], 3),
+            "pad_mm": pad_d,
+            "side": side,
+            "dedicated_tp": bool(tps),
+        })
+        if pad_d + 1e-6 < min_pad_mm:
+            findings.append((
+                f"dft:small_pad:{best['name']}",
+                f"probe pad {best['name']} ({net}) minor axis {pad_d:.2f} mm < min {min_pad_mm:.2f} mm",
+                "error",
+            ))
+
+    # Pogo-to-pogo pitch check
+    for i in range(len(probe_list)):
+        for j in range(i + 1, len(probe_list)):
+            a, c = probe_list[i], probe_list[j]
+            if a["side"] != c["side"]:
+                continue
+            d = math.hypot(a["x_mm"] - c["x_mm"], a["y_mm"] - c["y_mm"])
+            if d + 1e-6 < min_pitch_mm:
+                findings.append((
+                    f"dft:pitch:{a['pad']}:{c['pad']}",
+                    f"probes {a['pad']} and {c['pad']} pitch {d:.2f} mm < min {min_pitch_mm:.2f} mm",
+                    "error",
+                ))
+
+    # Tall-component keepout check near probe coordinates
+    for ref, rpads in sorted(part_pads.items()):
+        if re.match(r"^(?:TP|H|MH)\d*", ref, re.I):
+            continue
+        xs = [p["x"] - p["hw"] for p in rpads] + [p["x"] + p["hw"] for p in rpads]
+        ys = [p["y"] - p["hh"] for p in rpads] + [p["y"] + p["hh"] for p in rpads]
+        kind = part_kind(ref)
+        cfg_h = (heights or {}).get(ref)
+        step_h = _resolve_step_height(ref, "", step_dirs)
+        ds_h = (datasheet_heights or {}).get(ref)
+        tall = float(cfg_h if cfg_h is not None else (step_h if step_h is not None else (ds_h if ds_h is not None else TYPE_HEIGHT[kind])))
+        side = "bottom" if all("B.Cu" in p["layers"] and "F.Cu" not in p["layers"] for p in rpads) else "top"
+        if tall < tall_height_mm:
+            continue
+        for pr in probe_list:
+            if pr["side"] != side or pr["pad"].startswith(f"{ref}."):
+                continue
+            dx = max(min(xs) - pr["x_mm"], 0.0, pr["x_mm"] - max(xs))
+            dy = max(min(ys) - pr["y_mm"], 0.0, pr["y_mm"] - max(ys))
+            gap = math.hypot(dx, dy)
+            if gap + 1e-6 < tall_clearance_mm:
+                findings.append((
+                    f"dft:tall_keepout:{pr['pad']}:{ref}",
+                    f"probe {pr['pad']} ({side}) is {gap:.2f} mm from tall {ref} ({tall:.1f} mm >= {tall_height_mm:.1f} mm; need {tall_clearance_mm:.1f} mm)",
+                    "error",
+                ))
+
+    tooling = [
+        {"ref": ref, "x_mm": round(rpads[0]["x"], 3), "y_mm": round(rpads[0]["y"], 3), "drill_mm": round(min(rpads[0]["hw"], rpads[0]["hh"]) * 2.0, 3)}
+        for ref, rpads in sorted(part_pads.items())
+        if re.match(r"^(?:H|MH)\d+$", ref, re.I)
+    ]
+    return {
+        "board_mm": [round(outline[2] - outline[0], 3), round(outline[3] - outline[1], 3)],
+        "probe_count": len(probe_list),
+        "required_nets": len(wanted_nets),
+        "dedicated_tp_count": sum(1 for pr in probe_list if pr["dedicated_tp"]),
+        "tooling_holes": tooling,
+        "probes": probe_list,
+        "violations": sum(1 for _, _, s in findings if s == "error"),
+    }, findings
+
+
+def export_test_rig_manifest(board_path: Path, out_path: Path, **kwargs) -> dict:
+    """Export a `prod-to-go`–compatible `test_rig.json` probe & tooling-hole manifest."""
+    metrics, findings = audit_dft(board_path, **kwargs)
+    from .pcbfile import Board
+    from .thermal import _edge_bbox
+
+    b = Board(board_path)
+    outline = _edge_bbox(b)
+    manifest = {
+        "schema": "edaloop-test-rig/v1",
+        "board": str(Path(board_path).name),
+        "outline_mm": [round(float(v), 3) for v in outline],
+        "tooling_holes": metrics["tooling_holes"],
+        "probes": [
+            {
+                "id": f"P{i + 1}",
+                "pad": pr["pad"],
+                "net": pr["net"],
+                "side": pr["side"],
+                "x_mm": pr["x_mm"],
+                "y_mm": pr["y_mm"],
+                "pad_mm": pr["pad_mm"],
+                "probe_type": "spring_pogo_100mil" if pr["pad_mm"] >= 1.0 else "spring_pogo_50mil",
+            }
+            for i, pr in enumerate(metrics["probes"])
+        ],
+        "dft_violations": metrics["violations"],
+        "findings": [{"id": fid, "message": msg, "severity": sev} for fid, msg, sev in findings],
+    }
+    Path(out_path).write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest

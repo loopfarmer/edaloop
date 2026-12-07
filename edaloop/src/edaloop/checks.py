@@ -116,19 +116,20 @@ def require_check(name: str) -> dict:
     return spec
 
 
-def run_check(p: Project, name: str) -> Evidence:
+def run_check(p: Project, name: str, *, variant: str | None = None) -> Evidence:
     # An unknown name is refused and deliberately not recorded. No check ran and no input was read, so
     # there are no bytes for evidence to stand on, and an entry would be evidence of nothing. It could
     # never read as a pass either way, but an error filed under a typo would add a ledger name that no
     # gate resolves. A gated name with no check is already reported by gate_state as "unknown", which
     # hands it to a person, so leaving the ledger untouched is the honest record.
     spec = require_check(name)
+    active_var = str(variant if variant is not None else (p.section("variant").get("active") or ""))
     start = time.time()
     try:
         o = spec["fn"](p)
     except Exception as e:  # noqa: BLE001 - a tool crash is evidence too, never a pass
         # It read no design input it can name, but it ran this logic on these tools: a new version or a reinstalled tool is worth a retry.
-        ev = Evidence(name, ERROR, f"{type(e).__name__}: {e}"[:400], check_identity(name), seconds=round(time.time() - start, 1))
+        ev = Evidence(name, ERROR, f"{type(e).__name__}: {e}"[:400], check_identity(name), seconds=round(time.time() - start, 1), variant=active_var)
         return p.ledger.append(ev)
     # Errors first, so that whoever reads the top of the list reads what's wrong rather than a note on the way to it.
     findings = sorted(p.apply_waivers(o.findings), key=lambda f: f.severity != "error")
@@ -139,7 +140,7 @@ def run_check(p: Project, name: str) -> Evidence:
     summary = o.summary or (f"{len(errors)} error(s), {len(warnings)} warning(s), "
                             f"{len(findings) - len(live)} waived")
     ev = Evidence(name, status, summary, {**o.inputs, **check_identity(name)}, o.metrics, [asdict(f) for f in findings],
-                  o.tools, o.artifacts, round(time.time() - start, 1))
+                  o.tools, o.artifacts, round(time.time() - start, 1), variant=active_var)
     return p.ledger.append(ev)
 
 
@@ -1402,23 +1403,42 @@ def cascade(p: Project) -> Outcome:
 
 @check("spice", "simulate", tools=("kicad_cli", "ngspice"))
 def spice_benches(p: Project) -> Outcome:
-    """DC, transient and noise benches on the schematic's own netlist. A part with no model fails the bench."""
+    """DC, transient and noise benches on the schematic's own netlist. Supports group views & build variants."""
+    from . import jobset
+    from . import pin_map as pin_map_mod
+
     cfg = p.section("spice")
     if not p.schematic:
         raise RuntimeError("the spice check needs a schematic")
     parts = spice.read_netlist(p.schematic, p.work / "spice_netlist.xml")
     extra = p.root / cfg["registry"] if cfg.get("registry") else None
     registry = spice.load_registry(extra)
+    sch_groups = spice.extract_schematic_groups(p.schematic)
+    pin_maps = pin_map_mod.merge_pin_maps(
+        pin_map_mod.extract_pin_maps(p.schematic),
+        pin_map_mod.extract_pin_maps(p.board) if p.board.exists() else None,
+    )
+    active_variant = str(cfg.get("variant") or p.section("variant").get("active") or "") or None
+    variant_defs = jobset.parse_variants(p.schematic) if active_variant else {}
+
     models = {x.ref: spice.resolve(x, cfg.get("models") or {}, registry) for x in parts}
     findings = [Finding(f"spice:model_missing:{ref}", f"{ref} has no SPICE model and no stated exclusion")
                 for ref, m in models.items() if m["kind"] == "missing"]
-    metrics: dict = {"models": {ref: {"kind": m["kind"], "provenance": m.get("provenance"), "note": m.get("note", "")}
-                                for ref, m in models.items()}}
+    metrics: dict = {
+        "models": {ref: {"kind": m["kind"], "provenance": m.get("provenance"), "note": m.get("note", "")} for ref, m in models.items()},
+        "simulation_coverage": spice.simulation_coverage(sch_groups, cfg.get("benches") or []),
+    }
     artifacts = []
     if not findings:
         for bench in cfg["benches"]:
             name = bench["name"]
-            deck = spice.build_deck(f"{p.name} {name}", parts, models, bench, spice_cfg=cfg)
+            view_parts, exclusions = spice.filter_parts_for_view(
+                parts, bench=bench, schematic_groups=sch_groups, variant=active_variant, variant_defs=variant_defs,
+            )
+            deck = spice.build_deck(
+                f"{p.name} {name}", view_parts, models, bench,
+                spice_cfg=cfg, pin_maps=pin_maps, exclusions=exclusions,
+            )
             run = spice.run_deck(deck, p.work / "spice", name)
             metrics[name] = run["values"]
             artifacts.append(str(Path(run["log"]).relative_to(p.root)))
@@ -1426,7 +1446,7 @@ def spice_benches(p: Project) -> Outcome:
                 findings.append(Finding(f"spice:{name}:{measure}:failed", f"{name}: the measurement {measure} did not resolve"))
     files = [*p.schematic.parent.glob("*.kicad_sch")]
     # Worked out from the models already resolved, so the netlist isn't exported twice. _spice_digest repeats it.
-    return Outcome({**_files(p, *files), "spice_config": _spice_models_digest(cfg, models.values())},
+    return Outcome({**_files(p, *files), "spice_config": _spice_models_digest(cfg, models.values()), "variant_config": _config(p, "variant_config")},
                    metrics, findings, {}, artifacts)
 
 
@@ -1460,10 +1480,11 @@ def hsi_integrity_check(p: Project) -> Outcome:
     return Outcome(inputs, metrics, findings)
 
 
-@check("pin_contracts", "verify", needs_board=True, version=2)
+@check("pin_contracts", "verify", needs_board=True, version=3)
 def pin_contracts_check(p: Project) -> Outcome:
-    """Verify part pin roles (NC, EN/MODE, supervisor SENSE/MR, balun ports), symbol/IBIS pins, and RF chain continuity."""
-    from . import pin_contracts
+    """Verify part pin roles (NC, EN/MODE, supervisor SENSE/MR, balun ports), symbol/IBIS/Datasheets.md contracts, KiCad 11 pin maps, and RF chain continuity."""
+    from . import datasheets, pin_contracts
+    from . import pin_map as pin_map_mod
     from .scripts.kicad_pcb import load_chains
     board = Board(p.board)
     chains = []
@@ -1483,14 +1504,27 @@ def pin_contracts_check(p: Project) -> Outcome:
         {k: p.root / v for k, v in ibis_raw.items()} if isinstance(ibis_raw, dict)
         else [p.root / x for x in (ibis_raw or [])]
     )
+    ds_sources = []
+    if isinstance(cfg, dict):
+        if cfg.get("datasheet_dir"):
+            ds_sources.append(p.root / str(cfg["datasheet_dir"]))
+        for df in cfg.get("datasheet_files") or ():
+            ds_sources.append(p.root / str(df))
+    ds_specs = datasheets.load_datasheet_specs(ds_sources) if ds_sources else None
+    sch_maps = pin_map_mod.extract_pin_maps(p.schematic) if p.schematic and p.schematic.exists() else None
+    pcb_maps = pin_map_mod.extract_pin_maps(p.board)
+    pin_maps = pin_map_mod.merge_pin_maps(sch_maps, pcb_maps)
+
     metrics, raw = pin_contracts.audit_pin_contracts(
         board=board, chains=chains, parts_meta=parts_meta, custom_contracts=custom,
-        sym_paths=sym_paths, ibis_paths=ibis_paths or None,
+        sym_paths=sym_paths, ibis_paths=ibis_paths or None, pin_maps=pin_maps or None,
+        datasheet_specs=ds_specs,
     )
     findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
     ibis_files = list(ibis_paths.values()) if isinstance(ibis_paths, dict) else list(ibis_paths)
+    ds_files = [x for src in ds_sources for x in (sorted(src.rglob("*")) if src.is_dir() else [src]) if x.is_file()]
     inputs = {
-        **_files(p, p.board, desc_path if desc_path.exists() else None, *sym_paths, *ibis_files),
+        **_files(p, p.board, desc_path if desc_path.exists() else None, p.schematic, *sym_paths, *ibis_files, *ds_files),
         **_chain_files(p),
         "pin_contracts_config": _config(p, "pin_contracts_config"),
     }
@@ -1517,6 +1551,166 @@ def pdn_check(p: Project) -> Outcome:
     }
     artifacts = [str(a.relative_to(p.root)) for a in arts]
     return Outcome(inputs, metrics, findings, artifacts=artifacts)
+
+
+@check("part_lifecycle", "verify", needs_board=False, version=1)
+def part_lifecycle_check(p: Project) -> Outcome:
+    """Audit component lifecycle status against `.kicad_dbl`, `Datasheets.md`, or KiCAD-Prism catalog manifests."""
+    from . import datasheets
+
+    cfg = p.section("part_lifecycle")
+    desc_path = p.root / "board_description.yaml"
+    parts_list: list[dict] = []
+    if desc_path.exists():
+        desc = yaml.safe_load(desc_path.read_text()) or {}
+        for ref, meta in sorted((desc.get("parts") or {}).items()):
+            parts_list.append({"ref": ref, **(meta or {})})
+    elif p.board.exists():
+        from .pcbfile import _children, _val
+        b = Board(p.board)
+        for fp in b.tree:
+            if not (isinstance(fp, list) and fp and fp[0] == "footprint"):
+                continue
+            ref = str(_val(fp, "fp_text", "?"))
+            val = ""
+            mpn = ""
+            for pr in _children(fp, "property"):
+                if len(pr) >= 3:
+                    if pr[1] == "Reference":
+                        ref = str(pr[2])
+                    elif pr[1] == "Value":
+                        val = str(pr[2])
+                    elif pr[1] == "MPN":
+                        mpn = str(pr[2])
+            parts_list.append({"ref": ref, "value": val, "mpn": mpn})
+
+    catalog: list[dict] = []
+    extra_files: list[Path] = []
+    for rel in cfg.get("dbl_files") or ():
+        fp = p.root / str(rel)
+        extra_files.append(fp)
+        catalog.extend(datasheets.load_kicad_dbl(fp))
+    for rel in cfg.get("prism_manifests") or ():
+        fp = p.root / str(rel)
+        extra_files.append(fp)
+        if fp.exists():
+            catalog.extend(datasheets.parse_prism_catalog_payload(json.loads(fp.read_text(errors="replace"))))
+    ds_sources = [p.root / str(x) for x in (cfg.get("datasheet_paths") or ())]
+    ds_specs = datasheets.load_datasheet_specs(ds_sources) if ds_sources else {}
+    for s in ds_sources:
+        if s.is_dir():
+            extra_files.extend(sorted(f for f in s.rglob("*") if f.is_file()))
+        else:
+            extra_files.append(s)
+
+    metrics, raw = datasheets.audit_part_lifecycle(
+        parts_list,
+        catalog=catalog or None,
+        datasheet_specs=ds_specs or None,
+        require_released=bool(cfg.get("require_released", False)),
+    )
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    inputs = {
+        **_files(p, desc_path if desc_path.exists() else None, p.board if p.board.exists() else None, *extra_files),
+        "part_lifecycle_config": _config(p, "part_lifecycle_config"),
+    }
+    return Outcome(inputs, metrics, findings)
+
+
+@check("symbolic", "verify", needs_board=False, version=1)
+def symbolic_check(p: Project) -> Outcome:
+    """Evaluate symbolic MNA transfer-function specs (DC gain, LHP stability, -3 dB bandwidth)."""
+    from . import symbolic
+
+    cfg = p.section("symbolic")
+    benches = list(cfg.get("benches") or ())
+    metrics, raw = symbolic.audit_symbolic_benches(benches)
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    return Outcome({"symbolic_config": _config(p, "symbolic_config")}, metrics, findings)
+
+
+@check("doc_hygiene", "verify", needs_board=True, version=1)
+def doc_hygiene_check(p: Project) -> Outcome:
+    """Enforce component documentation hygiene: MPN/Datasheet metadata, stand-in flags, and labeled testpoints."""
+    from .pcbfile import _children, _val
+
+    cfg = p.section("doc_hygiene")
+    require_mpn = bool(cfg.get("require_mpn", False))
+    require_ds = bool(cfg.get("require_datasheet", False))
+    b = Board(p.board)
+    findings: list[Finding] = []
+    checked = 0
+    assumed = 0
+    for fp in b.tree:
+        if not (isinstance(fp, list) and fp and fp[0] == "footprint"):
+            continue
+        checked += 1
+        props: dict[str, str] = {}
+        for pr in _children(fp, "property"):
+            if len(pr) >= 3:
+                props[str(pr[1])] = str(pr[2])
+        ref = props.get("Reference") or str(_val(fp, "fp_text", "?"))
+        descr = str(_val(fp, "descr", ""))
+        if "ASSUMED" in descr.upper() or "edaloop stand-in" in descr:
+            assumed += 1
+            findings.append(Finding(f"doc_hygiene:assumed:{ref}", f"{ref}: uses ASSUMED stand-in footprint geometry", "warning"))
+        if require_mpn and not ref.startswith(("J", "H", "MH", "FID", "TP")) and not props.get("MPN"):
+            findings.append(Finding(f"doc_hygiene:missing_mpn:{ref}", f"{ref}: missing MPN field"))
+        if require_ds and not ref.startswith(("R", "C", "H", "MH", "FID", "TP")) and not props.get("Datasheet"):
+            findings.append(Finding(f"doc_hygiene:missing_datasheet:{ref}", f"{ref}: missing Datasheet URL/path", "warning"))
+        if re.match(r"^(?:TP|PROBE)\d*$", ref, re.I) and not props.get("Value"):
+            findings.append(Finding(f"doc_hygiene:unlabeled_tp:{ref}", f"{ref}: test point has blank Value/label", "warning"))
+    inputs = {**_files(p, p.board, p.schematic), "doc_hygiene_config": _config(p, "doc_hygiene_config")}
+    return Outcome(inputs, {"footprints_checked": checked, "stand_in_count": assumed, "finding_count": len(findings)}, findings)
+
+
+@check("dft", "verify", needs_board=True, version=1)
+def dft_check(p: Project) -> Outcome:
+    """Automated Design-for-Test audit: pogo coverage on rails, probe pitch, pad size, and tall-part clearance."""
+    from . import mechanical
+
+    cfg = p.section("dft")
+    mech_cfg = p.section("mechanical")
+    power_cfg = p.section("power")
+    step_dirs = [p.root / str(d) for d in (cfg.get("step_dirs") or mech_cfg.get("step_dirs") or ())]
+    rig_path = p.work / "test_rig.json"
+    rig_kwargs = {
+        "rails": power_cfg.get("rails") or [],
+        "required_nets": cfg.get("required_nets") or [],
+        "min_pitch_mm": float(cfg.get("min_pitch_mm", 1.9)),
+        "min_pad_mm": float(cfg.get("min_pad_mm", 0.8)),
+        "tall_height_mm": float(cfg.get("tall_height_mm", 5.0)),
+        "tall_clearance_mm": float(cfg.get("tall_clearance_mm", 2.5)),
+        "heights": mech_cfg.get("part_height_mm") or {},
+        "step_dirs": step_dirs or None,
+    }
+    mechanical.export_test_rig_manifest(p.board, rig_path, **rig_kwargs)
+    metrics, raw = mechanical.audit_dft(p.board, **rig_kwargs)
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    step_files = [f for d in step_dirs if d.exists() for f in sorted(d.glob("*.st*p"))]
+    inputs = {
+        **_files(p, p.board, *step_files),
+        "power_config": _config(p, "power_config"),
+        "dft_config": _config(p, "dft_config"),
+    }
+    return Outcome(inputs, metrics, findings, artifacts=[str(rig_path.relative_to(p.root))] if rig_path.exists() else [])
+
+
+@check("rigid_flex", "verify", needs_board=True, version=1)
+def rigid_flex_check(p: Project) -> Outcome:
+    """Verify IPC-2223 bend radii, bend-zone via/pad exclusion, perpendicular crossings, and trace staggering."""
+    from . import rigid_flex
+
+    cfg = p.section("rigid_flex")
+    zones = rigid_flex.parse_bend_zones(p.board, cfg.get("bend_zones"))
+    metrics, raw = rigid_flex.audit_rigid_flex(
+        p.board,
+        zones,
+        max_angle_deviation_deg=float(cfg.get("max_angle_deviation_deg", 15.0)),
+    )
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    inputs = {**_files(p, p.board), "rigid_flex_config": _config(p, "rigid_flex_config")}
+    return Outcome(inputs, metrics, findings)
 
 
 # ---------------------------------------------------------------- evaluate
@@ -1584,6 +1778,12 @@ CONFIG_DIGESTS = {
     "hsi_integrity_config": lambda p: _digest([p.section("hdi"), p.section("route")]),
     "pin_contracts_config": lambda p: _digest(p.section("pin_contracts")),
     "pdn_config": lambda p: _digest(p.section("pdn")),
+    "part_lifecycle_config": lambda p: _digest(p.section("part_lifecycle")),
+    "symbolic_config": lambda p: _digest(p.section("symbolic")),
+    "doc_hygiene_config": lambda p: _digest(p.section("doc_hygiene")),
+    "dft_config": lambda p: _digest([p.section("dft"), p.section("mechanical")]),
+    "rigid_flex_config": lambda p: _digest(p.section("rigid_flex")),
+    "variant_config": lambda p: _digest([p.section("variant"), p.section("spice").get("variant")]),
     "requirements": _requirements_digest,
 }
 
@@ -1739,6 +1939,21 @@ def review_pack(p: Project) -> dict:
         if r.returncode != 0:
             failed.append(f"{cmd[1]} {cmd[2]}: {r.stderr.strip()[-200:]}")
     (out / "fab_notes.txt").write_text(fab_notes(p))
+    try:
+        from . import docs_lab, jobset
+        rf_nets = set(_chain_nets(p)) if p.section("rf").get("chains") and (p.root / p.section("rf")["chains"]).exists() else set()
+        pwr_nets = {str(r.get("net")) for r in (p.section("power").get("rails") or []) if r.get("net")}
+        docs_lab.generate_docs_lab(
+            p.board,
+            out / "docs_lab",
+            rf_nets=rf_nets,
+            clock_nets=set(p.section("route").get("hsi_clocks") or ()),
+            power_nets=pwr_nets,
+            heights=p.section("mechanical").get("part_height_mm") or {},
+        )
+        jobset.write_jobset(out / f"{p.name}.kicad_jobset", p.name)
+    except Exception:  # noqa: BLE001 - optional supplemental docs shouldn't mask missing-kicad review exports
+        pass
     rows = gate_state(p)
     blockers = [{"check": r["check"], "state": r["state"], "summary": r["summary"]} for r in rows if r["state"] not in ("pass", "warn")]
     warnings = [{"check": r["check"], "summary": r["summary"]} for r in rows if r["state"] == "warn"]

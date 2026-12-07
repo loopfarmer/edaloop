@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import datasheets as datasheets_mod
+from . import pin_map as pin_map_mod
 from .pcbfile import Board, _child
 
 # Built-in verified datasheet pin contracts, keyed by compiled MPN regex.
@@ -285,6 +287,8 @@ def audit_pin_contracts(
     desc: dict | None = None,
     sym_paths: list[Path] | None = None,
     ibis_paths: list[Path] | dict[str, Path] | None = None,
+    pin_maps: dict[str, dict[str, list[str]]] | None = None,
+    datasheet_specs: dict[str, datasheets_mod.DatasheetSpec] | None = None,
 ) -> tuple[dict, list[tuple[str, str, str]]]:
     """Audit components and RF chains against datasheets / user pin contracts.
 
@@ -297,12 +301,20 @@ def audit_pin_contracts(
     else:
         raise ValueError("either board or desc is required")
 
+    auto_maps = pin_map_mod.extract_pin_maps(board.path) if board is not None else {}
+    effective_maps = pin_map_mod.merge_pin_maps(auto_maps, pin_maps)
+
     findings: list[tuple[str, str, str]] = []
     matched: dict[str, str] = {}
     dsa_le_nets: dict[str, list[str]] = {}
+    provenance_used: dict[str, dict[str, str]] = {}
 
-    # Merge auto-extracted IBIS contracts if provided.
-    merged_custom = dict(custom_contracts or {})
+    # Merge DatasheetSpec and IBIS contracts before applying user overrides.
+    merged_custom: dict[str, dict] = {}
+    for mpn, dspec in (datasheet_specs or {}).items():
+        merged_custom[re.escape(mpn)] = datasheets_mod.to_pin_contract(dspec)
+    if custom_contracts:
+        merged_custom.update(custom_contracts)
     if isinstance(ibis_paths, dict):
         for pat, ip in ibis_paths.items():
             merged_custom.setdefault(str(pat), parse_ibis_pins(Path(ip)))
@@ -321,6 +333,8 @@ def audit_pin_contracts(
             continue
         cname, spec = m
         matched[ref] = cname
+        if spec.get("provenance"):
+            provenance_used[ref] = dict(spec["provenance"])
         roles = spec.get("roles") or {}
 
         exp = spec.get("expected_pads")
@@ -332,32 +346,37 @@ def audit_pin_contracts(
                 "error",
             ))
 
+        def _pads_for(pin_id: str, _ref: str = ref) -> list[str]:
+            return pin_map_mod.resolve_pin_to_pad(_ref, str(pin_id), effective_maps)
+
         # 1. NC pins must never carry a connected signal/power/ground net
         for p in roles.get("nc") or []:
-            net = pins.get(str(p))
-            if _is_real_net(net):
-                findings.append((
-                    f"pin_contracts:nc_wired:{ref}.{p}",
-                    f"{ref}.{p} ({cname}) is a No-Connect pin wired to net '{net}'",
-                    "error",
-                ))
+            for pp in _pads_for(str(p)):
+                net = pins.get(pp)
+                if _is_real_net(net):
+                    findings.append((
+                        f"pin_contracts:nc_wired:{ref}.{pp}",
+                        f"{ref}.{pp} ({cname}) is a No-Connect pin wired to net '{net}'",
+                        "error",
+                    ))
 
         # 2. Primary GND / ground pins must connect to a ground net (or never carry RF signal)
         for role_name in ("gnd", "pri_gnd"):
             for p in roles.get(role_name) or []:
-                if str(p) not in pins:
-                    continue
-                net = pins.get(str(p), "")
-                if not _is_real_net(net):
-                    findings.append((
-                        f"pin_contracts:role_mismatch:{ref}.{p}",
-                        f"{ref}.{p} ({cname}) {role_name} pin is floating/unconnected",
-                        "error",
-                    ))
-                elif role_name == "pri_gnd" and _RF_SIGNAL_RE.search(net) and not _GND_NET_RE.search(net):
-                    findings.append((
-                        f"pin_contracts:role_mismatch:{ref}.{p}",
-                        f"{ref}.{p} ({cname}) {role_name} return pin is wired to RF net '{net}' instead of ground",
+                for pp in _pads_for(str(p)):
+                    if pp not in pins:
+                        continue
+                    net = pins.get(pp, "")
+                    if not _is_real_net(net):
+                        findings.append((
+                            f"pin_contracts:role_mismatch:{ref}.{pp}",
+                            f"{ref}.{pp} ({cname}) {role_name} pin is floating/unconnected",
+                            "error",
+                        ))
+                    elif role_name == "pri_gnd" and _RF_SIGNAL_RE.search(net) and not _GND_NET_RE.search(net):
+                        findings.append((
+                            f"pin_contracts:role_mismatch:{ref}.{pp}",
+                            f"{ref}.{pp} ({cname}) {role_name} return pin is wired to RF net '{net}' instead of ground",
                         "error",
                     ))
 
@@ -510,21 +529,22 @@ def audit_pin_contracts(
             if not pmap:
                 continue
             for pnum, etype in sorted(pmap.items()):
-                net = info["pins"].get(str(pnum), "")
-                if etype == "no_connect" and _is_real_net(net):
-                    findings.append((
-                        f"pin_contracts:nc_wired:{ref}.{pnum}",
-                        f"{ref}.{pnum} is marked no_connect in schematic symbol but wired to '{net}'",
-                        "error",
-                    ))
-                elif etype == "power_in" and str(pnum) in info["pins"] and not _is_real_net(net):
-                    findings.append((
-                        f"pin_contracts:unpowered_pin:{ref}.{pnum}",
-                        f"{ref}.{pnum} power_in pin is floating/unconnected",
-                        "error",
-                    ))
-                elif etype in ("output", "power_out") and _is_real_net(net):
-                    driver_nets.setdefault(net, []).append(f"{ref}.{pnum} ({etype})")
+                for phys_pin in pin_map_mod.resolve_pin_to_pad(ref, str(pnum), effective_maps):
+                    net = info["pins"].get(phys_pin, "")
+                    if etype == "no_connect" and _is_real_net(net):
+                        findings.append((
+                            f"pin_contracts:nc_wired:{ref}.{phys_pin}",
+                            f"{ref}.{phys_pin} is marked no_connect in schematic symbol but wired to '{net}'",
+                            "error",
+                        ))
+                    elif etype == "power_in" and phys_pin in info["pins"] and not _is_real_net(net):
+                        findings.append((
+                            f"pin_contracts:unpowered_pin:{ref}.{phys_pin}",
+                            f"{ref}.{phys_pin} power_in pin is floating/unconnected",
+                            "error",
+                        ))
+                    elif etype in ("output", "power_out") and _is_real_net(net):
+                        driver_nets.setdefault(net, []).append(f"{ref}.{phys_pin} ({etype})")
 
         for net, drivers in sorted(driver_nets.items()):
             if len(drivers) > 1:
@@ -537,6 +557,7 @@ def audit_pin_contracts(
     metrics = {
         "components_checked": len(comps),
         "contracts_matched": matched,
+        "provenance": provenance_used,
         "chains_checked": len(chains or []),
         "error_count": sum(1 for _, _, sev in findings if sev == "error"),
     }

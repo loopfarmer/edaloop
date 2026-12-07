@@ -640,6 +640,8 @@ def _boardroute(
     project: Path | None = None,
 ) -> dict:
     """Run native Rust `boardroute` PathFinder router and write segments/vias via `BoardEditor`."""
+    from . import dru as dru_mod
+    from . import rigid_flex as rf_flex_mod
     from .pcbfile import BoardEditor
     from .thermal import _edge_bbox
 
@@ -647,6 +649,10 @@ def _boardroute(
     via_drill = float(rules.get("via_drill") or rules.get("min_hole") or via_drill)
     min_ann = float(rules.get("min_annular") or 0.178)
     via_size = round(max(float(via_size), float(rules.get("via_size") or 0.56), via_drill + 2.0 * min_ann + 0.02), 3)
+
+    dru_path = Path(project).with_suffix(".kicad_dru") if project else board_in.with_suffix(".kicad_dru")
+    dru_rules = dru_mod.parse_dru(dru_path) if dru_path.exists() else dru_mod.CustomRuleSet()
+    bend_zones = [bz.to_boardroute_dict() for bz in rf_flex_mod.parse_bend_zones(board_in)]
 
     b = Board(board_in)
     outline = _edge_bbox(b)
@@ -664,6 +670,18 @@ def _boardroute(
     clock_set = set(hsi_clocks or ()) | {
         str(pair[k]) for pair in (hsi_pairs or ()) for k in ("pos", "neg") if k in pair
     }
+    power_set = set(power_widths or ())
+
+    def _net_cls(net_name: str) -> str:
+        if net_name in rf_nets:
+            return "RF"
+        if net_name in clock_set:
+            return "HSI"
+        if net_name in power_set:
+            return "Power"
+        if net_name == "GND":
+            return "GND"
+        return "Default"
 
     layers_spec = []
     for i, lyr in enumerate(allowed_layers):
@@ -685,7 +703,7 @@ def _boardroute(
             else:
                 keepouts.append({"layer": lyr, "bounds": bounds})
 
-    default_w = float(project_rules(project).get("track_width", 0.2)) if project and project.exists() else 0.2
+    default_w = float(rules.get("track_width", 0.2)) if rules else 0.2
     net_specs = []
     for n in nets:
         pins = by_net_pins.get(n, [])
@@ -697,6 +715,7 @@ def _boardroute(
             "clearance_mm": float(clearance),
             "vias_per_transition": 2 if n in (power_widths or {}) else 1,
             "is_hsi_or_clock": n in clock_set,
+            "net_class": _net_cls(n),
             "pins": pins,
         })
 
@@ -705,11 +724,11 @@ def _boardroute(
         "outline": [float(v) for v in outline],
         "layers": layers_spec,
         "pads": [
-            {"net": p["net"], "x": p["x"], "y": p["y"], "hw": p["hw"], "hh": p["hh"], "ang": 0.0, "layers": p["layers"]}
+            {"net": p["net"], "x": p["x"], "y": p["y"], "hw": p["hw"], "hh": p["hh"], "ang": 0.0, "layers": p["layers"], "net_class": _net_cls(p["net"])}
             for p in all_pads
         ],
         "locked_tracks": [
-            {"net": t.net, "layer": t.layer, "start": list(t.start), "end": list(t.end), "width": t.width, "is_rf_or_hsi": t.net in critical_nets}
+            {"net": t.net, "layer": t.layer, "start": list(t.start), "end": list(t.end), "width": t.width, "is_rf_or_hsi": t.net in critical_nets, "net_class": _net_cls(t.net)}
             for t in b.tracks if t.kind != "via"
         ],
         "locked_vias": [
@@ -718,6 +737,8 @@ def _boardroute(
         ],
         "keepouts": keepouts,
         "ref_voids": ref_voids,
+        "class_clearances": dru_rules.to_boardroute_clearances(),
+        "bend_zones": bend_zones,
         "nets": net_specs,
         "diff_pairs": [],
         "via_size_mm": float(via_size),

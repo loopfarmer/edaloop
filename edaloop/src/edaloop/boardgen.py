@@ -538,7 +538,13 @@ def _write(bench: dict, name: str, bench_path: Path, out: Path, footprint_dirs: 
     shutil.copy(bench_path, out / "board_description.yaml")
     chains = f"chains_{name}.yaml"
     (out / chains).write_text(chains_file(bench))
-    (out / "edaloop.yaml").write_text(yaml.safe_dump(project_yaml(bench, name, chains), sort_keys=False, width=120))
+    proj_cfg = project_yaml(bench, name, chains)
+    (out / "edaloop.yaml").write_text(yaml.safe_dump(proj_cfg, sort_keys=False, width=120))
+    dru_cfg = (bench.get("project") or {}).get("dru_rules") or (bench.get("layout") or {}).get("dru_rules")
+    if dru_cfg:
+        from . import dru as dru_mod
+        ref_lyr = (proj_cfg.get("route", {}).get("reference_layers") or ["In1.Cu"])[0]
+        (out / f"{name}.kicad_dru").write_text(dru_mod.generate_dru(dru_cfg, reference_layer=ref_lyr))
     seed = out / ".seed.kicad_pcb"
     seed.write_text(seed_board(bench))
     spec = out / ".build_spec.json"

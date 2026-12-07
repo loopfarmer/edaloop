@@ -33,6 +33,7 @@ def main(argv=None):
     sub.add_parser("next", help="the one next action")
     r = sub.add_parser("run", help="run one or more checks, or 'all' for every missing or stale gated check")
     r.add_argument("check", nargs="+")
+    r.add_argument("--variant", default=None, help="optional KiCad build variant name")
     rt = sub.add_parser("route", help="route the unlocked nets in isolated copies and rank the results")
     rt.add_argument("--runs", type=int, default=3)
     rt.add_argument("--passes", type=int, default=20)
@@ -81,6 +82,14 @@ def main(argv=None):
     cm.add_argument("first", type=Path)
     cm.add_argument("second", type=Path)
     cm.add_argument("--rf-net", action="append", default=[], help="an RF net to compare by length. Repeat it, or leave it out to use the chains in the first board's edaloop.yaml")
+    cm.add_argument("--semantic", action="store_true", help="run KiCAD-Prism-style semantic component/net/copper diff")
+    dl = sub.add_parser("docs-lab", help="generate deterministic Net-Class Atlas, Connector ICD, and Mechanical Outline HTML+SVG sheets")
+    dl.add_argument("-o", "--output", type=Path, default=None, help="output folder (default: <project>/docs_lab)")
+    dl.add_argument("--theme", choices=["light", "dark", "blueprint"], default="light")
+    js = sub.add_parser("jobset", help="write (and optionally run) a native KiCad .kicad_jobset file for outputs")
+    js.add_argument("-o", "--output", type=Path, default=None, help="output .kicad_jobset path")
+    js.add_argument("--variant", default=None, help="optional build variant name")
+    js.add_argument("--run", action="store_true", help="execute via kicad-cli jobset run after writing")
     ds = sub.add_parser("describe", help="write a board description from an existing KiCad schematic or board")
     ds.add_argument("schematic", type=Path, help=".kicad_sch, or a .kicad_pcb when there is no schematic, as with an atopile build")
     ds.add_argument("-o", "--output", type=Path, required=True)
@@ -146,11 +155,40 @@ def main(argv=None):
             return 0
         if args.cmd == "compare":
             from . import compare as comparing
+            if args.semantic:
+                _out(comparing.semantic_diff(args.first, args.second), True, str)
+                return 0
             nets = args.rf_net
             if not nets and (args.first.parent / "edaloop.yaml").exists():
                 nets = checks._chain_nets(Project(args.first.parent))
             _out(comparing.compare(args.first, args.second, nets), True, str)
             return 0
+        if args.cmd == "docs-lab":
+            from . import docs_lab
+            p = Project(Path(args.project))
+            rf_nets = set(checks._chain_nets(p)) if p.section("rf").get("chains") and (p.root / p.section("rf")["chains"]).exists() else set()
+            pwr_nets = {str(r.get("net")) for r in (p.section("power").get("rails") or []) if r.get("net")}
+            res = docs_lab.generate_docs_lab(
+                p.board,
+                args.output or (p.root / "docs_lab"),
+                theme=args.theme,
+                rf_nets=rf_nets,
+                clock_nets=set(p.section("route").get("hsi_clocks") or ()),
+                power_nets=pwr_nets,
+                heights=p.section("mechanical").get("part_height_mm") or {},
+            )
+            _out(res, True, str)
+            return 0
+        if args.cmd == "jobset":
+            from . import jobset
+            p = Project(Path(args.project))
+            jpath = args.output or (p.root / f"{p.name}.kicad_jobset")
+            jobset.write_jobset(jpath, p.name, variant=args.variant)
+            res = {"jobset": str(jpath), "variant": args.variant}
+            if args.run:
+                res["run"] = jobset.run_jobset(jpath, p.project_file)
+            _out(res, True, str)
+            return 0 if not args.run or res["run"]["ok"] else 1
         if args.cmd == "describe":
             import tempfile
 
@@ -241,14 +279,14 @@ def main(argv=None):
                     data = controller.run_all(p)
                     _out(data, args.json, lambda x: _table(x, ["check", "status", "seconds", "summary"]))
                 elif len(args.check) == 1:
-                    ev = checks.run_check(p, args.check[0])
+                    ev = checks.run_check(p, args.check[0], variant=args.variant) if args.variant is not None else checks.run_check(p, args.check[0])
                     _out(ev.__dict__, args.json, lambda e: f"{e['check']}: {e['status']} - {e['summary']}" + "".join(
                         f"\n  {'waived ' if f['waived_by'] else ''}{f['severity']}: {f['message']}" for f in e['findings'][:25]))
                     return 0 if ev.status in ("pass", "warn") else 1
                 else:
                     for n in args.check:
                         checks.require_check(n)
-                    data = [checks.run_check(p, n) for n in args.check]
+                    data = [checks.run_check(p, n, variant=args.variant) if args.variant is not None else checks.run_check(p, n) for n in args.check]
                     rows = [{"check": e.check, "status": e.status, "seconds": e.seconds, "summary": e.summary} for e in data]
                     _out(rows if args.json else rows, args.json, lambda x: _table(x, ["check", "status", "seconds", "summary"]))
                     return 0 if all(e.status in ("pass", "warn") for e in data) else 1

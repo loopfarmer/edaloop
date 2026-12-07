@@ -1,0 +1,279 @@
+"""KiCad custom DRC rules (`.kicad_dru`) parser, generator, and netclass clearance lookup.
+
+Supports netclass-to-netclass clearances (e.g. `A.NetClass == 'RF' && B.NetClass == 'HSI'`),
+layer-scoped reference keepouts, and localized courtyard rules for both KiCad DRC and `boardroute`.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .pcbfile import parse_sexpr
+
+_NETCLASS_A = re.compile(r"A\s*\.\s*(?:NetClass|netclass)\s*==\s*['\"]([^'\"]+)['\"]")
+_NETCLASS_B = re.compile(r"B\s*\.\s*(?:NetClass|netclass)\s*==\s*['\"]([^'\"]+)['\"]")
+_SINGLE_NETCLASS = re.compile(r"(?:A|B)\s*\.\s*(?:NetClass|netclass)\s*==\s*['\"]([^'\"]+)['\"]")
+_LAYER_COND = re.compile(r"A\s*\.\s*Layer\s*==\s*['\"]([^'\"]+)['\"]")
+_REF_COND = re.compile(r"A\s*\.\s*Reference\s*(?:==|match)\s*['\"]([^'\"]+)['\"]")
+
+
+def _parse_mm(raw: str) -> float:
+    s = str(raw).strip().lower()
+    if s.endswith("mm"):
+        return float(s[:-2].strip())
+    if s.endswith("um"):
+        return float(s[:-2].strip()) / 1000.0
+    if s.endswith("mil"):
+        return float(s[:-3].strip()) * 0.0254
+    return float(s)
+
+
+@dataclass
+class ClassClearanceRule:
+    name: str
+    class_a: str
+    class_b: str
+    clearance_mm: float
+    layer: str | None = None
+    severity: str = "error"
+
+
+@dataclass
+class CourtyardOverrideRule:
+    name: str
+    pattern: str
+    clearance_mm: float
+    severity: str = "warning"
+
+
+@dataclass
+class CustomRuleSet:
+    version: int = 1
+    class_clearances: list[ClassClearanceRule] = field(default_factory=list)
+    courtyard_overrides: list[CourtyardOverrideRule] = field(default_factory=list)
+    raw_rules: list[dict] = field(default_factory=list)
+
+    def to_boardroute_clearances(self) -> list[dict]:
+        """Serialize pairwise class clearances into the JSON schema expected by `boardroute`."""
+        return [
+            {
+                "class_a": r.class_a,
+                "class_b": r.class_b,
+                "clearance_mm": round(float(r.clearance_mm), 4),
+            }
+            for r in self.class_clearances
+        ]
+
+
+def parse_dru(source: str | Path) -> CustomRuleSet:
+    """Parse KiCad `(version 1)` `.kicad_dru` file content or path."""
+    if isinstance(source, Path) or (isinstance(source, str) and "\n" not in source and Path(source).exists()):
+        path = Path(source)
+        if not path.exists():
+            return CustomRuleSet()
+        text = path.read_text(errors="replace")
+    else:
+        text = str(source)
+    if not text.strip():
+        return CustomRuleSet()
+
+    # Strip KiCad line comments (`# ...`) outside strings before S-expr parsing.
+    cleaned_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    wrapped = "(\n" + "\n".join(cleaned_lines) + "\n)"
+    nodes = parse_sexpr(wrapped)
+
+    ruleset = CustomRuleSet()
+    for node in nodes:
+        if not isinstance(node, list) or not node:
+            continue
+        if node[0] == "version" and len(node) >= 2:
+            try:
+                ruleset.version = int(float(node[1]))
+            except (TypeError, ValueError):
+                pass
+            continue
+        if node[0] != "rule" or len(node) < 2:
+            continue
+        name = str(node[1])
+        cond = ""
+        sev = "error"
+        layer = None
+        constraints: list[list] = []
+        for child in node[2:]:
+            if not isinstance(child, list) or not child:
+                continue
+            tag = child[0]
+            if tag == "condition" and len(child) >= 2:
+                cond = str(child[1])
+            elif tag == "severity" and len(child) >= 2:
+                sev = str(child[1])
+            elif tag == "layer" and len(child) >= 2:
+                layer = str(child[1])
+            elif tag == "constraint" and len(child) >= 2:
+                constraints.append(child)
+
+        if layer is None:
+            ml = _LAYER_COND.search(cond)
+            if ml:
+                layer = ml.group(1)
+
+        for c in constraints:
+            ctype = str(c[1])
+            min_mm: float | None = None
+            for sub in c[2:]:
+                if isinstance(sub, list) and len(sub) >= 2 and sub[0] == "min":
+                    try:
+                        min_mm = _parse_mm(str(sub[1]))
+                    except ValueError:
+                        min_mm = None
+            if ctype in ("clearance", "edge_clearance", "hole_clearance") and min_mm is not None:
+                ma = _NETCLASS_A.search(cond)
+                mb = _NETCLASS_B.search(cond)
+                if ma and mb:
+                    ruleset.class_clearances.append(
+                        ClassClearanceRule(name, ma.group(1), mb.group(1), min_mm, layer=layer, severity=sev)
+                    )
+                else:
+                    singles = _SINGLE_NETCLASS.findall(cond)
+                    if len(singles) >= 2:
+                        ruleset.class_clearances.append(
+                            ClassClearanceRule(name, singles[0], singles[1], min_mm, layer=layer, severity=sev)
+                        )
+                    elif len(singles) == 1:
+                        ruleset.class_clearances.append(
+                            ClassClearanceRule(name, singles[0], "*", min_mm, layer=layer, severity=sev)
+                        )
+            elif ctype == "courtyard_clearance" and min_mm is not None:
+                mr = _REF_COND.search(cond)
+                pat = mr.group(1) if mr else "*"
+                ruleset.courtyard_overrides.append(
+                    CourtyardOverrideRule(name, pat, min_mm, severity=sev)
+                )
+
+        ruleset.raw_rules.append({"name": name, "condition": cond, "layer": layer, "severity": sev})
+    return ruleset
+
+
+def generate_dru(
+    rules: dict | CustomRuleSet | None = None,
+    *,
+    rf_class: str = "RF",
+    hsi_class: str = "HSI",
+    power_class: str = "Power",
+    signal_class: str = "Default",
+    reference_layer: str = "In1.Cu",
+) -> str:
+    """Emit valid KiCad `(version 1)` `.kicad_dru` custom rules from config dict or `CustomRuleSet`."""
+    lines = ["(version 1)", ""]
+    if isinstance(rules, CustomRuleSet):
+        for r in rules.class_clearances:
+            cond = (
+                f"A.NetClass == '{r.class_a}' && B.NetClass == '{r.class_b}'"
+                if r.class_b != "*"
+                else f"A.NetClass == '{r.class_a}' || B.NetClass == '{r.class_a}'"
+            )
+            lines += [
+                f'(rule "{r.name}"',
+                f'  (constraint clearance (min {r.clearance_mm:.3f}mm))',
+                f'  (condition "{cond}")',
+                *(["  (layer \"" + r.layer + "\")"] if r.layer else []),
+                f'  (severity {r.severity}))',
+                "",
+            ]
+        for cr in rules.courtyard_overrides:
+            cond = f"A.Reference match '{cr.pattern}'" if cr.pattern != "*" else "A.Type == 'Footprint'"
+            lines += [
+                f'(rule "{cr.name}"',
+                f'  (constraint courtyard_clearance (min {cr.clearance_mm:.3f}mm))',
+                f'  (condition "{cond}")',
+                f'  (severity {cr.severity}))',
+                "",
+            ]
+        return "\n".join(lines).rstrip() + "\n"
+
+    cfg = dict(rules or {})
+    matrix = cfg.get("netclass_clearances") or {}
+    # Built-in high-integrity defaults unless overridden
+    entries: list[tuple[str, str, str, float, str | None]] = []
+    seen: set[tuple[str, str]] = set()
+    for pair_key, val in matrix.items():
+        if isinstance(val, dict):
+            ca = str(val.get("class_a") or "")
+            cb = str(val.get("class_b") or "*")
+            mm = float(val.get("clearance_mm", 0.25))
+            lyr = val.get("layer")
+        else:
+            ca, _, cb = str(pair_key).replace(":", "/").partition("/")
+            cb = cb or "*"
+            mm = float(val)
+            lyr = None
+        if ca:
+            seen.add(tuple(sorted((ca, cb))))
+            entries.append((f"{ca}_vs_{cb}".replace("*", "any"), ca, cb, mm, lyr))
+
+    defaults = [
+        ("RF_vs_HSI", rf_class, hsi_class, float(cfg.get("rf_hsi_clearance_mm", 0.60)), None),
+        ("RF_vs_Power", rf_class, power_class, float(cfg.get("rf_power_clearance_mm", 0.50)), None),
+        ("RF_vs_Default", rf_class, signal_class, float(cfg.get("rf_signal_clearance_mm", 0.45)), None),
+        ("HSI_vs_Power", hsi_class, power_class, float(cfg.get("hsi_power_clearance_mm", 0.35)), None),
+    ]
+    for name, ca, cb, mm, lyr in defaults:
+        if tuple(sorted((ca, cb))) not in seen:
+            entries.append((name, ca, cb, mm, lyr))
+
+    for name, ca, cb, mm, lyr in entries:
+        cond = (
+            f"A.NetClass == '{ca}' && B.NetClass == '{cb}'"
+            if cb != "*"
+            else f"A.NetClass == '{ca}' || B.NetClass == '{ca}'"
+        )
+        lines += [
+            f'(rule "{name}"',
+            f'  (constraint clearance (min {mm:.3f}mm))',
+            f'  (condition "{cond}")',
+            *(["  (layer \"" + lyr + "\")"] if lyr else []),
+            "  (severity error))",
+            "",
+        ]
+
+    # Reference-plane integrity guard for RF lines (no non-GND copper directly on reference_layer near RF)
+    rf_ref_keepout = cfg.get("rf_reference_clearance_mm")
+    if rf_ref_keepout is not None:
+        lines += [
+            '(rule "RF_reference_isolation"',
+            f'  (constraint clearance (min {float(rf_ref_keepout):.3f}mm))',
+            f'  (layer "{reference_layer}")',
+            f'  (condition "A.NetClass == \'{rf_class}\' || B.NetClass == \'{rf_class}\'")',
+            "  (severity warning))",
+            "",
+        ]
+
+    for idx, co in enumerate(cfg.get("courtyard_overrides") or []):
+        pat = str(co.get("pattern") or "*")
+        mm = float(co.get("clearance_mm", 0.10))
+        rname = str(co.get("name") or f"Courtyard_relax_{idx}")
+        cond = f"A.Reference match '{pat}'" if pat != "*" else "A.Type == 'Footprint'"
+        lines += [
+            f'(rule "{rname}"',
+            f'  (constraint courtyard_clearance (min {mm:.3f}mm))',
+            f'  (condition "{cond}")',
+            "  (severity warning))",
+            "",
+        ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def clearance_between(ruleset: CustomRuleSet | None, class_a: str | None, class_b: str | None, default_mm: float) -> float:
+    """Return the strictest clearance (mm) applicable between `class_a` and `class_b`."""
+    best = float(default_mm)
+    if ruleset is None or (not class_a and not class_b):
+        return best
+    ca = class_a or ""
+    cb = class_b or ""
+    for rule in ruleset.class_clearances:
+        if (rule.class_a == ca and rule.class_b in (cb, "*")) or (
+            rule.class_a == cb and rule.class_b in (ca, "*")
+        ):
+            best = max(best, float(rule.clearance_mm))
+    return best

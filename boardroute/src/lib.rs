@@ -29,6 +29,8 @@ pub struct PadObs {
     pub ang: f64,
     #[serde(default)]
     pub layers: Vec<String>,
+    #[serde(default)]
+    pub net_class: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -40,6 +42,8 @@ pub struct SegObs {
     pub width: f64,
     #[serde(default)]
     pub is_rf_or_hsi: bool,
+    #[serde(default)]
+    pub net_class: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -75,7 +79,26 @@ pub struct NetSpec {
     pub vias_per_transition: usize,
     #[serde(default)]
     pub is_hsi_or_clock: bool,
+    #[serde(default)]
+    pub net_class: Option<String>,
     pub pins: Vec<PinTarget>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct ClassClearance {
+    pub class_a: String,
+    pub class_b: String,
+    pub clearance_mm: f64,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct BendZone {
+    pub bounds: [f64; 4], // [x0, y0, x1, y1]
+    pub axis: String,     // "H" | "V"
+    #[serde(default = "d_true")]
+    pub no_vias: bool,
+    #[serde(default = "d_parallel_pen")]
+    pub parallel_penalty: f64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -87,6 +110,8 @@ pub struct DiffPairSpec {
     pub gap_mm: f64,
     #[serde(default = "d_clearance")]
     pub clearance_mm: f64,
+    #[serde(default)]
+    pub net_class: Option<String>,
     pub pos_pins: Vec<PinTarget>,
     pub neg_pins: Vec<PinTarget>,
 }
@@ -107,6 +132,10 @@ pub struct Problem {
     pub keepouts: Vec<RectObs>,
     #[serde(default)]
     pub ref_voids: Vec<RectObs>,
+    #[serde(default)]
+    pub class_clearances: Vec<ClassClearance>,
+    #[serde(default)]
+    pub bend_zones: Vec<BendZone>,
     #[serde(default)]
     pub nets: Vec<NetSpec>,
     #[serde(default)]
@@ -177,6 +206,12 @@ fn d_iters() -> usize {
 }
 fn d_ground() -> String {
     "GND".to_string()
+}
+fn d_true() -> bool {
+    true
+}
+fn d_parallel_pen() -> f64 {
+    40.0
 }
 
 fn round4(v: f64) -> f64 {
@@ -250,6 +285,9 @@ struct GridEnv<'a> {
     xtalk_penalty: Vec<f64>,
     split_penalty: Vec<f64>,
     static_keepout: Vec<bool>,
+    bend_no_via: Vec<bool>,
+    bend_h_penalty: Vec<f64>,
+    bend_v_penalty: Vec<f64>,
 }
 
 impl<'a> GridEnv<'a> {
@@ -273,6 +311,9 @@ impl<'a> GridEnv<'a> {
         let mut static_keepout = vec![false; n_cells];
         let mut xtalk_penalty = vec![0.0; n_cells];
         let mut split_penalty = vec![0.0; n_cells];
+        let mut bend_no_via = vec![false; nx * ny];
+        let mut bend_h_penalty = vec![0.0_f64; nx * ny];
+        let mut bend_v_penalty = vec![0.0_f64; nx * ny];
 
         // Edge clearance keepout ring (0.35 mm inside outline)
         let edge_m = 0.35_f64.min(span_x * 0.08).min(span_y * 0.08);
@@ -346,6 +387,27 @@ impl<'a> GridEnv<'a> {
                 }
             }
         }
+        for bz in &problem.bend_zones {
+            let [bx0, by0, bx1, by1] = bz.bounds;
+            let ix0 = (((bx0 - ox0) / g).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let ix1 = (((bx1 - ox0) / g).ceil() as isize).clamp(0, nx as isize - 1) as usize;
+            let iy0 = (((by0 - oy0) / g).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            let iy1 = (((by1 - oy0) / g).ceil() as isize).clamp(0, ny as isize - 1) as usize;
+            let ax = bz.axis.trim().to_ascii_uppercase();
+            for ix in ix0..=ix1 {
+                for iy in iy0..=iy1 {
+                    let bidx = iy * nx + ix;
+                    if bz.no_vias {
+                        bend_no_via[bidx] = true;
+                    }
+                    if ax == "H" {
+                        bend_h_penalty[bidx] = bend_h_penalty[bidx].max(bz.parallel_penalty);
+                    } else if ax == "V" {
+                        bend_v_penalty[bidx] = bend_v_penalty[bidx].max(bz.parallel_penalty);
+                    }
+                }
+            }
+        }
         Self {
             nx,
             ny,
@@ -358,6 +420,9 @@ impl<'a> GridEnv<'a> {
             xtalk_penalty,
             split_penalty,
             static_keepout,
+            bend_no_via,
+            bend_h_penalty,
+            bend_v_penalty,
         }
     }
 
@@ -394,20 +459,47 @@ impl<'a> GridEnv<'a> {
     }
 
     fn via_clear(&self, ix: usize, iy: usize, blocked_for_via: &[bool]) -> bool {
+        if self.bend_no_via[iy * self.nx + ix] {
+            return false;
+        }
         let margin = ((self.problem.via_size_mm * 0.5 + 0.20) / self.g).ceil() as isize;
         // Check footprint of via radius against any layer's foreign obstacles (sampled on layer 0 / all layers)
         let _ = margin;
         (0..self.nz).all(|z| !blocked_for_via[self.idx(ix, iy, z)])
     }
 
-    fn compute_blocked(&self, own_nets: &HashSet<&str>, half_w: f64, clr: f64) -> Vec<bool> {
+    fn clearance_for(&self, ca: Option<&str>, cb: Option<&str>, base_clr: f64) -> f64 {
+        let mut best = base_clr;
+        let a = ca.unwrap_or("");
+        let b = cb.unwrap_or("");
+        if a.is_empty() && b.is_empty() {
+            return best;
+        }
+        for rule in &self.problem.class_clearances {
+            let matches = (rule.class_a == a && (rule.class_b == b || rule.class_b == "*"))
+                || (rule.class_a == b && (rule.class_b == a || rule.class_b == "*"));
+            if matches && rule.clearance_mm > best {
+                best = rule.clearance_mm;
+            }
+        }
+        best
+    }
+
+    fn compute_blocked(
+        &self,
+        own_nets: &HashSet<&str>,
+        net_class: Option<&str>,
+        half_w: f64,
+        clr: f64,
+    ) -> Vec<bool> {
         let mut blocked = self.static_keepout.clone();
-        let need_track = half_w + clr;
 
         for pad in &self.problem.pads {
             if own_nets.contains(pad.net.as_str()) {
                 continue;
             }
+            let eff_clr = self.clearance_for(net_class, pad.net_class.as_deref(), clr);
+            let need_track = half_w + eff_clr;
             let r = (pad.hw * pad.hw + pad.hh * pad.hh).sqrt() + need_track;
             let ix0 = (((pad.x - r - self.x0) / self.g).floor() as isize)
                 .clamp(0, self.nx as isize - 1) as usize;
@@ -432,67 +524,6 @@ impl<'a> GridEnv<'a> {
                     for iy in iy0..=iy1 {
                         let y = self.y0 + (iy as f64) * self.g;
                         if pt_rect_dist(x, y, pad.x, pad.y, pad.hw, pad.hh, pad.ang) < need_track {
-                            for pad in &self.problem.pads {
-                                if !own_nets.contains(pad.net.as_str()) {
-                                    continue;
-                                }
-                                // Own pads may always be entered/exited on their own copper layer(s) (necking clearance near own pin).
-                                let r = (pad.hw * pad.hw + pad.hh * pad.hh).sqrt() + 0.15;
-                                let ix0 = (((pad.x - r - self.x0) / self.g).floor() as isize)
-                                    .clamp(0, self.nx as isize - 1)
-                                    as usize;
-                                let ix1 = (((pad.x + r - self.x0) / self.g).ceil() as isize)
-                                    .clamp(0, self.nx as isize - 1)
-                                    as usize;
-                                let iy0 = (((pad.y - r - self.y0) / self.g).floor() as isize)
-                                    .clamp(0, self.ny as isize - 1)
-                                    as usize;
-                                let iy1 = (((pad.y + r - self.y0) / self.g).ceil() as isize)
-                                    .clamp(0, self.ny as isize - 1)
-                                    as usize;
-                                let z_list: Vec<usize> = if pad.layers.iter().any(|l| l == "*.Cu")
-                                    || pad.layers.is_empty()
-                                {
-                                    (0..self.nz).collect()
-                                } else {
-                                    pad.layers
-                                        .iter()
-                                        .filter_map(|l| self.layer_idx.get(l).copied())
-                                        .collect()
-                                };
-                                for z in z_list {
-                                    for ix in ix0..=ix1 {
-                                        let x = self.x0 + (ix as f64) * self.g;
-                                        for iy in iy0..=iy1 {
-                                            let y = self.y0 + (iy as f64) * self.g;
-                                            if pt_rect_dist(
-                                                x, y, pad.x, pad.y, pad.hw, pad.hh, pad.ang,
-                                            ) <= 0.12
-                                            {
-                                                // Unblock if clear of every foreign pad's minimum clearance
-                                                let hits_foreign =
-                                                    self.problem.pads.iter().any(|fp| {
-                                                        !own_nets.contains(fp.net.as_str())
-                                                            && (fp.layers.is_empty()
-                                                                || fp.layers.iter().any(|l| {
-                                                                    l == "*.Cu"
-                                                                        || l == &self.problem.layers
-                                                                            [z]
-                                                                            .name
-                                                                }))
-                                                            && pt_rect_dist(
-                                                                x, y, fp.x, fp.y, fp.hw, fp.hh,
-                                                                fp.ang,
-                                                            ) < clr * 0.85
-                                                    });
-                                                if !hits_foreign {
-                                                    blocked[self.idx(ix, iy, z)] = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             blocked[self.idx(ix, iy, z)] = true;
                         }
                     }
@@ -505,7 +536,8 @@ impl<'a> GridEnv<'a> {
                 continue;
             }
             if let Some(&z) = self.layer_idx.get(&seg.layer) {
-                let rad = seg.width * 0.5 + need_track;
+                let eff_clr = self.clearance_for(net_class, seg.net_class.as_deref(), clr);
+                let rad = seg.width * 0.5 + half_w + eff_clr;
                 let ix0 = (((seg.start[0].min(seg.end[0]) - rad - self.x0) / self.g).floor()
                     as isize)
                     .clamp(0, self.nx as isize - 1) as usize;
@@ -525,67 +557,6 @@ impl<'a> GridEnv<'a> {
                         if pt_seg_dist(x, y, seg.start[0], seg.start[1], seg.end[0], seg.end[1])
                             < rad
                         {
-                            for pad in &self.problem.pads {
-                                if !own_nets.contains(pad.net.as_str()) {
-                                    continue;
-                                }
-                                // Own pads may always be entered/exited on their own copper layer(s) (necking clearance near own pin).
-                                let r = (pad.hw * pad.hw + pad.hh * pad.hh).sqrt() + 0.15;
-                                let ix0 = (((pad.x - r - self.x0) / self.g).floor() as isize)
-                                    .clamp(0, self.nx as isize - 1)
-                                    as usize;
-                                let ix1 = (((pad.x + r - self.x0) / self.g).ceil() as isize)
-                                    .clamp(0, self.nx as isize - 1)
-                                    as usize;
-                                let iy0 = (((pad.y - r - self.y0) / self.g).floor() as isize)
-                                    .clamp(0, self.ny as isize - 1)
-                                    as usize;
-                                let iy1 = (((pad.y + r - self.y0) / self.g).ceil() as isize)
-                                    .clamp(0, self.ny as isize - 1)
-                                    as usize;
-                                let z_list: Vec<usize> = if pad.layers.iter().any(|l| l == "*.Cu")
-                                    || pad.layers.is_empty()
-                                {
-                                    (0..self.nz).collect()
-                                } else {
-                                    pad.layers
-                                        .iter()
-                                        .filter_map(|l| self.layer_idx.get(l).copied())
-                                        .collect()
-                                };
-                                for z in z_list {
-                                    for ix in ix0..=ix1 {
-                                        let x = self.x0 + (ix as f64) * self.g;
-                                        for iy in iy0..=iy1 {
-                                            let y = self.y0 + (iy as f64) * self.g;
-                                            if pt_rect_dist(
-                                                x, y, pad.x, pad.y, pad.hw, pad.hh, pad.ang,
-                                            ) <= 0.12
-                                            {
-                                                // Unblock if clear of every foreign pad's minimum clearance
-                                                let hits_foreign =
-                                                    self.problem.pads.iter().any(|fp| {
-                                                        !own_nets.contains(fp.net.as_str())
-                                                            && (fp.layers.is_empty()
-                                                                || fp.layers.iter().any(|l| {
-                                                                    l == "*.Cu"
-                                                                        || l == &self.problem.layers
-                                                                            [z]
-                                                                            .name
-                                                                }))
-                                                            && pt_rect_dist(
-                                                                x, y, fp.x, fp.y, fp.hw, fp.hh,
-                                                                fp.ang,
-                                                            ) < clr * 0.85
-                                                    });
-                                                if !hits_foreign {
-                                                    blocked[self.idx(ix, iy, z)] = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             blocked[self.idx(ix, iy, z)] = true;
                         }
                     }
@@ -597,7 +568,7 @@ impl<'a> GridEnv<'a> {
             if own_nets.contains(via.net.as_str()) {
                 continue;
             }
-            let rad = via.size * 0.5 + need_track;
+            let rad = via.size * 0.5 + half_w + clr;
             let ix0 = (((via.x - rad - self.x0) / self.g).floor() as isize)
                 .clamp(0, self.nx as isize - 1) as usize;
             let ix1 = (((via.x + rad - self.x0) / self.g).ceil() as isize)
@@ -612,67 +583,6 @@ impl<'a> GridEnv<'a> {
                     for iy in iy0..=iy1 {
                         let y = self.y0 + (iy as f64) * self.g;
                         if ((x - via.x).powi(2) + (y - via.y).powi(2)).sqrt() < rad {
-                            for pad in &self.problem.pads {
-                                if !own_nets.contains(pad.net.as_str()) {
-                                    continue;
-                                }
-                                // Own pads may always be entered/exited on their own copper layer(s) (necking clearance near own pin).
-                                let r = (pad.hw * pad.hw + pad.hh * pad.hh).sqrt() + 0.15;
-                                let ix0 = (((pad.x - r - self.x0) / self.g).floor() as isize)
-                                    .clamp(0, self.nx as isize - 1)
-                                    as usize;
-                                let ix1 = (((pad.x + r - self.x0) / self.g).ceil() as isize)
-                                    .clamp(0, self.nx as isize - 1)
-                                    as usize;
-                                let iy0 = (((pad.y - r - self.y0) / self.g).floor() as isize)
-                                    .clamp(0, self.ny as isize - 1)
-                                    as usize;
-                                let iy1 = (((pad.y + r - self.y0) / self.g).ceil() as isize)
-                                    .clamp(0, self.ny as isize - 1)
-                                    as usize;
-                                let z_list: Vec<usize> = if pad.layers.iter().any(|l| l == "*.Cu")
-                                    || pad.layers.is_empty()
-                                {
-                                    (0..self.nz).collect()
-                                } else {
-                                    pad.layers
-                                        .iter()
-                                        .filter_map(|l| self.layer_idx.get(l).copied())
-                                        .collect()
-                                };
-                                for z in z_list {
-                                    for ix in ix0..=ix1 {
-                                        let x = self.x0 + (ix as f64) * self.g;
-                                        for iy in iy0..=iy1 {
-                                            let y = self.y0 + (iy as f64) * self.g;
-                                            if pt_rect_dist(
-                                                x, y, pad.x, pad.y, pad.hw, pad.hh, pad.ang,
-                                            ) <= 0.12
-                                            {
-                                                // Unblock if clear of every foreign pad's minimum clearance
-                                                let hits_foreign =
-                                                    self.problem.pads.iter().any(|fp| {
-                                                        !own_nets.contains(fp.net.as_str())
-                                                            && (fp.layers.is_empty()
-                                                                || fp.layers.iter().any(|l| {
-                                                                    l == "*.Cu"
-                                                                        || l == &self.problem.layers
-                                                                            [z]
-                                                                            .name
-                                                                }))
-                                                            && pt_rect_dist(
-                                                                x, y, fp.x, fp.y, fp.hw, fp.hh,
-                                                                fp.ang,
-                                                            ) < clr * 0.85
-                                                    });
-                                                if !hits_foreign {
-                                                    blocked[self.idx(ix, iy, z)] = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             blocked[self.idx(ix, iy, z)] = true;
                         }
                     }
@@ -828,6 +738,13 @@ impl<'a> GridEnv<'a> {
                     if price_splits {
                         step_f += self.split_penalty[nidx] * 250.0;
                     }
+                }
+                let bidx = niy * self.nx + nix;
+                if dx != 0 && self.bend_h_penalty[bidx] > 0.0 {
+                    step_f += self.bend_h_penalty[bidx] * 1000.0;
+                }
+                if dy != 0 && self.bend_v_penalty[bidx] > 0.0 {
+                    step_f += self.bend_v_penalty[bidx] * 1000.0;
                 }
                 let ng = g + (step_f as i64).max(1);
                 if ng < g_score[nidx] {
@@ -1086,7 +1003,12 @@ pub fn route_board(problem: &Problem) -> Outcome {
         let own: HashSet<&str> = [dp.pos_net.as_str(), dp.neg_net.as_str()]
             .into_iter()
             .collect();
-        let blocked = env.compute_blocked(&own, dp.width_mm + dp.gap_mm * 0.5, dp.clearance_mm);
+        let blocked = env.compute_blocked(
+            &own,
+            dp.net_class.as_deref(),
+            dp.width_mm + dp.gap_mm * 0.5,
+            dp.clearance_mm,
+        );
         let lyr_a = pa
             .layers
             .first()
@@ -1258,7 +1180,12 @@ pub fn route_board(problem: &Problem) -> Outcome {
         .map(|net| {
             let mut own = HashSet::new();
             own.insert(net.name.as_str());
-            env.compute_blocked(&own, net.width_mm * 0.5, net.clearance_mm)
+            env.compute_blocked(
+                &own,
+                net.net_class.as_deref(),
+                net.width_mm * 0.5,
+                net.clearance_mm,
+            )
         })
         .collect();
     let via_blocked_per_net: Vec<Vec<bool>> = active_nets
@@ -1266,7 +1193,12 @@ pub fn route_board(problem: &Problem) -> Outcome {
         .map(|net| {
             let mut own = HashSet::new();
             own.insert(net.name.as_str());
-            env.compute_blocked(&own, env.problem.via_size_mm * 0.5, net.clearance_mm + 0.04)
+            env.compute_blocked(
+                &own,
+                net.net_class.as_deref(),
+                env.problem.via_size_mm * 0.5,
+                net.clearance_mm + 0.04,
+            )
         })
         .collect();
 
@@ -1453,17 +1385,21 @@ mod tests {
                 hh: 1.2,
                 ang: 0.0,
                 layers: vec!["F.Cu".into()],
+                net_class: None,
             }],
             locked_tracks: vec![],
             locked_vias: vec![],
             keepouts: vec![],
             ref_voids: vec![],
+            class_clearances: vec![],
+            bend_zones: vec![],
             nets: vec![NetSpec {
                 name: "SIG1".into(),
                 width_mm: 0.2,
                 clearance_mm: 0.18,
                 vias_per_transition: 1,
                 is_hsi_or_clock: false,
+                net_class: None,
                 pins: vec![
                     PinTarget {
                         x: 2.0,
@@ -1500,6 +1436,8 @@ mod tests {
             locked_vias: vec![],
             keepouts: vec![],
             ref_voids: vec![],
+            class_clearances: vec![],
+            bend_zones: vec![],
             nets: vec![
                 NetSpec {
                     name: "N_H".into(),
@@ -1507,6 +1445,7 @@ mod tests {
                     clearance_mm: 0.18,
                     vias_per_transition: 1,
                     is_hsi_or_clock: false,
+                    net_class: None,
                     pins: vec![
                         PinTarget {
                             x: 2.0,
@@ -1526,6 +1465,7 @@ mod tests {
                     clearance_mm: 0.18,
                     vias_per_transition: 1,
                     is_hsi_or_clock: false,
+                    net_class: None,
                     pins: vec![
                         PinTarget {
                             x: 6.0,
@@ -1563,6 +1503,8 @@ mod tests {
             locked_vias: vec![],
             keepouts: vec![],
             ref_voids: vec![],
+            class_clearances: vec![],
+            bend_zones: vec![],
             nets: vec![],
             diff_pairs: vec![DiffPairSpec {
                 name: "HS".into(),
@@ -1571,6 +1513,7 @@ mod tests {
                 width_mm: 0.14,
                 gap_mm: 0.14,
                 clearance_mm: 0.15,
+                net_class: None,
                 pos_pins: vec![
                     PinTarget {
                         x: 2.0,
@@ -1627,12 +1570,15 @@ mod tests {
                 layer: "In1.Cu".into(),
                 bounds: [5.0, 4.0, 9.0, 8.0],
             }],
+            class_clearances: vec![],
+            bend_zones: vec![],
             nets: vec![NetSpec {
                 name: "CLK".into(),
                 width_mm: 0.15,
                 clearance_mm: 0.15,
                 vias_per_transition: 1,
                 is_hsi_or_clock: true,
+                net_class: None,
                 pins: vec![
                     PinTarget {
                         x: 2.0,
@@ -1663,5 +1609,138 @@ mod tests {
             detoured,
             "CLK net should detour around the In1.Cu reference void"
         );
+    }
+
+    #[test]
+    fn enforces_class_clearances_between_rf_and_hsi() {
+        let p = Problem {
+            grid_mm: 0.25,
+            outline: [0.0, 0.0, 12.0, 10.0],
+            layers: vec![LayerSpec {
+                name: "F.Cu".into(),
+                cost: 1.0,
+                preferred: None,
+            }],
+            pads: vec![],
+            locked_tracks: vec![SegObs {
+                net: "RF1".into(),
+                layer: "F.Cu".into(),
+                start: [4.0, 5.0],
+                end: [8.0, 5.0],
+                width: 0.4,
+                is_rf_or_hsi: true,
+                net_class: Some("RF".into()),
+            }],
+            locked_vias: vec![],
+            keepouts: vec![],
+            ref_voids: vec![],
+            class_clearances: vec![ClassClearance {
+                class_a: "RF".into(),
+                class_b: "HSI".into(),
+                clearance_mm: 1.2,
+            }],
+            bend_zones: vec![],
+            nets: vec![NetSpec {
+                name: "HSI_CLK".into(),
+                width_mm: 0.2,
+                clearance_mm: 0.18,
+                vias_per_transition: 1,
+                is_hsi_or_clock: true,
+                net_class: Some("HSI".into()),
+                pins: vec![
+                    PinTarget {
+                        x: 2.0,
+                        y: 5.0,
+                        layers: vec!["F.Cu".into()],
+                    },
+                    PinTarget {
+                        x: 10.0,
+                        y: 5.0,
+                        layers: vec!["F.Cu".into()],
+                    },
+                ],
+            }],
+            diff_pairs: vec![],
+            via_size_mm: 0.56,
+            via_drill_mm: 0.254,
+            max_iterations: 6,
+            ground_net: "GND".into(),
+        };
+        let out = route_board(&p);
+        assert_eq!(out.routed_nets, vec!["HSI_CLK"]);
+        let min_y_dist = out
+            .segments
+            .iter()
+            .filter(|s| s.start[0].max(s.end[0]) >= 4.0 && s.start[0].min(s.end[0]) <= 8.0)
+            .map(|s| (s.start[1] - 5.0).abs().min((s.end[1] - 5.0).abs()))
+            .fold(f64::MAX, f64::min);
+        assert!(
+            min_y_dist >= 1.2,
+            "expected HSI_CLK detour >= 1.2 mm from RF1, got {min_y_dist}"
+        );
+    }
+
+    #[test]
+    fn bend_zone_forbids_vias_and_prefers_perpendicular_crossing() {
+        let p = Problem {
+            grid_mm: 0.25,
+            outline: [0.0, 0.0, 12.0, 10.0],
+            layers: two_layer(),
+            pads: vec![],
+            locked_tracks: vec![],
+            locked_vias: vec![],
+            keepouts: vec![],
+            ref_voids: vec![],
+            class_clearances: vec![],
+            bend_zones: vec![BendZone {
+                bounds: [2.0, 4.0, 10.0, 6.0],
+                axis: "H".into(),
+                no_vias: true,
+                parallel_penalty: 50.0,
+            }],
+            nets: vec![NetSpec {
+                name: "FLEX_SIG".into(),
+                width_mm: 0.2,
+                clearance_mm: 0.18,
+                vias_per_transition: 1,
+                is_hsi_or_clock: false,
+                net_class: None,
+                pins: vec![
+                    PinTarget {
+                        x: 6.0,
+                        y: 2.0,
+                        layers: vec!["F.Cu".into()],
+                    },
+                    PinTarget {
+                        x: 6.0,
+                        y: 8.0,
+                        layers: vec!["B.Cu".into()],
+                    },
+                ],
+            }],
+            diff_pairs: vec![],
+            via_size_mm: 0.56,
+            via_drill_mm: 0.254,
+            max_iterations: 6,
+            ground_net: "GND".into(),
+        };
+        let out = route_board(&p);
+        assert_eq!(out.routed_nets, vec!["FLEX_SIG"]);
+        assert!(
+            out.vias
+                .iter()
+                .all(|v| !(v.x >= 2.0 && v.x <= 10.0 && v.y >= 4.0 && v.y <= 6.0)),
+            "no via may land inside bend zone: {:?}",
+            out.vias
+        );
+        // Inside bend zone y in [4, 6], segments should cross cleanly vertically (dx == 0)
+        for s in &out.segments {
+            if s.start[1] >= 4.25 && s.start[1] <= 5.75 && s.end[1] >= 4.25 && s.end[1] <= 5.75 {
+                assert!(
+                    (s.start[0] - s.end[0]).abs() < 1e-6,
+                    "expected perpendicular crossing across H bend axis, got {s:?}"
+                );
+            }
+        }
     }
 }
