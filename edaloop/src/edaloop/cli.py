@@ -86,6 +86,8 @@ def main(argv=None):
     dl = sub.add_parser("docs-lab", help="generate deterministic Net-Class Atlas, Connector ICD, and Mechanical Outline HTML+SVG sheets")
     dl.add_argument("-o", "--output", type=Path, default=None, help="output folder (default: <project>/docs_lab)")
     dl.add_argument("--theme", choices=["light", "dark", "blueprint"], default="light")
+    dl.add_argument("--step-dir", type=Path, action="append", default=[], help="directory of 3D .step/.stp models for orthographic projection")
+    dl.add_argument("--pdf", action="store_true", help="also render multi-page A3 fabrication_pack.pdf via Chrome/WeasyPrint")
     js = sub.add_parser("jobset", help="write (and optionally run) a native KiCad .kicad_jobset file for outputs")
     js.add_argument("-o", "--output", type=Path, default=None, help="output .kicad_jobset path")
     js.add_argument("--variant", default=None, help="optional build variant name")
@@ -176,9 +178,11 @@ def main(argv=None):
                 clock_nets=set(p.section("route").get("hsi_clocks") or ()),
                 power_nets=pwr_nets,
                 heights=p.section("mechanical").get("part_height_mm") or {},
+                step_dirs=args.step_dir,
+                pdf=bool(args.pdf),
             )
             _out(res, True, str)
-            return 0
+            return 1 if args.pdf and not (res.get("pdf_export") or {}).get("ok") else 0
         if args.cmd == "jobset":
             from . import jobset
             p = Project(Path(args.project))

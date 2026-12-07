@@ -37,30 +37,148 @@ _STEP_PT = re.compile(
 
 def step_bbox_mm(step_path: Path) -> tuple[float, float, float] | None:
     """Extract `(dx, dy, dz)` bounding dimensions in mm from an ASCII ISO-10303-21 STEP file."""
+    geom = parse_step_geometry(step_path)
+    if geom is None:
+        return None
+    bx = geom["bbox_mm"]
+    return (round(bx[3] - bx[0], 4), round(bx[4] - bx[1], 4), round(bx[5] - bx[2], 4))
+
+
+_STEP_ENTITY = re.compile(r"#(\d+)\s*=\s*([A-Z0-9_]+)\s*\((.*)\)\s*;", re.DOTALL)
+_STEP_REF = re.compile(r"#(\d+)")
+
+
+def parse_step_geometry(step_path: Path) -> dict | None:
+    """Parse vertices and 3D edges from an ASCII ISO-10303-21 STEP file.
+
+    Supports `CARTESIAN_POINT`, `VERTEX_POINT`, and `EDGE_CURVE` entities, falling back
+    to a 12-edge bounding-box wireframe when only `CARTESIAN_POINT`s are present.
+    """
     p = Path(step_path)
     if not p.exists() or not p.is_file():
         return None
     text = p.read_text(errors="replace")
-    pts = [(float(x), float(y), float(z)) for x, y, z in _STEP_PT.findall(text)]
-    if not pts:
+    # Split statements by semicolon cleanly inside DATA section
+    pts_by_id: dict[str, tuple[float, float, float]] = {}
+    verts_by_id: dict[str, str] = {}
+    edges: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+    edge_curve_stmts: list[str] = []
+
+    for stmt in text.split(";"):
+        stmt_s = stmt.strip()
+        if not stmt_s.startswith("#"):
+            continue
+        m_pt = _STEP_PT.search(stmt_s)
+        if m_pt and "=CARTESIAN_POINT" in stmt_s.replace(" ", ""):
+            eid = stmt_s.split("=", 1)[0].strip().lstrip("#")
+            pts_by_id[eid] = (float(m_pt.group(1)), float(m_pt.group(2)), float(m_pt.group(3)))
+            continue
+        compact = stmt_s.replace(" ", "")
+        if "=VERTEX_POINT(" in compact:
+            eid = stmt_s.split("=", 1)[0].strip().lstrip("#")
+            refs = _STEP_REF.findall(stmt_s.split("=", 1)[1])
+            if refs:
+                verts_by_id[eid] = refs[0]
+        elif "=EDGE_CURVE(" in compact:
+            edge_curve_stmts.append(stmt_s.split("=", 1)[1])
+
+    for body in edge_curve_stmts:
+        refs = _STEP_REF.findall(body)
+        if len(refs) >= 2:
+            p0 = pts_by_id.get(verts_by_id.get(refs[0], refs[0]))
+            p1 = pts_by_id.get(verts_by_id.get(refs[1], refs[1]))
+            if p0 is not None and p1 is not None and p0 != p1:
+                edges.append((p0, p1))
+
+    all_pts = list(pts_by_id.values())
+    if not all_pts:
         return None
-    xs = [q[0] for q in pts]
-    ys = [q[1] for q in pts]
-    zs = [q[2] for q in pts]
-    return (round(max(xs) - min(xs), 4), round(max(ys) - min(ys), 4), round(max(zs) - min(zs), 4))
+    xs = [q[0] for q in all_pts]
+    ys = [q[1] for q in all_pts]
+    zs = [q[2] for q in all_pts]
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    z0, z1 = min(zs), max(zs)
+    mode = "edge_curve"
+    if not edges:
+        mode = "bbox_wireframe"
+        corners = [
+            (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+            (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+        ]
+        pairs = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+        edges = [(corners[a], corners[b]) for a, b in pairs]
+    return {
+        "bbox_mm": (round(x0, 4), round(y0, 4), round(z0, 4), round(x1, 4), round(y1, 4), round(z1, 4)),
+        "vertex_count": len(all_pts),
+        "edges": edges,
+        "mode": mode,
+    }
 
 
-def _resolve_step_height(ref: str, value: str, step_dirs: list[Path] | None) -> float | None:
+def resolve_step_path(ref: str, value: str, step_dirs: list[Path] | None) -> Path | None:
+    """Resolve matching `.step`/`.stp` file for a component reference or value."""
     for d in step_dirs or ():
         dp = Path(d)
         if not dp.exists():
             continue
-        for cand in (dp / f"{ref}.step", dp / f"{ref}.stp", dp / f"{value}.step", dp / f"{value}.stp"):
-            if cand.exists():
-                bb = step_bbox_mm(cand)
-                if bb and bb[2] > 0:
-                    return bb[2]
+        for stem in (ref, value):
+            if not stem:
+                continue
+            for ext in (".step", ".stp", ".STEP", ".STP"):
+                cand = dp / f"{stem}{ext}"
+                if cand.is_file():
+                    return cand
     return None
+
+
+def project_step_orthographic(
+    geom: dict,
+    view: str = "top",
+    *,
+    x_mm: float = 0.0,
+    y_mm: float = 0.0,
+    rot_deg: float = 0.0,
+    back: bool = False,
+    board_t: float = 1.6,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Project 3D STEP edges to 2D board orthographic coordinates (`top`: X/Y, `front`: X/Z, `right`: Y/Z)."""
+    rad = math.radians(float(rot_deg))
+    c, s = math.cos(rad), math.sin(rad)
+
+    def _xform(pt: tuple[float, float, float]) -> tuple[float, float, float]:
+        lx, ly, lz = pt
+        if back:
+            ly = -ly
+            lz = -lz
+        bx = x_mm + lx * c + ly * s
+        by = y_mm - lx * s + ly * c
+        bz = lz if back else (board_t + lz)
+        return bx, by, bz
+
+    projected: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for p0, p1 in geom.get("edges") or ():
+        a = _xform(p0)
+        b = _xform(p1)
+        if view == "top":
+            u0, u1 = (a[0], a[1]), (b[0], b[1])
+        elif view == "front":
+            u0, u1 = (a[0], a[2]), (b[0], b[2])
+        elif view == "right":
+            u0, u1 = (a[1], a[2]), (b[1], b[2])
+        else:
+            raise ValueError(f"unsupported orthographic view {view!r}; expected 'top', 'front', or 'right'")
+        if math.hypot(u1[0] - u0[0], u1[1] - u0[1]) > 1e-5:
+            projected.append((u0, u1))
+    return projected
+
+
+def _resolve_step_height(ref: str, value: str, step_dirs: list[Path] | None) -> float | None:
+    cand = resolve_step_path(ref, value, step_dirs)
+    if cand is None:
+        return None
+    bb = step_bbox_mm(cand)
+    return bb[2] if bb and bb[2] > 0 else None
 
 
 def part_boxes(
