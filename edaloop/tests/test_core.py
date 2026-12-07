@@ -5861,10 +5861,12 @@ def test_em_crosscheck_spread_uses_agreeing_when_outlier_diagnosed(monkeypatch, 
     assert ev.metrics["all_spread_pct"] > 5.0
 
 
-def test_kicad_ipc_courtyard_box_reads_back_courtyard():
+def test_kicad_ipc_courtyard_box_reads_back_courtyard(monkeypatch):
     pytest.importorskip("kipy")
     from kipy.proto.board.board_types_pb2 import BoardLayer
 
+    # kicad_ipc_ops imports `scripts.*` as it does when run as a script, so its folder must be on sys.path
+    monkeypatch.syspath_prepend(str(toolchain.IPC_OPS.parent))
     from edaloop import kicad_ipc_ops as ipc
 
     class Box:
