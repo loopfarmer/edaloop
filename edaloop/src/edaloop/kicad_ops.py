@@ -2347,7 +2347,20 @@ def plane_coverage(src, nets_csv, layer_name, out):
     layer = board.GetLayerID(layer_name)
     ground = pcbnew.SHAPE_POLY_SET()
     pad_antipads = pcbnew.SHAPE_POLY_SET()
-    rf_pad_boxes = [pad.GetBoundingBox() for fp in board.Footprints() for pad in fp.Pads() if pad.GetNetname() in nets]
+    rf_pad_boxes = []
+    same_net_pth = {}
+    for fp in board.Footprints():
+        for pad in fp.Pads():
+            pnet = pad.GetNetname()
+            if pnet not in nets:
+                continue
+            rf_pad_boxes.append(pad.GetBoundingBox())
+            dsz = pad.GetDrillSize()
+            drill_d = max(pcbnew.ToMM(dsz.x), pcbnew.ToMM(dsz.y))
+            if drill_d > 0:
+                pos = pad.GetPosition()
+                clr = max(_local_clearance(pad, fp) or 0.0, 0.25) + 0.05
+                same_net_pth.setdefault(pnet, []).append((pcbnew.ToMM(pos.x), pcbnew.ToMM(pos.y), drill_d / 2.0 + clr))
     for zone in board.Zones():
         if zone.GetNetname() == "GND" and zone.IsOnLayer(layer) and not zone.GetIsRuleArea():
             ground.Append(zone.GetFilledPolysList(layer))
@@ -2361,6 +2374,8 @@ def plane_coverage(src, nets_csv, layer_name, out):
     for t in board.GetTracks():
         if t.GetClass() != "PCB_TRACK" or t.GetLayer() != pcbnew.F_Cu or t.GetNetname() not in nets:
             continue
+        pnet = t.GetNetname()
+        pth_holes = same_net_pth.get(pnet, ())
         a, b = t.GetStart(), t.GetEnd()
         x1, y1, x2, y2 = (pcbnew.ToMM(v) for v in (a.x, a.y, b.x, b.y))
         length = math.hypot(x2 - x1, y2 - y1)
@@ -2368,12 +2383,19 @@ def plane_coverage(src, nets_csv, layer_name, out):
             continue
         ux, uy = (x2 - x1) / length, (y2 - y1) / length
         width = pcbnew.ToMM(t.GetWidth())
-        row = found.setdefault(t.GetNetname(), {"coverage": 1.0, "at": [round(x1, 3), round(y1, 3)]})
+        row = found.setdefault(pnet, {"coverage": 1.0, "at": [round(x1, 3), round(y1, 3)]})
         steps = max(1, int(length / 0.05))
         for i in range(steps + 1):
             x, y = x1 + ux * length * i / steps, y1 + uy * length * i / steps
-            pts = [pcbnew.VECTOR2I(pcbnew.FromMM(x - uy * (-width / 2 + width * k / 12)), pcbnew.FromMM(y + ux * (-width / 2 + width * k / 12))) for k in range(13)]
-            active = [pt for pt in pts if not pad_antipads.Contains(pt)]
+            active = []
+            for k in range(13):
+                px = x - uy * (-width / 2 + width * k / 12)
+                py = y + ux * (-width / 2 + width * k / 12)
+                if any(math.hypot(px - hx, py - hy) <= hr for hx, hy, hr in pth_holes):
+                    continue
+                pt = pcbnew.VECTOR2I(pcbnew.FromMM(px), pcbnew.FromMM(py))
+                if not pad_antipads.Contains(pt):
+                    active.append(pt)
             if not active:
                 continue
             hit = sum(ground.Contains(pt) for pt in active)

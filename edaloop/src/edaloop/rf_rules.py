@@ -288,10 +288,15 @@ def audit(tracks: list, facts: dict, chains: list, rails: list, parts: dict, ban
                          "A gap is over two pitches between ground connections, and a hole is a fence-line point over one pitch from any", "warning"))
 
     # The plane under the line
+    iso_nets = set(c.get("isolation_nets") or ())
     if coverage:
-        worst = min(v["coverage"] for v in coverage.values())
-        metrics["plane_coverage_min"] = round(worst, 4)
-        for net, row in coverage.items():
+        active_cov = {net: row for net, row in coverage.items() if net not in iso_nets}
+        if iso_nets & set(coverage):
+            metrics["plane_coverage_exempt"] = sorted(iso_nets & set(coverage))
+        if active_cov:
+            worst = min(v["coverage"] for v in active_cov.values())
+            metrics["plane_coverage_min"] = round(worst, 4)
+        for net, row in active_cov.items():
             if row["coverage"] < float(c["coverage_warn"]):
                 severity = "error" if row["coverage"] < float(c["coverage_error"]) else "warning"
                 findings.append((f"rf_layout:plane:{net}", f"{net}: {reference} covers {row['coverage'] * 100:.1f}% of the trace's width near ({row['at'][0]}, {row['at'][1]}). Look for a via's antipad or a split there", severity))

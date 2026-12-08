@@ -313,11 +313,14 @@ class Board:
     def ground_vias(self, nets=("GND",)) -> int:
         return sum(t.kind == "via" and t.net in nets for t in self.tracks)
 
-    def right_angles(self, nets) -> list[str]:
+    def right_angles(self, nets, *, ignore_meanders: bool = False) -> list[str]:
         """Junctions on the named nets where two segments of a net meet at 90 degrees or sharper."""
         found = []
         for name in nets:
             segs = [t for t in self.tracks if t.net == name and t.kind == "segment"]
+            meander_corners: set[tuple[str, tuple[float, float]]] = set()
+            if ignore_meanders:
+                meander_corners = _meander_corners(segs)
             for i, a in enumerate(segs):
                 for b in segs[i + 1:]:
                     if a.layer != b.layer:
@@ -333,8 +336,53 @@ class Board:
                                 continue
                             cos = (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)
                             if cos >= -1e-6:
-                                found.append(f"{name} at ({pa[0]:.2f}, {pa[1]:.2f})")
+                                key = (a.layer, (round(pa[0], 3), round(pa[1], 3)))
+                                if key not in meander_corners:
+                                    found.append(f"{name} at ({pa[0]:.2f}, {pa[1]:.2f})")
         return found
+
+
+def _meander_corners(segs: list[Track], max_bump_mm: float = 2.6) -> set[tuple[str, tuple[float, float]]]:
+    """Identify the 4 corners of rectangular U-turn skew-tuning meanders so length-matching trombones aren't flagged."""
+    corners: set[tuple[str, tuple[float, float]]] = set()
+    by_layer: dict[str, list[Track]] = {}
+    for s in segs:
+        by_layer.setdefault(s.layer, []).append(s)
+    for lyr, lsegs in by_layer.items():
+        pts: dict[tuple[float, float], list[tuple[Track, tuple[float, float]]]] = {}
+        for s in lsegs:
+            p0 = (round(s.start[0], 3), round(s.start[1], 3))
+            p1 = (round(s.end[0], 3), round(s.end[1], 3))
+            if math.dist(p0, p1) < 1e-6:
+                continue
+            pts.setdefault(p0, []).append((s, p1))
+            pts.setdefault(p1, []).append((s, p0))
+        for top in lsegs:
+            c0 = (round(top.start[0], 3), round(top.start[1], 3))
+            c1 = (round(top.end[0], 3), round(top.end[1], 3))
+            w_top = math.dist(c0, c1)
+            if w_top < 1e-4 or w_top > max_bump_mm:
+                continue
+            ut = ((c1[0] - c0[0]) / w_top, (c1[1] - c0[1]) / w_top)
+            for _, b0 in pts.get(c0, ()):
+                if b0 == c1:
+                    continue
+                l0 = math.dist(c0, b0)
+                if l0 < 1e-4 or l0 > max_bump_mm:
+                    continue
+                v0 = ((b0[0] - c0[0]) / l0, (b0[1] - c0[1]) / l0)
+                if abs(ut[0] * v0[0] + ut[1] * v0[1]) > 0.05:
+                    continue
+                for _, b1 in pts.get(c1, ()):
+                    if b1 == c0:
+                        continue
+                    l1 = math.dist(c1, b1)
+                    if abs(l1 - l0) > 0.06:
+                        continue
+                    v1 = ((b1[0] - c1[0]) / l1, (b1[1] - c1[1]) / l1)
+                    if v0[0] * v1[0] + v0[1] * v1[1] > 0.99:
+                        corners.update(((lyr, c0), (lyr, c1), (lyr, b0), (lyr, b1)))
+    return corners
 
 
 class BoardEditor:

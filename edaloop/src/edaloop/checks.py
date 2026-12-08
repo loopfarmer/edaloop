@@ -997,27 +997,44 @@ def rules(p: Project) -> Outcome:
     """Fabricator limits and RF routing rules from the rule pack, applied to the actual copper."""
     pack, std = _rule_profile(p)
     cap, eng = std["published_capabilities"], std["engineering_defaults"]
+    rules_cfg = p.section("rules")
+    hdi_cfg = p.section("hdi")
     board = Board(p.board)
     segs = [t for t in board.tracks if t.kind != "via"]
     vias = [t for t in board.tracks if t.kind == "via"]
+    hdi_mode = bool(rules_cfg.get("hdi")) or bool(hdi_cfg) or any(v.via_type in ("micro", "blind") for v in vias)
+    hdi_caps = cap.get("hdi") or {}
     findings = []
     min_width = min((t.width for t in segs), default=None)
-    if min_width is not None and min_width < eng["min_trace_mm"] - 1e-6:
-        findings.append(Finding("rules:min_trace", f"narrowest track {min_width} mm is under {eng['min_trace_mm']} mm"))
+    min_trace_limit = (
+        float(rules_cfg["min_trace_mm"]) if "min_trace_mm" in rules_cfg
+        else (float(hdi_caps.get("min_trace_mm", 0.0762)) if hdi_mode else float(eng["min_trace_mm"]))
+    )
+    if min_width is not None and min_width < min_trace_limit - 1e-6:
+        findings.append(Finding("rules:min_trace", f"narrowest track {min_width} mm is under {min_trace_limit} mm"))
     drills = [v.drill for v in vias]
     if drills:
-        hard = cap["mechanical_drill"]["minimum_in"] * 25.4
-        pref = cap["mechanical_drill"]["preferred_design_mm"]
+        if hdi_mode:
+            hard = float(rules_cfg.get("min_drill_mm", hdi_caps.get("microvia_drill_min_mm", 0.10)))
+            pref = float(rules_cfg.get("preferred_drill_mm", hdi_caps.get("preferred_drill_mm", 0.15)))
+        else:
+            hard = float(rules_cfg.get("min_drill_mm", cap["mechanical_drill"]["minimum_in"] * 25.4))
+            pref = float(rules_cfg.get("preferred_drill_mm", cap["mechanical_drill"]["preferred_design_mm"]))
         if min(drills) < hard - 1e-6:
             findings.append(Finding("rules:min_drill", f"via drill {min(drills)} mm is under the {hard:.3f} mm process limit"))
-        elif min(drills) < pref - 1e-6:
+        elif not hdi_mode and min(drills) < pref - 1e-6:
             n = sum(d < pref - 1e-6 for d in drills)
             findings.append(Finding("rules:preferred_drill",
                                     f"{n} via(s) at {min(drills)} mm drill, under the preferred {pref} mm", "warning"))
         ring = min((v.width - v.drill) / 2 for v in vias)
-        need = cap["annular_ring"]["class_2_min_in"] * 25.4
+        if hdi_mode:
+            need = float(rules_cfg.get("min_annular_mm", hdi_caps.get("microvia_annular_min_mm", 0.05)))
+            ring_cls = "HDI"
+        else:
+            need = float(rules_cfg.get("min_annular_mm", cap["annular_ring"]["class_2_min_in"] * 25.4))
+            ring_cls = "class 2"
         if ring < need - 1e-6:
-            findings.append(Finding("rules:annular_ring", f"annular ring {ring:.3f} mm is under {need:.3f} mm (class 2)"))
+            findings.append(Finding("rules:annular_ring", f"annular ring {ring:.3f} mm is under {need:.3f} mm ({ring_cls})"))
     else:
         ring = None
     if p.section("rf").get("chains"):
@@ -1026,7 +1043,8 @@ def rules(p: Project) -> Outcome:
         rf_nets = _chain_nets(p)
         widest = max((t.width for t in segs if t.net in set(rf_nets)), default=0.0)
         small = f_ghz > 0 and widest < 299.8 / (f_ghz * 4.5 ** 0.5) / 20
-        for where in board.right_angles(rf_nets):
+        ignore_meanders = bool(rules_cfg.get("allow_tuning_meanders", False))
+        for where in board.right_angles(rf_nets, ignore_meanders=ignore_meanders):
             findings.append(Finding("rules:rf_right_angle", f"90 degree or sharper bend on RF: {where}" + (f". The {widest} mm track is under a twentieth of a wavelength at {f_ghz:g} GHz, so this is minor" if small else ""),
                                     "warning" if small else "error"))
     floating = sorted(x["name"] for x in board.all_pads() if not x["net"] and not x["name"].endswith("."))
@@ -1035,8 +1053,11 @@ def rules(p: Project) -> Outcome:
                                 f"{len(floating)} numbered pad(s) on no net, so their pins may be missing from the schematic. "
                                 f"Check them against the datasheet: {', '.join(floating[:12])}{' and more' if len(floating) > 12 else ''}", "warning"))
     metrics = {"pads_on_no_net": floating, "min_track_mm": min_width, "min_drill_mm": min(drills) if drills else None,
-               "min_annular_mm": round(ring, 4) if ring is not None else None, "profile": std["manufacturer"]["name"]}
-    return Outcome({**_files(p, p.board), **_chain_files(p), "rule_profile": _config(p, "rule_profile"), "rf_config": _config(p, "rf_config")}, metrics, findings, {"rule pack": str(pack.name)})
+               "min_annular_mm": round(ring, 4) if ring is not None else None, "profile": std["manufacturer"]["name"],
+               "hdi_profile": hdi_mode}
+    return Outcome({**_files(p, p.board), **_chain_files(p), "rule_profile": _config(p, "rule_profile"),
+                    "rf_config": _config(p, "rf_config"), "hdi_config": _config(p, "hdi_config")},
+                   metrics, findings, {"rule pack": str(pack.name)})
 
 
 # ---------------------------------------------------------------- simulate

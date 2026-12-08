@@ -938,7 +938,19 @@ def plane_coverage(src, nets_csv, layer_name, out):
         where = layer(layer_name)
         parts = []
         cutout_parts = []
-        rf_pad_pts = [Point(*mm(pad.position)) for fp in board.get_footprints() for pad in fp.definition.pads if pad.net and pad.net.name in nets]
+        rf_pad_pts = []
+        same_net_pth = {}
+        for fp in board.get_footprints():
+            for pad in fp.definition.pads:
+                if not pad.net or pad.net.name not in nets:
+                    continue
+                px, py = mm(pad.position)
+                rf_pad_pts.append(Point(px, py))
+                stack = pad.padstack
+                drill_d = max(to_mm(stack.drill.diameter.x), to_mm(stack.drill.diameter.y)) if stack.drill else 0.0
+                if drill_d > 0:
+                    clr = max(_local_clearance(pad, fp) or 0.0, 0.25) + 0.05
+                    same_net_pth.setdefault(pad.net.name, []).append((px, py, drill_d / 2.0 + clr))
         for zone in board.get_zones():
             if zone.is_rule_area():
                 if zone.rule_area_settings.keepout_copper and where in zone.layers:
@@ -968,14 +980,23 @@ def plane_coverage(src, nets_csv, layer_name, out):
         length = math.hypot(x2 - x1, y2 - y1)
         if length == 0:
             continue
+        pnet = t.net.name
+        pth_holes = same_net_pth.get(pnet, ())
         ux, uy = (x2 - x1) / length, (y2 - y1) / length
         width = to_mm(t.width)
-        row = found.setdefault(t.net.name, {"coverage": 1.0, "at": [round(x1, 3), round(y1, 3)]})
+        row = found.setdefault(pnet, {"coverage": 1.0, "at": [round(x1, 3), round(y1, 3)]})
         steps = max(1, int(length / 0.05))
         for i in range(steps + 1):
             x, y = x1 + ux * length * i / steps, y1 + uy * length * i / steps
-            pts = [Point(x - uy * (-width / 2 + width * k / 12), y + ux * (-width / 2 + width * k / 12)) for k in range(13)]
-            active = [pt for pt in pts if pad_antipads is None or not pad_antipads.contains(pt)]
+            active = []
+            for k in range(13):
+                px = x - uy * (-width / 2 + width * k / 12)
+                py = y + ux * (-width / 2 + width * k / 12)
+                if any(math.hypot(px - hx, py - hy) <= hr for hx, hy, hr in pth_holes):
+                    continue
+                pt = Point(px, py)
+                if pad_antipads is None or not pad_antipads.contains(pt):
+                    active.append(pt)
             if not active:
                 continue
             hit = 0 if ground is None else sum(ground.contains(pt) for pt in active)
