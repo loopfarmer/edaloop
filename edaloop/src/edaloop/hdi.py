@@ -502,6 +502,7 @@ def audit_hsi_integrity(
     max_ret_mm = float(c.get("return_via_max_mm", 1.2))
     xtalk_min_run = float(c.get("crosstalk_min_run_mm", 2.0))
     xtalk_override = c.get("crosstalk_ratio")
+    iso_nets = set(c.get("isolation_nets") or ()) | set((route_cfg or {}).get("isolation_nets") or ())
 
     split_crossings = 0
     missing_return_vias = 0
@@ -518,13 +519,13 @@ def audit_hsi_integrity(
 
     # 1. Reference-plane split crossings (tracks or keepouts on reference planes under HSI/clock tracks)
     for t in segs:
-        if t.net not in watched_nets:
+        if t.net not in watched_nets or t.net in iso_nets:
             continue
         ref_layers = refs_map.get(t.layer, [])
         t_line = LineString([t.start, t.end])
         for rl in ref_layers:
             for intr in segs_by_layer.get(rl, []):
-                if intr.net in ground_nets:
+                if intr.net in ground_nets or intr.net == t.net:
                     continue
                 if seg_seg(t.start, t.end, intr.start, intr.end) < ref_margin + t.width / 2.0 + intr.width / 2.0:
                     split_crossings += 1
@@ -546,7 +547,7 @@ def audit_hsi_integrity(
 
     # 2. Layer-transition companion GND return via check
     for v in vias:
-        if v.net not in watched_nets:
+        if v.net not in watched_nets or v.net in iso_nets:
             continue
         # On 4+ layer boards, transitioning layers changes reference plane (or crosses cavity) unless both ends share a single plane.
         v_lyrs = list(v.layers) if len(v.layers) >= 2 else [layers_list[0], layers_list[-1]]
@@ -555,7 +556,7 @@ def audit_hsi_integrity(
         if not needs_ret:
             continue
         nearest = min((math.dist(v.start, g) for g in gnd_vias), default=math.inf)
-        if nearest > max_ret_mm:
+        if nearest > max_ret_mm + 1e-3:
             missing_return_vias += 1
             add_finding(
                 f"hsi:missing_return_via:{v.net}",
@@ -754,6 +755,8 @@ def tune_pair_skew(
     min_gap_mm: float | None = None,
     max_amp_mm: float = 1.5,
     side: int = 1,
+    chamfer: bool = False,
+    chamfer_mm: float | None = None,
 ) -> dict:
     """Replace a straight segment with a trombone meander adding `delta_mm` of routed length."""
     if delta_mm <= 0:
@@ -765,21 +768,28 @@ def tune_pair_skew(
     pitch = width + gap
     ux, uy = (bx - ax) / length, (by - ay) / length
     nx, ny = -uy * (1 if side >= 0 else -1), ux * (1 if side >= 0 else -1)
-    # Try N=1,2,... rectangular U-bumps: each bump adds 2*amp while taking `pitch` along the segment.
+    # Try N=1,2,... U-bumps: each bump adds 2*amp (minus 4*(2-sqrt(2))*c when 45° chamfered).
     margin = max(pitch, 0.2)
     usable = length - 2 * margin
     if usable < pitch:
         raise ValueError(f"segment length {length:.3f} mm too short for trombone pitch {pitch:.3f} mm")
     max_bumps = max(1, int(usable // (2 * pitch)))
     chosen = None
+    step_preview = 0.0
     for bumps in range(1, max_bumps + 1):
-        amp = delta_mm / (2.0 * bumps)
+        step_preview = usable / bumps
+        w_bump = min(pitch, step_preview * 0.5)
+        c = 0.0
+        if chamfer:
+            c_req = float(chamfer_mm) if chamfer_mm is not None else 0.35 * pitch
+            c = min(c_req, 0.4 * w_bump, 0.4 * max(step_preview - w_bump, 1e-4), 0.4 * (delta_mm / (2.0 * bumps)))
+        amp = (delta_mm / bumps + 4.0 * (2.0 - math.sqrt(2.0)) * c) / 2.0
         if amp <= max_amp_mm + 1e-9:
-            chosen = (bumps, amp)
+            chosen = (bumps, amp, c)
             break
     if chosen is None:
         raise ValueError(f"delta_mm={delta_mm:.3f} exceeds max_amp_mm={max_amp_mm:.3f} over usable span {usable:.3f} mm")
-    bumps, amp = chosen
+    bumps, amp, c = chosen
     pts: list[tuple[float, float]] = [(ax, ay)]
     step = usable / bumps
     s = margin
@@ -787,12 +797,24 @@ def tune_pair_skew(
         w_bump = min(pitch, step * 0.5)
         s0 = s + (step - w_bump) / 2.0
         s1 = s0 + w_bump
-        pts.extend([
-            (ax + ux * s0, ay + uy * s0),
-            (ax + ux * s0 + nx * amp, ay + uy * s0 + ny * amp),
-            (ax + ux * s1 + nx * amp, ay + uy * s1 + ny * amp),
-            (ax + ux * s1, ay + uy * s1),
-        ])
+        if chamfer and c > 1e-5:
+            pts.extend([
+                (ax + ux * (s0 - c), ay + uy * (s0 - c)),
+                (ax + ux * s0 + nx * c, ay + uy * s0 + ny * c),
+                (ax + ux * s0 + nx * (amp - c), ay + uy * s0 + ny * (amp - c)),
+                (ax + ux * (s0 + c) + nx * amp, ay + uy * (s0 + c) + ny * amp),
+                (ax + ux * (s1 - c) + nx * amp, ay + uy * (s1 - c) + ny * amp),
+                (ax + ux * s1 + nx * (amp - c), ay + uy * s1 + ny * (amp - c)),
+                (ax + ux * s1 + nx * c, ay + uy * s1 + ny * c),
+                (ax + ux * (s1 + c), ay + uy * (s1 + c)),
+            ])
+        else:
+            pts.extend([
+                (ax + ux * s0, ay + uy * s0),
+                (ax + ux * s0 + nx * amp, ay + uy * s0 + ny * amp),
+                (ax + ux * s1 + nx * amp, ay + uy * s1 + ny * amp),
+                (ax + ux * s1, ay + uy * s1),
+            ])
         s += step
     pts.append((bx, by))
     segs = [
@@ -838,6 +860,7 @@ def tune_pair_skew_corridor(
     max_amp_sweep: tuple[float, ...] = (0.45, 0.75, 1.1, 1.5, 2.2),
     clearance_mm: float = 0.1,
     partner_segments: list[dict] | None = None,
+    chamfer: bool = False,
 ) -> dict:
     """Corridor-aware multi-segment skew tuning: distributes `delta_mm` across eligible segments while checking clearances."""
     if delta_mm <= 1e-6:
@@ -869,7 +892,7 @@ def tune_pair_skew_corridor(
                 continue
             for side in (1, -1):
                 try:
-                    res = tune_pair_skew(seg, cap_add, min_gap_mm=gap, max_amp_mm=amp_lim, side=side)
+                    res = tune_pair_skew(seg, cap_add, min_gap_mm=gap, max_amp_mm=amp_lim, side=side, chamfer=chamfer)
                 except ValueError:
                     continue
                 if _meander_clears(res["segments"], partner, obstacles, clearance_mm):
@@ -888,6 +911,7 @@ def tune_pair_skew_corridor(
                 rest = tune_pair_skew_corridor(
                     out, remaining, obstacles=obstacles, min_gap_mm=min_gap_mm,
                     max_amp_sweep=max_amp_sweep, clearance_mm=clearance_mm, partner_segments=partner,
+                    chamfer=chamfer,
                 )
                 return {
                     "segments": rest["segments"],

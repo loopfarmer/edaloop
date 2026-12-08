@@ -690,6 +690,107 @@ def test_board_editor_and_boardroute_end_to_end(tmp_path):
     assert {t.net for t in b_rt.tracks if t.kind != "via"} >= {"NET_H", "NET_V"}
 
 
+def test_rules_hdi_meanders_rf_isolation_and_hsi_fixes(tmp_path):
+    from edaloop import hdi, rf_rules
+
+    # 1. `rules` evaluates HDI/microvia boards under HDI limits and respects allow_tuning_meanders.
+    pack = tmp_path / "pack"
+    pack.mkdir(parents=True)
+    (pack / "fab.yaml").write_text(
+        "manufacturer: {name: TestFab}\n"
+        "published_capabilities:\n"
+        "  mechanical_drill: {minimum_in: 0.006, preferred_design_mm: 0.254}\n"
+        "  annular_ring: {class_2_min_in: 0.005}\n"
+        "engineering_defaults: {min_trace_mm: 0.1524}\n"
+    )
+    tuned = hdi.tune_pair_skew({"net": "ETH_P", "start": [0.0, 0.0], "end": [12.0, 0.0], "width": 0.15, "layer": "F.Cu"}, delta_mm=1.6)
+    seg_sexprs = "\n".join(
+        f'  (segment (start {s["start"][0]} {s["start"][1]}) (end {s["end"][0]} {s["end"][1]}) (width 0.10) (layer "F.Cu") (net 1))'
+        for s in tuned["segments"]
+    )
+    (tmp_path / "c.yaml").write_text("chains:\n  - {net: ETH_P, entry: U1.1, exit: J1.1}\n  - {net: RF_BEND, entry: U2.1, exit: J2.1}\n")
+    (tmp_path / "b.kicad_pcb").write_text(
+        '(kicad_pcb (net 0 "") (net 1 "ETH_P") (net 2 "GND") (net 3 "RF_BEND")\n'
+        '  (footprint "L:P" (at 0 0) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "ETH_P")))\n'
+        '  (footprint "L:P" (at 12 0) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "ETH_P")))\n'
+        '  (footprint "L:P" (at 0 8) (property "Reference" "U2") (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 3 "RF_BEND")))\n'
+        '  (footprint "L:P" (at 12 20) (property "Reference" "J2") (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 3 "RF_BEND")))\n'
+        f"{seg_sexprs}\n"
+        '  (via (at 6 4) (size 0.24) (drill 0.12) (layers "F.Cu" "In1.Cu") (net 1))\n'
+        ")\n"
+    )
+    # Default Class 2 fails min_trace, min_drill, annular_ring & rectangular meanders, while HDI + allow_tuning_meanders passes cleanly.
+    (tmp_path / "edaloop.yaml").write_text(f"name: t_hdi\nboard: b.kicad_pcb\nrf: {{chains: c.yaml}}\nrules: {{pack: {tmp_path / 'pack'}, profile: fab.yaml}}\n")
+    ev_std = checks.run_check(Project(tmp_path), "rules")
+    std_ids = {f["id"] for f in ev_std.findings}
+    assert {"rules:min_trace", "rules:min_drill", "rules:annular_ring", "rules:rf_right_angle"} <= std_ids
+    (tmp_path / "edaloop.yaml").write_text(
+        f"name: t_hdi\nboard: b.kicad_pcb\nrf: {{chains: c.yaml}}\n"
+        f"rules: {{pack: {tmp_path / 'pack'}, profile: fab.yaml, hdi: true, allow_tuning_meanders: true}}\n"
+    )
+    ev_hdi = checks.run_check(Project(tmp_path), "rules")
+    assert ev_hdi.status == "pass", ev_hdi.findings
+    # Adding a standalone 90-deg corner on RF_BEND must still fail even when allow_tuning_meanders is True.
+    (tmp_path / "b.kicad_pcb").write_text(
+        (tmp_path / "b.kicad_pcb").read_text().rsplit(")", 1)[0]
+        + '  (segment (start 0 8) (end 12 8) (width 0.3) (layer "F.Cu") (net 3))\n'
+        + '  (segment (start 12 8) (end 12 20) (width 0.3) (layer "F.Cu") (net 3))\n)\n'
+    )
+    ev_bend = checks.run_check(Project(tmp_path), "rules")
+    assert any(f["id"] == "rules:rf_right_angle" and "RF_BEND" in f["message"] for f in ev_bend.findings)
+
+    # 2. Chamfered tune_pair_skew achieves exact delta_mm with zero right-angle corners.
+    tuned_ch = hdi.tune_pair_skew({"net": "ETH_P", "start": [0.0, 0.0], "end": [12.0, 0.0], "width": 0.15, "layer": "F.Cu"}, delta_mm=1.6, chamfer=True)
+    assert tuned_ch["added_mm"] == pytest.approx(1.6, abs=1e-3)
+    ch_pcb = tmp_path / "ch.kicad_pcb"
+    ch_segs = "\n".join(
+        f'  (segment (start {s["start"][0]} {s["start"][1]}) (end {s["end"][0]} {s["end"][1]}) (width 0.15) (layer "F.Cu") (net 1))'
+        for s in tuned_ch["segments"]
+    )
+    ch_pcb.write_text(f'(kicad_pcb (net 0 "") (net 1 "ETH_P")\n{ch_segs}\n)\n')
+    assert Board(ch_pcb).right_angles({"ETH_P"}) == []
+
+    # 3. `rf_rules.audit` exempts configured isolation_nets from plane-coverage errors.
+    _, rf_f = rf_rules.audit(
+        Board(tmp_path / "b.kicad_pcb").tracks,
+        {"pads": [], "courtyards": []},
+        [["ETH_P", "U1.1", "J1.1"]],
+        [],
+        {},
+        (1.0, 2.0),
+        "In1.Cu",
+        {"ETH_P": {"coverage": 0.0, "at": [1.0, 0.0]}},
+        4,
+        cfg={"isolation_nets": ["ETH_P"]},
+    )
+    assert not any(fid.startswith("rf_layout:plane:ETH_P") for fid, _, _ in rf_f)
+
+    # 4. `hsi_integrity`: self-net on ref plane is not a split crossing, 1.2004mm return via within tolerance passes, isolation_nets exempt.
+    hsi_pcb = tmp_path / "hsi_self.kicad_pcb"
+    hsi_pcb.write_text(
+        '(kicad_pcb\n'
+        '  (net 0 "") (net 1 "SPI_CLK") (net 2 "GND") (net 3 "PRI_ETH_AP")\n'
+        '  (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035)) (layer "d1" (type "core") (thickness 0.2))\n'
+        '                  (layer "In1.Cu" (type "copper") (thickness 0.015)) (layer "d2" (type "core") (thickness 0.8))\n'
+        '                  (layer "In2.Cu" (type "copper") (thickness 0.015)) (layer "d3" (type "core") (thickness 0.2))\n'
+        '                  (layer "B.Cu" (type "copper") (thickness 0.035))))\n'
+        '  (segment (start 10 2) (end 10 14) (width 0.2) (layer "B.Cu") (net 1))\n'
+        '  (segment (start 4 8) (end 14 8) (width 0.2) (layer "In2.Cu") (net 1))\n'
+        '  (via (at 10 14) (size 0.56) (drill 0.30) (layers "F.Cu" "B.Cu") (net 1))\n'
+        '  (via (at 10 15.2004) (size 0.56) (drill 0.30) (layers "F.Cu" "B.Cu") (net 2))\n'
+        '  (via (at 30 10) (size 0.56) (drill 0.30) (layers "F.Cu" "B.Cu") (net 3))\n'
+        ')\n'
+    )
+    hsi_metrics, hsi_f = hdi.audit_hsi_integrity(
+        Board(hsi_pcb),
+        {"return_via_max_mm": 1.2, "isolation_nets": ["PRI_ETH_AP"]},
+        route_cfg={"reference_layers": ["In2.Cu"], "hsi_clocks": ["SPI_CLK"]},
+        rf_nets={"PRI_ETH_AP"},
+    )
+    assert hsi_metrics["split_crossings"] == 0 and hsi_metrics["missing_return_vias"] == 0, hsi_f
+
+
+
 
 
 
