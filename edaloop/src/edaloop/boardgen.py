@@ -131,13 +131,13 @@ def _unresolved_message(problems: list[dict]) -> str:
 
 NS = uuid.UUID("6f2a6c1e-0b5e-4d0a-9f55-0d3b7d1f7a10")
 
-RULES = {"min_clearance": 0.0, "min_connection": 0.0, "min_copper_edge_clearance": 0.5, "min_hole_clearance": 0.25,
-         "min_hole_to_hole": 0.2, "min_through_hole": 0.2, "min_through_hole_diameter": 0.2, "min_microvia_diameter": 0.2, "min_microvia_drill": 0.1, "min_track_width": 0.1524,
-         "min_via_annular_width": 0.1778, "min_via_diameter": 0.56, "min_silk_clearance": 0.0, "min_text_height": 0.8,
-         "min_text_thickness": 0.08, "max_error": 0.005}
-# Conditions of a generated board rather than faults in it. Each is visible here so that it can be argued with.
+RULES = {"min_clearance": 0.0, "min_connection": 0.0, "min_copper_edge_clearance": 0.5, "min_hole_clearance": 0.2032,
+         "min_hole_to_hole": 0.2, "min_through_hole": 0.1524, "min_through_hole_diameter": 0.1524, "min_microvia_diameter": 0.2, "min_microvia_drill": 0.1, "min_track_width": 0.1524,
+         "min_via_annular_width": 0.1778, "min_via_diameter": 0.6096, "min_silk_clearance": 0.127, "min_text_height": 0.8128,
+         "min_text_thickness": 0.127, "max_error": 0.005}
+# Conditions of a generated board rather than faults in it. Never suppress footprint or silkscreen checks to "ignore".
 SEVERITIES = {"silk_overlap": "warning", "silk_over_copper": "warning", "silk_edge_clearance": "warning",
-              "lib_footprint_issues": "ignore", "lib_footprint_mismatch": "ignore", "starved_thermal": "warning"}
+              "lib_footprint_issues": "warning", "lib_footprint_mismatch": "warning", "starved_thermal": "warning"}
 
 
 class BuildError(ProjectError):
@@ -185,6 +185,19 @@ def stackup_text(bench: dict) -> str:
     return " ".join(out)
 
 
+def _select_paper(bench: dict) -> str:
+    """Choose a standard drawing sheet that frames the board + origin margin + 110x32 mm title block."""
+    layout = bench.get("layout") or {}
+    ox, oy = (float(v) for v in (layout.get("origin_mm") or [0.0, 0.0]))
+    bw, bh = (float(v) for v in (bench.get("outline_mm") or [80.0, 60.0]))
+    for name, pw, ph in (("A4", 297.0, 210.0), ("A3", 420.0, 297.0), ("A2", 594.0, 420.0), ("A1", 841.0, 594.0)):
+        if ox + bw <= pw - 15.0 and oy + bh <= ph - 15.0:
+            # Ensure board bottom-right clears the bottom-right title block ([pw-120, ph-42]..[pw-10, ph-10]) by >= 10 mm.
+            if not (ox + bw > pw - 130.0 and oy + bh > ph - 52.0):
+                return name
+    return "A1"
+
+
 def seed_board(bench: dict) -> str:
     """An empty board with the stackup. pcbnew can't write a stackup, so this one step is text."""
     st = bench["stackup"]
@@ -192,8 +205,9 @@ def seed_board(bench: dict) -> str:
     ids = [(0, "F.Cu"), *[(2 * i + 2, f"In{i}.Cu") for i in range(1, n - 1)], (2, "B.Cu")]
     copper = " ".join(f'({i} "{nm}" {"power" if nm.startswith("In") else "signal"})' for i, nm in ids)
     thick = sum(st["copper_um"]) / 1000 + sum(st["dielectric_mm"]) + 0.02
+    paper = _select_paper(bench)
     return (f'(kicad_pcb (version 20260206) (generator "edaloop") (generator_version "10.0") '
-            f'(general (thickness {thick:g}) (legacy_teardrops no)) (paper "A4") (layers {copper} '
+            f'(general (thickness {thick:g}) (legacy_teardrops no)) (paper "{paper}") (layers {copper} '
             '(9 "F.Adhes" user "F.Adhesive") (11 "B.Adhes" user "B.Adhesive") (13 "F.Paste" user) (15 "B.Paste" user) '
             '(5 "F.SilkS" user "F.Silkscreen") (7 "B.SilkS" user "B.Silkscreen") (1 "F.Mask" user) (3 "B.Mask" user) '
             '(17 "Dwgs.User" user "User.Drawings") (19 "Cmts.User" user "User.Comments") (21 "Eco1.User" user "User.Eco1") '
@@ -234,6 +248,12 @@ def project_file(bench: dict, name: str) -> dict:
             rules["min_via_diameter"] = float(hdi_cfg["min_via_diameter_mm"])
         if hdi_cfg.get("min_via_drill_mm") is not None:
             rules["min_via_drill"] = float(hdi_cfg["min_via_drill_mm"])
+        if hdi_cfg.get("min_via_annular_mm") is not None:
+            rules["min_via_annular_width"] = float(hdi_cfg["min_via_annular_mm"])
+        elif hdi_cfg.get("min_via_diameter_mm") is not None and hdi_cfg.get("min_via_drill_mm") is not None:
+            rules["min_via_annular_width"] = max(0.05, round((float(hdi_cfg["min_via_diameter_mm"]) - float(hdi_cfg["min_via_drill_mm"])) / 2.0, 4))
+        if hdi_cfg.get("min_hole_clearance_mm") is not None:
+            rules["min_hole_clearance"] = float(hdi_cfg["min_hole_clearance_mm"])
     default = {"name": "Default", "clearance": clearance, "track_width": 0.2, "via_diameter": 0.61, "via_drill": 0.254,
                "microvia_diameter": 0.3, "microvia_drill": 0.1, "diff_pair_gap": 0.25, "diff_pair_via_gap": 0.25,
                "diff_pair_width": 0.2, "line_style": 0, "wire_width": 6, "bus_width": 12, "priority": 2147483647,

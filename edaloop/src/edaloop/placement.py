@@ -19,6 +19,7 @@ search) before a router spends an hour finding out. Four readings:
 """
 from __future__ import annotations
 
+import fnmatch
 import heapq
 import math
 import re
@@ -497,7 +498,9 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
     hsi_pairs = cfg.get("hsi_pairs") or []
     power_rails = cfg.get("power_rails") or []
     part_watts = cfg.get("part_watts") or {}
-    if not (hsi_pairs or power_rails or part_watts):
+    proximity = cfg.get("proximity") or []
+    moats = cfg.get("moats") or []
+    if not (hsi_pairs or power_rails or part_watts or proximity or moats):
         return {}, [], 0.0
 
     findings: list[tuple] = []
@@ -577,8 +580,49 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
                         "warning",
                     ))
 
+    # Parts that must sit close: a PHY and its magnetics, say. The gap is between their nearest pads on a shared net
+    # (the MDI pairs), or their nearest pads at all when they share none.
+    proximity_excess = 0.0
+    for row in proximity:
+        ra, rb, max_mm = str(row["a"]), str(row["b"]), float(row["max_mm"])
+        pa, pb = by_ref.get(ra, []), by_ref.get(rb, [])
+        if not pa or not pb:
+            continue
+        shared = {p.net for p in pa if p.net and p.net not in ground} & {q.net for q in pb}
+        pairs = [(p, q) for p in pa for q in pb if not shared or (p.net in shared and q.net == p.net)]
+        d = min(math.dist((p.x, p.y), (q.x, q.y)) for p, q in pairs)
+        if d > max_mm:
+            proximity_excess += d - max_mm
+            findings.append((f"placement:proximity:{ra}:{rb}",
+                             f"{row.get('name') or ra + ' to ' + rb}: {ra} and {rb} are {d:.1f} mm apart (limit {max_mm:g} mm)", "warning"))
+
+    # Isolation moats: a cable-side net's pad outside the moat, or another net's pad inside it, crosses the barrier,
+    # unless the part is one that bridges it by design.
+    moat_crossings = 0
+    for m in moats:
+        x0, y0, x1, y1 = (float(v) for v in m["rect"])
+        rx0, rx1, ry0, ry1 = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+        side_a = [str(x) for x in m.get("side_a") or ()]
+        allowed = [str(x) for x in m.get("allowed_refs") or ()]
+        name = str(m.get("name") or "moat")
+        bad: dict[str, set[str]] = {}
+        for ref, pads in by_ref.items():
+            if any(re.search(a, ref) for a in allowed):
+                continue
+            for p in pads:
+                inside = rx0 <= p.x <= rx1 and ry0 <= p.y <= ry1
+                cable = bool(side_a) and any(p.net == pat or fnmatch.fnmatchcase(p.net or "", pat) for pat in side_a)
+                if (inside and not cable) or (cable and not inside):
+                    bad.setdefault(ref, set()).add(p.net or "(no net)")
+        for ref, nets in sorted(bad.items()):
+            moat_crossings += len(nets)
+            findings.append((f"placement:moat:{name}:{ref}",
+                             f"{ref} puts {', '.join(sorted(nets)[:4])} across the {name} isolation moat", "error"))
+
     extra_cost = (
-        float(weights.get("hsi_length_mm", 0.5)) * hsi_len_total
+        float(weights.get("proximity_mm", 2.0)) * proximity_excess
+        + float(weights.get("moat_crossing", 25.0)) * moat_crossings
+        + float(weights.get("hsi_length_mm", 0.5)) * hsi_len_total
         + float(weights.get("hsi_skew_mm", 3.0)) * hsi_skew_excess
         + float(weights.get("power_ir_mm_a", 1.0)) * power_ir_mm_a
         + float(weights.get("thermal_crowding", 2.0)) * thermal_crowding
@@ -590,6 +634,8 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
         "power_ir_mm_a": round(power_ir_mm_a, 2),
         "decoupling_excess_mm": round(decoupling_excess, 2),
         "thermal_crowding": round(thermal_crowding, 3),
+        "proximity_excess_mm": round(proximity_excess, 2),
+        "moat_crossings": moat_crossings,
     }
     return extra_metrics, findings, extra_cost
 

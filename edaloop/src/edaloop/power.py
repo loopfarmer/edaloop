@@ -44,6 +44,57 @@ def ipc2221_min_width_mm(current_a: float, rise_c: float, thickness_um: float, o
     return area_mil2 / (thickness_um / 25.4) * 0.0254
 
 
+def ipc2152_area_mil2(current_a: float, rise_c: float) -> float:
+    """Cross-section (square mils) for `current_a` at `rise_c`, from a curve fit to IPC-2152's baseline chart.
+
+    ESTIMATE: A = (117.555 dT^-0.913 + 1.15) I^(0.84 dT^-0.018 + 1.159), the fit common track calculators use for the
+    baseline (internal, no plane) chart. It has not been compared against the standard's chart here. IPC-2152 doesn't
+    split inner and outer layers the way IPC-2221 does; its baseline is the conservative case for both.
+    """
+    if current_a <= 0:
+        return 0.0
+    dt = max(float(rise_c), 0.1)
+    return (117.555 * dt ** -0.913 + 1.15) * current_a ** (0.84 * dt ** -0.018 + 1.159)
+
+
+def ipc2152_min_width_mm(current_a: float, rise_c: float, thickness_um: float) -> float:
+    """The narrowest track (mm) that stays within `rise_c` by the IPC-2152 baseline fit (an ESTIMATE, see above)."""
+    if current_a <= 0:
+        return 0.0
+    return ipc2152_area_mil2(current_a, rise_c) / (thickness_um / 25.4) * 0.0254
+
+
+def ipc2152_rise_c(current_a: float, width_mm: float, thickness_um: float) -> float:
+    """Temperature rise by the IPC-2152 baseline fit, solved for dT by bisection (the fit isn't invertible in closed form)."""
+    if current_a <= 0:
+        return 0.0
+    area = (width_mm / 0.0254) * (thickness_um / 25.4)
+    lo, hi = 0.01, 500.0
+    if ipc2152_area_mil2(current_a, hi) > area:
+        return hi
+    for _ in range(80):
+        mid = math.sqrt(lo * hi)
+        if ipc2152_area_mil2(current_a, mid) > area:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def track_min_width_mm(current_a: float, rise_c: float, thickness_um: float, outer: bool, method: str = "ipc2221") -> float:
+    """Minimum track width by the named method: `ipc2221` (default, conservative on inner layers) or `ipc2152`."""
+    if method == "ipc2152":
+        return ipc2152_min_width_mm(current_a, rise_c, thickness_um)
+    return ipc2221_min_width_mm(current_a, rise_c, thickness_um, outer)
+
+
+def track_rise_c(current_a: float, width_mm: float, thickness_um: float, outer: bool, method: str = "ipc2221") -> float:
+    """Temperature rise of a track by the named method: `ipc2221` (default) or `ipc2152`."""
+    if method == "ipc2152":
+        return ipc2152_rise_c(current_a, width_mm, thickness_um)
+    return ipc2221_rise_c(current_a, width_mm, thickness_um, outer)
+
+
 def ir_drop_min_width_mm(current_a: float, length_mm: float, max_drop_mv: float, thickness_um: float) -> float:
     """Minimum trace width (mm) so resistance rho * L / (W * t) drops at most `max_drop_mv` at `current_a`."""
     if current_a <= 0 or length_mm <= 0 or max_drop_mv <= 0 or thickness_um <= 0:
@@ -84,10 +135,11 @@ def recommended_rail_width_mm(
     est_length_mm: float | None = None,
     current_margin: float = DEFAULT_CURRENT_MARGIN,
     min_width_mm: float = 0.3,
+    method: str = "ipc2221",
 ) -> float:
-    """Recommended trace width (mm) combining thermal (IPC-2221) and IR-drop margins at `current_a * current_margin`."""
+    """Recommended trace width (mm) combining thermal (IPC-2221, or the IPC-2152 fit) and IR-drop margins at `current_a * current_margin`."""
     design_a = max(0.0, float(current_a)) * max(1.0, float(current_margin))
-    w_therm = ipc2221_min_width_mm(design_a, float(max_rise_c), float(thickness_um), outer=outer)
+    w_therm = track_min_width_mm(design_a, float(max_rise_c), float(thickness_um), outer, method)
     w_ir = 0.0
     if max_drop_mv is not None and est_length_mm is not None and float(max_drop_mv) > 0 and float(est_length_mm) > 0:
         w_ir = ir_drop_min_width_mm(design_a, float(est_length_mm), float(max_drop_mv), float(thickness_um))
@@ -149,7 +201,8 @@ def pad_layers(all_pads: list[dict], copper_layers: list[str]) -> dict[str, tupl
 
 
 def solve_rail(net: str, tracks: list, pads: dict, source: str, loads: dict, *, thickness_um: dict,
-               board_height_mm: float, outer_layers=("F.Cu", "B.Cu"), pad_layer_map: dict | None = None) -> RailResult:
+               board_height_mm: float, outer_layers=("F.Cu", "B.Cu"), pad_layer_map: dict | None = None,
+               method: str = "ipc2221") -> RailResult:
     """Solve one rail. pads: "REF.PIN" -> (x, y, half_w, half_h). loads: "REF.PIN" -> amps."""
     nodes: list[tuple] = []
 
@@ -286,7 +339,7 @@ def solve_rail(net: str, tracks: list, pads: dict, source: str, loads: dict, *, 
             continue
         current = abs(v(a) - v(b)) / r
         t_um = thickness_um.get(seg.layer, 35.0)
-        rise = ipc2221_rise_c(current, seg.width, t_um, seg.layer in outer_layers)
+        rise = track_rise_c(current, seg.width, t_um, seg.layer in outer_layers, method)
         if rise > worst_rise:
             worst_rise = rise
             worst_seg = {"layer": seg.layer, "width_mm": seg.width, "current_a": round(current, 3),

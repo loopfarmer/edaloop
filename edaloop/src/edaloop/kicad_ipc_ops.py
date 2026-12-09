@@ -550,8 +550,8 @@ def place_silk(src, dst):
     line. The chosen places are then written into the file, not sent back through UpdateItems, which on the 10.99
     nightly (c508d01f46) saves a turned footprint's texts at the wrong angle (KiCad #26164). KiCad then reads the file back, and any
     reference that isn't where it was put fails the op."""
-    margin, clear = from_mm(0.35), from_mm(0.12)
-    size, thickness = 0.8, 0.12
+    margin, clear = from_mm(0.35), from_mm(0.15)
+    size, thickness = 0.85, 0.13
     with board_at(src) as board:
         ex1, ey1, ex2, ey2 = (from_mm(v) for v in edge_box(board))
         fps = sorted(board.get_footprints(), key=lambda f: f.reference_field.text.value)
@@ -659,6 +659,11 @@ def build_board(seed, spec_path, dst):
         fps[ref] = fp
     assigned, unlisted = placer._pad_nets(fps, spec)
     placed, squared, (left, right, top, bottom), (w, h) = placer.solve_placement(fps, spec)
+    ox, oy = (float(v) for v in (layout.get("origin_mm") or [0.0, 0.0]))
+    if ox or oy:
+        for f in fps.values():
+            pos = f.GetPosition()
+            f.SetPosition(fpmodel.VECTOR2I(pos.x + fpmodel.FromMM(ox), pos.y + fpmodel.FromMM(oy)))
     seed_text = open(seed).read().rstrip()
     if not seed_text.endswith(")"):
         raise SystemExit("%s doesn't end as a board does" % seed)
@@ -673,9 +678,9 @@ def build_board(seed, spec_path, dst):
             on_sheet["file"] if on_sheet else os.path.basename(dst).replace(".kicad_pcb", ".kicad_sch"),
             str(part.get("mpn", "")), bool(part.get("dnp"))))
     inset = 0.6
-    pours = [fpmodel.pour_text("GND", layer, inset, inset, w - inset, h - inset, layout.get("pour_clearance_mm", 0.3), str(uuid.uuid4()))
+    pours = [fpmodel.pour_text("GND", layer, ox + inset, oy + inset, ox + w - inset, oy + h - inset, layout.get("pour_clearance_mm", 0.3), str(uuid.uuid4()))
              for layer in order]
-    body = "\n".join(parts + [fpmodel.outline_text(w, h, str(uuid.uuid4()))] + pours)
+    body = "\n".join(parts + [fpmodel.outline_text(w, h, str(uuid.uuid4()), x0=ox, y0=oy)] + pours)
     with open(dst, "w") as f:
         f.write(seed_text[:-1].rstrip() + "\n" + body + "\n)\n")
     with board_at(dst) as board:
@@ -709,7 +714,8 @@ def build_board(seed, spec_path, dst):
     print(json.dumps({"parts": len(placed), "unlisted_pads": unlisted, "set_square": squared, "folds": spec.get("folds") or [],
                       "packed": bool(spec.get("packed")), "taps_beside": spec.get("taps_beside") or {},
                       "span_mm": [round(left, 2), round(top, 2), round(right, 2), round(bottom, 2)], "outline_mm": [w, h],
-                      "positions": {r: [round(f.x / 1e6, 3), round(f.y / 1e6, 3), f.GetOrientationDegrees()] for r, f in fps.items()}}))
+                      "origin_mm": [ox, oy],
+                      "positions": {r: [round(f.x / 1e6 - ox, 3), round(f.y / 1e6 - oy, 3), f.GetOrientationDegrees()] for r, f in fps.items()}}))
 
 
 CLUSTER_MM = 2.0      # pads closer than this belong to one courtyard box, as in kicad_ops

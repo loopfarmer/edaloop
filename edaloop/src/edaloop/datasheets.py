@@ -43,9 +43,33 @@ class DatasheetSpec:
     r_th_ja_c_per_w: float | None = None
     height_mm: float | None = None
     lifecycle: str = "active"
+    access: str = "public"   # public | registration | nda | held (NDA signed, sheet in hand) | unavailable
     revision: str = ""
     provenance: dict[str, str] = field(default_factory=dict)
     source: str = ""
+
+
+_ACCESS_NORM = {
+    "public": "public", "open": "public", "yes": "public", "available": "public",
+    "registration": "registration", "login": "registration", "account": "registration", "myti": "registration",
+    "nda": "nda", "under nda": "nda", "confidential": "nda", "restricted": "nda", "secure": "nda",
+    "none": "unavailable", "unavailable": "unavailable", "no": "unavailable", "missing": "unavailable",
+    "held": "held", "nda signed": "held", "nda_signed": "held", "nda held": "held", "under nda, signed": "held",
+}
+
+# Parts whose full datasheet a design team found it couldn't read without an NDA. A catalog's or
+# Datasheets.md's own `access` overrides an entry here, either way.
+KNOWN_ACCESS: list[tuple[str, str, str]] = [
+    (r"^AQC1\d\d", "nda", "Marvell AQtion 10GBASE-T PHYs: the full datasheet and register map are released under NDA "
+                          "(found in a carrier board review, Dec 2026)"),
+]
+
+
+def normalize_access(raw: Any) -> str:
+    txt = str(raw or "").strip().lower()
+    if not txt:
+        return ""
+    return _ACCESS_NORM.get(txt, "nda" if "nda" in txt else txt)
 
 
 def _normalize_lifecycle(raw: str | None) -> str:
@@ -115,6 +139,7 @@ def parse_datasheets_md(text: str, source: str = "") -> DatasheetSpec:
         manufacturer=str(meta.get("manufacturer") or ""),
         description=str(meta.get("description") or ""),
         lifecycle=_normalize_lifecycle(meta.get("lifecycle") or meta.get("status")),
+        access=normalize_access(meta.get("access") or meta.get("datasheet_access")) or "public",
         revision=str(meta.get("revision") or meta.get("rev") or ""),
         source=src_uri,
     )
@@ -209,6 +234,7 @@ def load_datasheet_specs(paths_or_dir: Path | list[Path | str] | str) -> dict[st
                     r_th_ja_c_per_w=_float_val(entry.get("r_th_ja_c_per_w")),
                     height_mm=_float_val(entry.get("height_mm")),
                     lifecycle=_normalize_lifecycle(entry.get("lifecycle")),
+                    access=normalize_access(entry.get("access") or entry.get("datasheet_access")) or "public",
                     revision=str(entry.get("revision") or ""),
                     provenance={str(k): str(v) for k, v in (entry.get("provenance") or {}).items()},
                     source=str(entry.get("source") or f.name),
@@ -374,8 +400,15 @@ def audit_part_lifecycle(
     catalog: list[dict[str, Any]] | None = None,
     datasheet_specs: dict[str, DatasheetSpec] | None = None,
     require_released: bool = False,
+    access_cfg: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[tuple[str, str, str]]]:
-    """Verify component lifecycle states (Active / NRND / EOL / Obsolete / Unreleased)."""
+    """Verify component lifecycle states (Active / NRND / EOL / Obsolete / Unreleased) and datasheet access.
+
+    Access is the question a review asked too late about a 10GBASE-T PHY: can this team read the part's full
+    datasheet? `nda` is an error by default (`nda_severity`), `unavailable` a warning, `registration` a warning
+    only when `flag_registration` is set. With `require_datasheet`, a part with no datasheet on record at all
+    (no URL in the board's Datasheet field, the catalog, or a Datasheets.md) is a warning.
+    """
     by_mpn: dict[str, dict[str, Any]] = {}
     for row in catalog or ():
         mpn = str(row.get("mpn") or row.get("MPN") or "").strip()
@@ -411,4 +444,43 @@ def audit_part_lifecycle(
         elif st == "unreleased" and require_released:
             findings.append((f"part_lifecycle:{ref}", f"{ref} ({mpn}) is unreleased/draft", "error"))
 
-    return {"checked": len(parts), "matched": matched, "by_status": counts}, findings
+    ac = dict(access_cfg or {})
+    access_counts = {"public": 0, "registration": 0, "nda": 0, "held": 0, "unavailable": 0, "unknown": 0}
+    by_mpn_refs: dict[str, list[str]] = {}
+    for part in parts:
+        mpn = str(part.get("mpn") or part.get("MPN") or part.get("value") or "").strip()
+        if mpn:
+            by_mpn_refs.setdefault(mpn, []).append(str(part.get("ref") or "?"))
+    no_sheet: list[str] = []
+    for mpn, refs in sorted(by_mpn_refs.items()):
+        row = by_mpn.get(mpn.upper()) or {}
+        spec = (datasheet_specs or {}).get(mpn)
+        access = normalize_access(row.get("access") or row.get("Access") or row.get("datasheet_access")
+                                  or row.get("Datasheet Access"))
+        if not access and spec is not None:
+            access = spec.access
+        why = ""
+        if not access:
+            hit = next(((a, w) for pat, a, w in KNOWN_ACCESS if re.search(pat, mpn, re.I)), None)
+            if hit:
+                access, why = hit
+        access = access or "unknown"
+        access_counts[access if access in access_counts else "unknown"] += 1
+        who = ", ".join(refs)
+        if access == "nda":
+            findings.append((f"part_lifecycle:access:{mpn}",
+                             f"{who} ({mpn}): the full datasheet is under NDA, so nobody without it can check the pinout, "
+                             f"straps or layout rules this board relies on.{' ' + why if why else ''}",
+                             str(ac.get("nda_severity", "error"))))
+        elif access == "unavailable":
+            findings.append((f"part_lifecycle:access:{mpn}", f"{who} ({mpn}): no datasheet can be obtained", "warning"))
+        elif access == "registration" and ac.get("flag_registration"):
+            findings.append((f"part_lifecycle:access:{mpn}", f"{who} ({mpn}): the datasheet needs a vendor login", "warning"))
+        if ac.get("require_datasheet"):
+            url = next((str(p.get("datasheet") or "") for p in parts if str(p.get("mpn") or p.get("value") or "").strip() == mpn), "")
+            has = (url not in ("", "~") or spec is not None or bool(row.get("datasheet") or row.get("Datasheet")))
+            if not has and not re.match(r"^(?:[RCL]\d|TP\d|J\d|H\d|MH\d|FID)", refs[0]):
+                no_sheet.append(mpn)
+                findings.append((f"part_lifecycle:no_datasheet:{mpn}", f"{who} ({mpn}): no datasheet on record", "warning"))
+    return {"checked": len(parts), "matched": matched, "by_status": counts, "by_access": access_counts,
+            "no_datasheet": no_sheet}, findings

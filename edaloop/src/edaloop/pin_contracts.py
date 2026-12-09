@@ -75,6 +75,61 @@ BUILTIN_CONTRACTS: list[tuple[str, dict[str, Any]]] = [
             },
             "no_i2c_pin": True,
             "ilm_requires_resistor": True,
+            # SLVSFC9C Table 5-1 and 6.5: EN/UVLO is pin 1 (RPW), 6.5 V abs max, UVLO rising 1.183/1.20/1.223 V.
+            "dividers": [{"pin": "1", "threshold_v": [1.183, 1.20, 1.223], "abs_max_v": 6.5, "name": "EN/UVLO rising"}],
+        },
+    ),
+    (
+        r"DP83867\w*RGZ",
+        {
+            # SNLS484J Table 5-1 (VQFN-48): VDDA2P5 3/9, VDD1P0 6/24/31/42, VDDIO 19/30/41, VDDA1P8 13/48, RBIAS 12, EP 49.
+            "name": "TI DP83867 Gigabit PHY (RGZ VQFN-48)",
+            "expected_pads": 49,
+            "ep_pad": "49",
+            "roles": {
+                "gnd": ["49"],
+                "supply": ["3", "9", "6", "24", "31", "42", "19", "30", "41"],
+                "must_float": ["13", "48"],
+            },
+            "decoupling": {"per_pin_uf": [1.0, 0.1], "max_mm": 5.0},   # "each pin requires a 1uF and 0.1uF"; 5 mm ASSUMED
+            "pin_resistors": {
+                "12": {"to": "GND", "ohm": 11000, "tol": 0.01, "what": "RBIAS resistor"},
+                "17": {"to": "SUPPLY", "ohm": 2200, "tol": 0.05, "what": "MDIO pull-up", "severity": "warning"},
+            },
+            # Table 7-5 ratios of VDDIO; note 1: RX_CTRL (pin 38) must be mode 3 or 4. 9 kOhm +-25 % internal pull-down.
+            "straps": {"38": {"allowed_modes": [3, 4], "internal_pulldown_ohm": [6750, 11250],
+                              "windows": {1: [0.0, 0.098], 2: [0.140, 0.191], 3: [0.225, 0.284], 4: [0.694, 0.888]}}},
+        },
+    ),
+    (
+        r"TPS7A53\d*RPS",
+        {
+            # SBVS297B pin functions (RPS): IN 1/2, EN 3, NR/SS 4, BIAS 5, GND 6/7/12, PG 8, FB 9, OUT 10/11.
+            "name": "TI TPS7A53 3A LDO (RPS)",
+            "roles": {"in": ["1", "2"], "en": ["3"], "gnd": ["6", "7", "12"], "fb": ["9"], "out": ["10", "11"]},
+            "min_cap_uf": {"pins": ["10", "11"], "uf": 47.0,
+                           "why": "SBVS297B: a 47 uF or larger ceramic on OUT is required for stability"},
+        },
+    ),
+    (
+        r"TLV755\d+P?DBV",
+        {
+            # TLV755P SOT-23-5 (DBV): IN 1, GND 2, EN 3, NC 4, OUT 5.
+            "name": "TI TLV755P 500mA LDO (DBV)",
+            "expected_pads": 5,
+            "roles": {"in": ["1"], "gnd": ["2"], "en": ["3"], "nc": ["4"], "out": ["5"]},
+        },
+    ),
+    (
+        r"TPS3808G01DBV",
+        {
+            # TPS3808 SOT-23-6 (DBV): RESET 1, GND 2, MR 3, CT 4 (may float), SENSE 5, VDD 6. G01: adjustable, 0.405 V.
+            "name": "TI TPS3808G01 Adjustable Supervisor (DBV)",
+            "expected_pads": 6,
+            "roles": {"reset": ["1"], "gnd": ["2"], "mr": ["3"], "float_ok": ["4"], "sense": ["5"], "supply": ["6"]},
+            # ASSUMED +-2 % around the 0.405 V nominal; check the datasheet's VIT limits before relying on the window.
+            "dividers": [{"pin": "5", "threshold_v": [0.397, 0.405, 0.413], "name": "SENSE threshold",
+                          "divider_required": False}],
         },
     ),
     (
@@ -289,6 +344,9 @@ def audit_pin_contracts(
     ibis_paths: list[Path] | dict[str, Path] | None = None,
     pin_maps: dict[str, dict[str, list[str]]] | None = None,
     datasheet_specs: dict[str, datasheets_mod.DatasheetSpec] | None = None,
+    rails: dict | None = None,
+    divider_windows: dict | None = None,
+    extra_dividers: list[dict] | None = None,
 ) -> tuple[dict, list[tuple[str, str, str]]]:
     """Audit components and RF chains against datasheets / user pin contracts.
 
@@ -338,11 +396,12 @@ def audit_pin_contracts(
         roles = spec.get("roles") or {}
 
         exp = spec.get("expected_pads")
-        if exp and len(pins) > 0 and len(pins) != int(exp):
+        numbered = [k for k in pins if k]   # unnumbered pads are paste or mask apertures, not pins
+        if exp and len(numbered) > 0 and len(numbered) != int(exp):
             # Ignore placeholder 2-pad/generic stand-ins only if user explicitly overrode; otherwise flag mismatch.
             findings.append((
                 f"pin_contracts:pad_count:{ref}",
-                f"{ref} ({cname}) has {len(pins)} pad(s), expected {exp} per datasheet package contract",
+                f"{ref} ({cname}) has {len(numbered)} numbered pad(s), expected {exp} per datasheet package contract",
                 "error",
             ))
 
@@ -477,6 +536,29 @@ def audit_pin_contracts(
                         "error",
                     ))
 
+    # 7b. Neighbourhood rules: exposed pad, supply decoupling, required resistors, straps, output caps, dividers.
+    from . import contract_rules
+    pads_by_name = {p["name"]: p for p in board.all_pads()} if board is not None else {}
+    caps_rs = contract_rules.passives(comps)
+    divider_rows: list[dict] = []
+    for ref, cname in sorted(matched.items()):
+        spec = _match_contract(comps[ref]["mpn"], comps[ref]["value"], custom_contracts=merged_custom)[1]
+        findings.extend(contract_rules.check_component(ref, cname, spec, comps, pads_by_name, caps_rs))
+        d_find, d_rows = contract_rules.check_dividers(ref, cname, spec, comps, caps_rs, rails=rails, windows=divider_windows)
+        findings.extend(d_find)
+        divider_rows.extend(d_rows)
+    # Dividers named in edaloop.yaml for parts with no built-in contract (or to add one a contract lacks).
+    for d in extra_dividers or ():
+        ref = str(d.get("ref", ""))
+        if ref not in comps:
+            findings.append((f"pin_contracts:divider:{ref}:missing_part",
+                             f"pin_contracts: dividers names {ref or '(no ref)'}, which isn't on the board", "error"))
+            continue
+        d_find, d_rows = contract_rules.check_dividers(ref, comps[ref]["value"] or ref, {"dividers": [d]}, comps, caps_rs,
+                                                       rails=rails, windows=divider_windows)
+        findings.extend(d_find)
+        divider_rows.extend(d_rows)
+
     for net, refs in sorted(dsa_le_nets.items()):
         if len(refs) > 1:
             findings.append((
@@ -559,6 +641,7 @@ def audit_pin_contracts(
         "contracts_matched": matched,
         "provenance": provenance_used,
         "chains_checked": len(chains or []),
+        "dividers": divider_rows,
         "error_count": sum(1 for _, _, sev in findings if sev == "error"),
     }
     return metrics, findings

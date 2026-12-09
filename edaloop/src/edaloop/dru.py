@@ -52,6 +52,8 @@ class CustomRuleSet:
     version: int = 1
     class_clearances: list[ClassClearanceRule] = field(default_factory=list)
     courtyard_overrides: list[CourtyardOverrideRule] = field(default_factory=list)
+    edge_clearance_mm: float | None = None
+    hole_clearance_mm: float | None = None
     raw_rules: list[dict] = field(default_factory=list)
 
     def to_boardroute_clearances(self) -> list[dict]:
@@ -127,6 +129,10 @@ def parse_dru(source: str | Path) -> CustomRuleSet:
                         min_mm = _parse_mm(str(sub[1]))
                     except ValueError:
                         min_mm = None
+            if ctype == "edge_clearance" and min_mm is not None and not _SINGLE_NETCLASS.search(cond):
+                ruleset.edge_clearance_mm = max(ruleset.edge_clearance_mm or 0.0, min_mm)
+            elif ctype == "hole_clearance" and min_mm is not None and not _SINGLE_NETCLASS.search(cond):
+                ruleset.hole_clearance_mm = max(ruleset.hole_clearance_mm or 0.0, min_mm)
             if ctype in ("clearance", "edge_clearance", "hole_clearance") and min_mm is not None:
                 ma = _NETCLASS_A.search(cond)
                 mb = _NETCLASS_B.search(cond)
@@ -190,6 +196,20 @@ def generate_dru(
                 f'  (severity {cr.severity}))',
                 "",
             ]
+        if rules.edge_clearance_mm is not None:
+            lines += [
+                '(rule "Board_edge_clearance"',
+                f'  (constraint edge_clearance (min {rules.edge_clearance_mm:.4f}mm))',
+                '  (severity error))',
+                "",
+            ]
+        if rules.hole_clearance_mm is not None:
+            lines += [
+                '(rule "Drill_to_metal_clearance"',
+                f'  (constraint hole_clearance (min {rules.hole_clearance_mm:.4f}mm))',
+                '  (severity error))',
+                "",
+            ]
         return "\n".join(lines).rstrip() + "\n"
 
     cfg = dict(rules or {})
@@ -223,11 +243,16 @@ def generate_dru(
             entries.append((name, ca, cb, mm, lyr))
 
     for name, ca, cb, mm, lyr in entries:
-        cond = (
-            f"A.NetClass == '{ca}' && B.NetClass == '{cb}'"
-            if cb != "*"
-            else f"A.NetClass == '{ca}' || B.NetClass == '{ca}'"
-        )
+        if cb != "*":
+            cond = f"A.NetClass == '{ca}' && B.NetClass == '{cb}'"
+            if ca == rf_class or cb == rf_class:
+                cond += (
+                    " && A.NetName != 'GND' && B.NetName != 'GND'"
+                    " && !(A.NetName ~ '^unconnected-') && !(B.NetName ~ '^unconnected-')"
+                    " && !A.intersectsCourtyard('U*') && !B.intersectsCourtyard('U*')"
+                )
+        else:
+            cond = f"A.NetClass == '{ca}' || B.NetClass == '{ca}'"
         lines += [
             f'(rule "{name}"',
             f'  (constraint clearance (min {mm:.3f}mm))',
@@ -259,6 +284,20 @@ def generate_dru(
             f'  (constraint courtyard_clearance (min {mm:.3f}mm))',
             f'  (condition "{cond}")',
             "  (severity warning))",
+            "",
+        ]
+    if cfg.get("edge_clearance_mm") is not None:
+        lines += [
+            '(rule "Board_edge_clearance"',
+            f'  (constraint edge_clearance (min {float(cfg["edge_clearance_mm"]):.4f}mm))',
+            "  (severity error))",
+            "",
+        ]
+    if cfg.get("hole_clearance_mm") is not None:
+        lines += [
+            '(rule "Drill_to_metal_clearance"',
+            f'  (constraint hole_clearance (min {float(cfg["hole_clearance_mm"]):.4f}mm))',
+            "  (severity error))",
             "",
         ]
     return "\n".join(lines).rstrip() + "\n"

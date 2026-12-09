@@ -556,9 +556,9 @@ def _all(node, tag):
     return out
 
 
-def outline_text(w, h, uuid):
-    return ('\t(gr_rect (start 0 0) (end %s %s) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") (uuid "%s"))'
-            % (_mm(w * 1e6), _mm(h * 1e6), uuid))
+def outline_text(w, h, uuid, x0=0.0, y0=0.0):
+    return ('\t(gr_rect (start %s %s) (end %s %s) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") (uuid "%s"))'
+            % (_mm(x0 * 1e6), _mm(y0 * 1e6), _mm((x0 + w) * 1e6), _mm((y0 + h) * 1e6), uuid))
 
 
 def pour_text(net, layer, x1, y1, x2, y2, clearance, uuid):
