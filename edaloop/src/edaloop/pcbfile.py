@@ -393,6 +393,7 @@ class BoardEditor:
         self.text = self.src.read_text()
         self._appends: list[str] = []
         self._lock_targets: set[str] = set()
+        self._removals: set[tuple] = set()
         self.tree = parse_sexpr(self.text)
         self.net_name_to_id: dict[str, int] = {}
         self.id_to_net_name: dict[str, str] = {}
@@ -428,7 +429,7 @@ class BoardEditor:
         import uuid
         for v in vias:
             x, y = float(v["x"]), float(v["y"])
-            sz = float(v.get("size", 0.56))
+            sz = float(v.get("size", 0.6096))
             dr = float(v.get("drill", 0.254))
             lyrs = v.get("layers") or ["F.Cu", "B.Cu"]
             vtype = str(v.get("type", "through"))
@@ -469,6 +470,22 @@ class BoardEditor:
             added += 1
         return added
 
+    @staticmethod
+    def _segment_key(layer: str, net: str, a, b) -> tuple:
+        pa = (round(float(a[0]), 4), round(float(a[1]), 4))
+        pb = (round(float(b[0]), 4), round(float(b[1]), 4))
+        return (str(layer), str(net), *sorted((pa, pb)))
+
+    def remove_segments(self, segments: list[dict]) -> int:
+        """Queue existing `(segment ...)` blocks for removal on `save`, matched by layer, net and end points (to 1e-4 mm).
+
+        Each dict takes `a`/`b` or `start`/`end`, `layer` and `net`. A segment that isn't in the file is ignored.
+        """
+        for s in segments:
+            a, b = s.get("a", s.get("start")), s.get("b", s.get("end"))
+            self._removals.add(self._segment_key(s["layer"], s["net"], a, b))
+        return len(segments)
+
     def lock_nets(self, nets: list[str] | set[str]) -> None:
         """Mark all existing and queued copper on `nets` as locked."""
         self._lock_targets.update(str(n) for n in nets if str(n).strip())
@@ -477,6 +494,27 @@ class BoardEditor:
         """Apply queued locks & additions cleanly in a single atomic file write."""
         out = Path(dst) if dst is not None else self.src
         text = self.text
+        if self._removals:
+            from .scripts.kicad_pcb import spans
+            root, _ = spans(text)
+            cuts: list[tuple[int, int]] = []
+            for ch in root[3]:
+                if ch[0] != "segment":
+                    continue
+                node = parse_sexpr(text[ch[1]:ch[2]])
+                net = str(_val(node, "net", ""))
+                net = self.id_to_net_name.get(net, net)
+                st, en = _child(node, "start"), _child(node, "end")
+                if not (st and en):
+                    continue
+                if self._segment_key(_val(node, "layer", ""), net, st[1:3], en[1:3]) in self._removals:
+                    a = ch[1]
+                    while a > 0 and text[a - 1] in " \t":
+                        a -= 1
+                    b = ch[2] + 1 if ch[2] < len(text) and text[ch[2]] == "\n" else ch[2]
+                    cuts.append((a, b))
+            for a, b in sorted(cuts, reverse=True):
+                text = text[:a] + text[b:]
         if self._lock_targets:
             from .scripts.kicad_pcb import spans
             root, _ = spans(text)

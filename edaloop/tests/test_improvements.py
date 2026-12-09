@@ -703,7 +703,7 @@ def test_rules_hdi_meanders_rf_isolation_and_hsi_fixes(tmp_path):
         "  annular_ring: {class_2_min_in: 0.005}\n"
         "engineering_defaults: {min_trace_mm: 0.1524}\n"
     )
-    tuned = hdi.tune_pair_skew({"net": "ETH_P", "start": [0.0, 0.0], "end": [12.0, 0.0], "width": 0.15, "layer": "F.Cu"}, delta_mm=1.6)
+    tuned = hdi.tune_pair_skew({"net": "ETH_P", "start": [0.0, 0.0], "end": [12.0, 0.0], "width": 0.15, "layer": "F.Cu"}, delta_mm=1.6, chamfer=False)
     seg_sexprs = "\n".join(
         f'  (segment (start {s["start"][0]} {s["start"][1]}) (end {s["end"][0]} {s["end"][1]}) (width 0.10) (layer "F.Cu") (net 1))'
         for s in tuned["segments"]
@@ -788,6 +788,78 @@ def test_rules_hdi_meanders_rf_isolation_and_hsi_fixes(tmp_path):
         rf_nets={"PRI_ETH_AP"},
     )
     assert hsi_metrics["split_crossings"] == 0 and hsi_metrics["missing_return_vias"] == 0, hsi_f
+
+
+def test_kicad_mcp_rules_v2_pack_enforcement_and_45deg_meanders(tmp_path):
+    from edaloop import dru, hdi
+
+    # 1. Default tune_pair_skew (chamfer=True) uses 45-deg trapezoidal ramps with zero right angles even at small delta_mm.
+    for delta in (0.025, 0.20, 1.60):
+        res = hdi.tune_pair_skew(
+            {"net": "LVDS_P", "start": [0.0, 0.0], "end": [12.0, 0.0], "width": 0.12, "layer": "F.Cu"},
+            delta_mm=delta,
+        )
+        assert abs(res["added_mm"] - delta) < 1e-3
+        p_t = tmp_path / f"m_{delta}.kicad_pcb"
+        segs_s = "\n".join(
+            f'  (segment (start {s["start"][0]} {s["start"][1]}) (end {s["end"][0]} {s["end"][1]}) (width 0.12) (layer "F.Cu") (net 1))'
+            for s in res["segments"]
+        )
+        p_t.write_text(f'(kicad_pcb (net 0 "") (net 1 "LVDS_P")\n{segs_s}\n)\n')
+        assert Board(p_t).right_angles({"LVDS_P"}) == []
+
+    # 2. dru.generate_dru & parse_dru round-trip global edge_clearance and hole_clearance.
+    dru_txt = dru.generate_dru({"edge_clearance_mm": 0.50, "hole_clearance_mm": 0.2032})
+    rs = dru.parse_dru(dru_txt)
+    assert rs.edge_clearance_mm == 0.50 and rs.hole_clearance_mm == 0.2032
+
+    # 3. rules v2 catches origin-0 outline, non-VIPPO via-in-pad, suppressed .kicad_pro severities, small silk, bare FPID & dangling 3D models.
+    pack = tmp_path / "rules_pack"
+    (pack / "manufacture").mkdir(parents=True)
+    (pack / "manufacture/summit_standard.yaml").write_text(
+        "manufacturer: {name: Summit}\n"
+        "published_capabilities:\n"
+        "  mechanical_drill: {minimum_in: 0.006, preferred_design_mm: 0.254}\n"
+        "  annular_ring: {class_2_min_in: 0.005, class_3_min_in: 0.007}\n"
+        "engineering_defaults: {min_trace_mm: 0.1524, preferred_board_edge_copper_clearance_mm: 0.254}\n"
+    )
+    for fn in ("pcb_layout_rules.yaml", "drc_rules.yaml", "drawing_sheet_rules.yaml", "footprint_library_rules.yaml", "model_3d_rules.yaml"):
+        (pack / "manufacture" / fn).write_text("schema_version: 1\n")
+
+    proj = tmp_path / "proj"
+    (proj / "Local.pretty").mkdir(parents=True)
+    (proj / "Local.pretty/C0402.kicad_mod").write_text('(footprint "C0402")\n')
+    (proj / "fp-lib-table").write_text('(fp_lib_table (lib (name "Local")(type "KiCad")(uri "${KIPRJMOD}/Local.pretty")))\n')
+    (proj / "b.kicad_pro").write_text(
+        '{"board": {"design_settings": {"rules": {"min_text_height": 0.7}, "rule_severities": {"silk_over_copper": "ignore"}}}}\n'
+    )
+    (proj / "b.kicad_pcb").write_text(
+        '(kicad_pcb (paper "A4") (net 0 "") (net 1 "GND")\n'
+        '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+        '  (footprint "BareFP" (at 10 10)\n'
+        '    (property "Reference" "C1" (at 10 10 0) (layer "F.SilkS") (effects (font (size 0.7 0.7) (thickness 0.08))))\n'
+        '    (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net 1 "GND"))\n'
+        '    (model "${KIPRJMOD}/missing.step"))\n'
+        '  (via (at 10 10) (size 0.56) (drill 0.30) (layers "F.Cu" "B.Cu") (net 1))\n'
+        ')\n'
+    )
+    (proj / "edaloop.yaml").write_text(
+        f"name: b\nboard: b.kicad_pcb\nrules: {{pack: {pack}, ipc_class: 3}}\n"
+    )
+    ev = checks.run_check(Project(proj), "rules")
+    fids = {f["id"] for f in ev.findings}
+    assert {
+        "rules:class3_annular_ring",
+        "rules:via_in_pad",
+        "rules:board_at_origin",
+        "rules:suppressed_drc_severity",
+        "rules:relaxed_project_rule",
+        "rules:bare_fpid",
+        "rules:dangling_3d_model",
+        "rules:silk_text_height",
+        "rules:silk_text_thickness",
+    } <= fids, fids
+
 
 
 

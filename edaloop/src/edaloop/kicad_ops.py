@@ -1908,17 +1908,23 @@ def build_board(seed, spec_path, dst):
             if name:
                 pad.SetNet(nets[name])
     placed, squared, (left, right, top, bottom), (w, h) = solve_placement(fps, spec)
-    _outline(board, 0, 0, w, h)
+    ox, oy = (float(v) for v in (layout.get("origin_mm") or [0.0, 0.0]))
+    if ox or oy:
+        for f in fps.values():
+            pos = f.GetPosition()
+            f.SetPosition(pcbnew.VECTOR2I(pos.x + pcbnew.FromMM(ox), pos.y + pcbnew.FromMM(oy)))
+    _outline(board, ox, oy, ox + w, oy + h)
     inset = 0.6
     ground = nets["GND"]
     for layer in board.GetEnabledLayers().CuStack():
-        _pour(board, ground, layer, inset, inset, w - inset, h - inset, layout.get("pour_clearance_mm", 0.3))
+        _pour(board, ground, layer, ox + inset, oy + inset, ox + w - inset, oy + h - inset, layout.get("pour_clearance_mm", 0.3))
     pcbnew.ZONE_FILLER(board).Fill(board.Zones())
     pcbnew.SaveBoard(dst, board)
     print(json.dumps({"parts": len(placed), "unlisted_pads": unlisted, "set_square": squared, "folds": spec.get("folds") or [], "packed": bool(spec.get("packed")), "taps_beside": spec.get("taps_beside") or {}, "span_mm": [round(left, 2), round(top, 2), round(right, 2), round(bottom, 2)],
-                      "outline_mm": [w, h], "positions": {r: [round(pcbnew.ToMM(f.GetPosition().x), 3),
-                                                              round(pcbnew.ToMM(f.GetPosition().y), 3),
-                                                              f.GetOrientationDegrees()] for r, f in fps.items()}}))
+                      "outline_mm": [w, h], "origin_mm": [ox, oy],
+                      "positions": {r: [round(pcbnew.ToMM(f.GetPosition().x) - ox, 3),
+                                        round(pcbnew.ToMM(f.GetPosition().y) - oy, 3),
+                                        f.GetOrientationDegrees()] for r, f in fps.items()}}))
 
 
 def _local_clearance(pad, fp):
@@ -1995,13 +2001,13 @@ def place_silk(src, dst):
     board = pcbnew.LoadBoard(src)
     edge = board.GetBoardEdgesBoundingBox()
     margin = pcbnew.FromMM(0.35)
-    clear = pcbnew.FromMM(0.12)
+    clear = pcbnew.FromMM(0.15)
     def rect(box):
         return box.GetLeft(), box.GetTop(), box.GetRight(), box.GetBottom()
     obstacles = []
     for fp in board.GetFootprints():
         obstacles += [rect(pad.GetBoundingBox()) for pad in fp.Pads()]
-        obstacles += [rect(g.GetBoundingBox()) for g in fp.GraphicalItems() if g.GetLayer() == pcbnew.F_SilkS and g.GetClass() != "PCB_TEXT"]
+        obstacles += [rect(g.GetBoundingBox()) for g in fp.GraphicalItems() if g.GetLayer() in (pcbnew.F_SilkS, pcbnew.B_SilkS) and g.GetClass() != "PCB_TEXT"]
 
     def hits(box, others):
         x1, y1, x2, y2 = box
@@ -2011,9 +2017,9 @@ def place_silk(src, dst):
         fp.Value().SetVisible(False)
         text = fp.Reference()
         text.SetVisible(True)
-        text.SetTextHeight(pcbnew.FromMM(0.8))
-        text.SetTextWidth(pcbnew.FromMM(0.8))
-        text.SetTextThickness(pcbnew.FromMM(0.12))
+        text.SetTextHeight(pcbnew.FromMM(0.85))
+        text.SetTextWidth(pcbnew.FromMM(0.85))
+        text.SetTextThickness(pcbnew.FromMM(0.13))
         text.SetKeepUpright(True)
         yard = _courtyard(fp, 0).BBox()
         cx, cy = (yard.GetLeft() + yard.GetRight()) // 2, (yard.GetTop() + yard.GetBottom()) // 2

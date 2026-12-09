@@ -112,6 +112,11 @@ def main(argv=None):
     ha = sub.add_parser("hdi-audit", help="audit a .kicad_pcb for HDI vias, diff-pair skew, and zone priority collisions")
     ha.add_argument("board", type=Path)
     ha.add_argument("--config", type=Path, help="optional YAML/JSON HDI configuration")
+    fs = sub.add_parser("fix-slivers", help="find same-net copper slivers and replace doubled-back tracks with perpendicular stubs")
+    fs.add_argument("board", type=Path)
+    fs.add_argument("--out", type=Path, help="write the fixed board here instead of in place")
+    fs.add_argument("--check", action="store_true", help="only report the slivers, with their positions")
+    fs.add_argument("--drc", type=Path, help="KiCad DRC JSON report, so its unlocated slivers point at candidates on their layer")
     args = ap.parse_args(argv)
 
     try:
@@ -246,6 +251,23 @@ def main(argv=None):
                 + "".join(f"\n  {f['severity']}: {f['message']}" for f in d["findings"][:25])
             ))
             return 1 if any(f["severity"] == "error" for f in payload["findings"]) else 0
+        if args.cmd == "fix-slivers":
+            from . import copper_hygiene
+            from .pcbfile import Board
+            if args.check:
+                import json as _json
+                drc = _json.loads(args.drc.read_text()) if args.drc else None
+                metrics, findings = copper_hygiene.audit(Board(args.board), drc_report=drc)
+                payload = {"board": str(args.board), "metrics": metrics,
+                           "findings": [{"id": i, "message": m, "severity": s} for i, m, s in findings]}
+                _out(payload, args.json, lambda d: (f"slivers: {d['metrics']['slivers']}, candidates: {d['metrics']['candidates']}, "
+                     f"unfilled: {d['metrics']['unfilled']}, plain wedges: {d['metrics']['wedges']}")
+                     + "".join(f"\n  {f['message']}" for f in d["findings"][:50]))
+                return 1 if any(s == "error" for _i, _m, s in findings) else 0
+            result = copper_hygiene.fix_board(args.board, args.out)
+            _out(result, args.json, lambda d: f"fixed {d['changed']} wedge(s) -> {d['out']}"
+                 + (f" ({d['slivers_left']} sliver(s) left)" if d.get("slivers_left") else ""))
+            return 0
         if args.cmd == "build":
             from . import boardgen
             result = boardgen.build(args.bench, args.output, args.footprints)

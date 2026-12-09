@@ -685,10 +685,14 @@ def impedance(p: Project) -> Outcome:
 SHORT_NECK_MM = 5.0
 
 
-@check("power", "verify", version=4)
+@check("power", "verify", version=5)
 def power_rails(p: Project) -> Outcome:
-    """Each rail's drop, via ampacity, and heating on its real copper, from stated load currents with headroom margin."""
+    """Each rail's drop, via ampacity, and heating on its real copper, from stated or derived load currents with headroom margin."""
+    from . import pdn_loads
     cfg = p.section("power")
+    method = str(cfg.get("method", "ipc2221")).lower()
+    if method not in ("ipc2221", "ipc2152"):
+        raise ValueError(f"power.method must be ipc2221 or ipc2152, not {method!r}")
     board = Board(p.board)
     thickness = board.copper_thickness_um()
     findings, rows = [], {}
@@ -704,12 +708,29 @@ def power_rails(p: Project) -> Outcome:
         pads = board.net_pads(net)
         # Each pad's real layers: a through-hole pad joins every copper layer, and a top pad doesn't touch the bottom.
         layer_map = power.pad_layers([x for x in board.all_pads() if x["net"] == net], list(thickness))
-        r = power.solve_rail(net, tracks, pads, rail["source"], {k: float(v) for k, v in rail["loads"].items()},
-                             thickness_um=thickness, board_height_mm=board.board_height_mm(), pad_layer_map=layer_map)
+        derived = None
+        if rail.get("loads") in ("auto", None) and (cfg.get("part_currents") or cfg.get("regulators")):
+            loads, unknown, notes = pdn_loads.rail_loads(board, net, cfg, source=str(rail["source"]))
+            derived = {"loads": {k: round(v, 4) for k, v in loads.items()}, "unknown": unknown, "notes": notes}
+            if unknown:
+                findings.append(Finding(f"power:{net}:unknown_load",
+                                        f"{net}: no current is stated for {', '.join(unknown)}, so each is counted as 0 A. "
+                                        "Give it under power.part_currents", "warning"))
+            if not loads:
+                findings.append(Finding(f"power:{net}:no_loads", f"{net}: no part on the rail has a stated current, so nothing was checked"))
+        elif rail.get("loads") in ("auto", None):
+            raise ValueError(f"power rail {net}: loads: auto needs power.part_currents or power.regulators")
+        else:
+            loads = {k: float(v) for k, v in rail["loads"].items()}
+        r = power.solve_rail(net, tracks, pads, rail["source"], loads,
+                             thickness_um=thickness, board_height_mm=board.board_height_mm(), pad_layer_map=layer_map,
+                             method=method)
         rows[net] = {k: getattr(r, k) for k in ("connected", "drops_mv", "worst_drop_mv", "worst_rise_c", "worst_segment",
                                                 "min_width_mm", "total_a", "segments", "vias", "edge_vias",
                                                 "worst_via_a", "worst_via_rise_c", "via_ampacity_ok")}
         rows[net]["current_margin"] = margin
+        if derived is not None:
+            rows[net]["derived_loads"] = derived
         # Joined as KiCad joins it, so the rail is solved on the copper DRC passes, but said: a pad reached only through a
         # via's ring over its edge has no track into it, and the via half in the pad wicks solder.
         for e in r.edge_vias:
@@ -728,22 +749,22 @@ def power_rails(p: Project) -> Outcome:
         if r.worst_rise_c > limit:
             s = r.worst_segment
             outer = s["layer"] in ("F.Cu", "B.Cu")
-            need = power.ipc2221_min_width_mm(s["current_a"], limit, thickness.get(s["layer"], 35.0), outer)
+            need = power.track_min_width_mm(s["current_a"], limit, thickness.get(s["layer"], 35.0), outer, method)
             # IPC-2221 assumes a long track. A short neck between pads sheds its heat into them, as known-good power boards show.
             span = math.dist(s["start"], s["end"])
             findings.append(Finding(f"power:{net}:heating",
                                     f"{net}: {s['width_mm']} mm on {s['layer']} carries {s['current_a']} A, rising "
-                                    f"{r.worst_rise_c} C by IPC-2221 (limit {limit} C). Needs about {need:.2f} mm" + (f". It's only {span:.1f} mm long, so read thermal_field for this one" if span < SHORT_NECK_MM else ""),
+                                    f"{r.worst_rise_c} C by {method.upper()} (limit {limit} C). Needs about {need:.2f} mm" + (f". It's only {span:.1f} mm long, so read thermal_field for this one" if span < SHORT_NECK_MM else ""),
                                     "warning" if span < SHORT_NECK_MM else "error"))
         elif margin > 1.0 and r.worst_segment is not None:
             s = r.worst_segment
             outer = s["layer"] in ("F.Cu", "B.Cu")
             t_um = thickness.get(s["layer"], 35.0)
             margined_a = s["current_a"] * margin
-            margined_rise = power.ipc2221_rise_c(margined_a, s["width_mm"], t_um, outer)
+            margined_rise = power.track_rise_c(margined_a, s["width_mm"], t_um, outer, method)
             rows[net]["margined_rise_c"] = round(margined_rise, 2)
             if margined_rise > limit:
-                need = power.ipc2221_min_width_mm(margined_a, limit, t_um, outer)
+                need = power.track_min_width_mm(margined_a, limit, t_um, outer, method)
                 span = math.dist(s["start"], s["end"])
                 findings.append(Finding(
                     f"power:{net}:undersized_width",
@@ -767,7 +788,8 @@ def power_rails(p: Project) -> Outcome:
             findings.append(Finding(f"power:{net}:drop", f"{net}: {margin:g}x margined drop {margined_drop} mV exceeds {max_drop} mV"))
     worst = max(rows.values(), key=lambda x: x["worst_rise_c"], default=None)
     metrics = {"rails": rows, "worst_rise_c": worst["worst_rise_c"] if worst else None,
-               "worst_drop_mv": max((x["worst_drop_mv"] for x in rows.values()), default=None), "method": "resistor network, IPC-2221"}
+               "worst_drop_mv": max((x["worst_drop_mv"] for x in rows.values()), default=None),
+               "method": f"resistor network, {'IPC-2152 baseline fit (ESTIMATE)' if method == 'ipc2152' else 'IPC-2221'}"}
     return Outcome({**_files(p, p.board), "power_config": _config(p, "power_config")}, metrics, findings)
 
 
@@ -992,9 +1014,144 @@ def _rule_profile(p: Project) -> tuple[Path, dict]:
     return pack, yaml.safe_load(profile.read_text())
 
 
-@check("rules", "verify")
+_PAPER_SIZES_MM = {
+    "A5": (210.0, 148.0),
+    "A4": (297.0, 210.0),
+    "A3": (420.0, 297.0),
+    "A2": (594.0, 420.0),
+    "A1": (841.0, 594.0),
+    "A0": (1189.0, 841.0),
+    "A": (279.4, 215.9),
+    "B": (431.8, 279.4),
+    "C": (558.8, 431.8),
+    "D": (863.6, 558.8),
+}
+_GUARDED_DRC_RULES = (
+    "annular_width",
+    "clearance",
+    "copper_edge_clearance",
+    "courtyards_overlap",
+    "drill_out_of_range",
+    "hole_clearance",
+    "lib_footprint_issues",
+    "lib_footprint_mismatch",
+    "missing_courtyard",
+    "silk_edge_clearance",
+    "silk_over_copper",
+    "silk_overlap",
+    "text_height",
+    "text_thickness",
+    "track_not_centered_on_via",
+    "track_width",
+    "unconnected_items",
+)
+
+
+def _kicad_3d_dirs() -> list[Path]:
+    from . import boardgen
+    dirs: list[Path] = []
+    for env_k in ("KICAD11_3DMODEL_DIR", "KICAD10_3DMODEL_DIR", "KICAD9_3DMODEL_DIR", "KICAD8_3DMODEL_DIR", "KICAD_3DMODEL_DIR"):
+        if os.environ.get(env_k):
+            p = Path(os.environ[env_k]).expanduser()
+            if p.is_dir() and p not in dirs:
+                dirs.append(p)
+    for fp_root in boardgen.standard_libs():
+        cand = Path(fp_root).parent / "3dmodels"
+        if cand.is_dir() and cand not in dirs:
+            dirs.append(cand)
+    for fallback in (Path("/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels"), Path("/opt/homebrew/share/kicad/3dmodels"), Path("/usr/share/kicad/3dmodels")):
+        if fallback.is_dir() and fallback not in dirs:
+            dirs.append(fallback)
+    return dirs
+
+
+def _resolve_model_path(raw: str, prj_dir: Path, model_dirs: list[Path]) -> Path | None:
+    if "${KIPRJMOD}" in raw:
+        p = Path(raw.replace("${KIPRJMOD}", str(prj_dir))).expanduser()
+        return p if p.is_file() else None
+    m = re.match(r"^\$\{([A-Za-z0-9_]+)\}/(.*)$", raw)
+    if m:
+        var, rel = m.group(1), m.group(2)
+        if os.environ.get(var):
+            cand = Path(os.environ[var]).expanduser() / rel
+            if cand.is_file():
+                return cand
+        if "3DMODEL_DIR" in var and var.startswith("KICAD"):
+            for d in model_dirs:
+                cand = d / rel
+                if cand.is_file():
+                    return cand
+        return None
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = prj_dir / p
+    return p if p.is_file() else None
+
+
+def _parse_fp_lib_table(tbl_path: Path) -> dict[str, Path]:
+    from .pcbfile import parse_sexpr
+    if not tbl_path.is_file():
+        return {}
+    prj_dir = tbl_path.parent
+    try:
+        root = parse_sexpr(tbl_path.read_text(errors="replace"))
+    except Exception:  # noqa: BLE001
+        return {}
+    items = root[1:] if isinstance(root, list) and root and root[0] == "fp_lib_table" else (root if isinstance(root, list) else [])
+    out: dict[str, Path] = {}
+    for ch in items:
+        if not (isinstance(ch, list) and ch and ch[0] == "lib"):
+            continue
+        kv = {str(c[0]): str(c[1]) for c in ch[1:] if isinstance(c, list) and len(c) >= 2}
+        nm, uri = kv.get("name", ""), kv.get("uri", "")
+        if not nm or not uri:
+            continue
+        if "${KIPRJMOD}" in uri:
+            out[nm] = Path(uri.replace("${KIPRJMOD}", str(prj_dir))).resolve()
+        elif not uri.startswith("${"):
+            p = Path(uri).expanduser()
+            out[nm] = (p if p.is_absolute() else (prj_dir / p)).resolve()
+    return out
+
+
+def _board_edge_bounds(tree: list) -> tuple[float, float, float, float] | None:
+    pts: list[tuple[float, float]] = []
+    for n in tree:
+        if not (isinstance(n, list) and n and n[0] in ("gr_rect", "gr_line", "gr_poly", "gr_arc")):
+            continue
+        lyr = next((str(c[1]) for c in n[1:] if isinstance(c, list) and len(c) >= 2 and c[0] == "layer"), "")
+        if lyr != "Edge.Cuts":
+            continue
+        for c in n[1:]:
+            if isinstance(c, list) and len(c) >= 3 and c[0] in ("start", "end", "mid", "xy"):
+                pts.append((float(c[1]), float(c[2])))
+            elif isinstance(c, list) and c and c[0] == "pts":
+                for pt in c[1:]:
+                    if isinstance(pt, list) and len(pt) >= 3 and pt[0] == "xy":
+                        pts.append((float(pt[1]), float(pt[2])))
+    if not pts:
+        return None
+    return min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
+
+
+def _paper_dims_mm(tree: list) -> tuple[str, float, float] | None:
+    pnode = next((n for n in tree if isinstance(n, list) and len(n) >= 2 and n[0] == "paper"), None)
+    if not pnode:
+        return None
+    kind = str(pnode[1])
+    portrait = "portrait" in [str(x).lower() for x in pnode[2:]]
+    if kind == "User" and len(pnode) >= 4:
+        return "User", float(pnode[2]), float(pnode[3])
+    if kind in _PAPER_SIZES_MM:
+        w, h = _PAPER_SIZES_MM[kind]
+        return (kind, h, w) if portrait else (kind, w, h)
+    return None
+
+
+@check("rules", "verify", version=2)
 def rules(p: Project) -> Outcome:
-    """Fabricator limits and RF routing rules from the rule pack, applied to the actual copper."""
+    """Fabricator limits, layout/silkscreen/3D/sheet hygiene, and RF routing rules from the rule pack, applied to the board."""
+    from . import boardgen
     pack, std = _rule_profile(p)
     cap, eng = std["published_capabilities"], std["engineering_defaults"]
     rules_cfg = p.section("rules")
@@ -1003,8 +1160,17 @@ def rules(p: Project) -> Outcome:
     segs = [t for t in board.tracks if t.kind != "via"]
     vias = [t for t in board.tracks if t.kind == "via"]
     hdi_mode = bool(rules_cfg.get("hdi")) or bool(hdi_cfg) or any(v.via_type in ("micro", "blind") for v in vias)
+    vippo_mode = hdi_mode or bool(rules_cfg.get("vippo", False))
     hdi_caps = cap.get("hdi") or {}
-    findings = []
+    findings: list[Finding] = []
+
+    has_layout_pack = (pack / "manufacture/pcb_layout_rules.yaml").is_file()
+    has_drc_pack = (pack / "manufacture/drc_rules.yaml").is_file()
+    has_sheet_pack = (pack / "manufacture/drawing_sheet_rules.yaml").is_file()
+    has_fp_pack = (pack / "manufacture/footprint_library_rules.yaml").is_file()
+    has_3d_pack = (pack / "manufacture/model_3d_rules.yaml").is_file()
+
+    # 1. Minimum trace width, drill, and IPC Class 2 / Class 3 annular ring
     min_width = min((t.width for t in segs), default=None)
     min_trace_limit = (
         float(rules_cfg["min_trace_mm"]) if "min_trace_mm" in rules_cfg
@@ -1035,10 +1201,38 @@ def rules(p: Project) -> Outcome:
             ring_cls = "class 2"
         if ring < need - 1e-6:
             findings.append(Finding("rules:annular_ring", f"annular ring {ring:.3f} mm is under {need:.3f} mm ({ring_cls})"))
+        elif not hdi_mode and "class_3_min_in" in (cap.get("annular_ring") or {}):
+            c3_need = float(cap["annular_ring"]["class_3_min_in"]) * 25.4
+            if ring < c3_need - 1e-6:
+                c3_sev = "error" if int(rules_cfg.get("ipc_class", 2)) >= 3 else "warning"
+                findings.append(Finding("rules:class3_annular_ring",
+                                        f"annular ring {ring:.3f} mm is under preferred IPC Class 3 {c3_need:.4f} mm (7 mil)", c3_sev))
     else:
         ring = None
+
+    # 2. Non-VIPPO unfilled via-in-pad prohibition on ordinary SMD component leads
+    via_in_pad_hits: list[str] = []
+    if not vippo_mode and has_layout_pack and vias:
+        smd_pads = [
+            pad for pad in board.all_pads()
+            if ("F.Cu" in pad["layers"]) != ("B.Cu" in pad["layers"])
+            and min(pad["hw"] * 2.0, pad["hh"] * 2.0) < 1.5
+        ]
+        for v in vias:
+            vx, vy = v.start
+            for pad in smd_pads:
+                if abs(vx - pad["x"]) <= pad["hw"] + 1e-4 and abs(vy - pad["y"]) <= pad["hh"] + 1e-4:
+                    via_in_pad_hits.append(f"{pad['name']}@({vx:.2f},{vy:.2f})")
+                    break
+        if via_in_pad_hits:
+            findings.append(Finding(
+                "rules:via_in_pad",
+                f"{len(via_in_pad_hits)} via(s) placed inside non-paddle SMD pad(s) without VIPPO process enabled: "
+                f"{', '.join(via_in_pad_hits[:8])}{' and more' if len(via_in_pad_hits) > 8 else ''}",
+            ))
+
+    # 3. RF right-angle bends
     if p.section("rf").get("chains"):
-        # A bend only matters when the track is wide against a wavelength. Known-good boards bend wide lines at low frequency and work.
         f_ghz = float((p.section("rf").get("impedance") or {}).get("max_freq_ghz", 0) or 0)
         rf_nets = _chain_nets(p)
         widest = max((t.width for t in segs if t.net in set(rf_nets)), default=0.0)
@@ -1047,15 +1241,218 @@ def rules(p: Project) -> Outcome:
         for where in board.right_angles(rf_nets, ignore_meanders=ignore_meanders):
             findings.append(Finding("rules:rf_right_angle", f"90 degree or sharper bend on RF: {where}" + (f". The {widest} mm track is under a twentieth of a wavelength at {f_ghz:g} GHz, so this is minor" if small else ""),
                                     "warning" if small else "error"))
+
+    # 4. Drawing sheet framing, non-zero board origin, and measured edge clearances
+    edge_box = _board_edge_bounds(board.tree)
+    min_copper_edge: float | None = None
+    min_via_edge: float | None = None
+    board_at_origin = False
+    sheet_framed: bool | None = None
+    if edge_box is not None:
+        xmin, ymin, xmax, ymax = edge_box
+        board_at_origin = abs(xmin) < 1e-3 or abs(ymin) < 1e-3
+        if has_sheet_pack and board_at_origin and not bool(rules_cfg.get("allow_origin_zero", False)):
+            findings.append(Finding(
+                "rules:board_at_origin",
+                f"board outline corner sits at ({xmin:.2f}, {ymin:.2f}) mm on the page origin; offset the board onto the drawing sheet",
+            ))
+        pdims = _paper_dims_mm(board.tree)
+        if has_sheet_pack and pdims is not None:
+            pname, pw, ph = pdims
+            in_margins = xmin >= 10.0 - 1e-3 and ymin >= 10.0 - 1e-3 and xmax <= pw - 10.0 + 1e-3 and ymax <= ph - 10.0 + 1e-3
+            hits_title = xmax > pw - 130.0 + 1e-3 and ymax > ph - 52.0 + 1e-3
+            sheet_framed = bool(in_margins and not hits_title)
+            if not sheet_framed and not board_at_origin:
+                why = "overlaps the bottom-right title block" if hits_title else f"violates >= 10 mm sheet margins on {pname} ({pw:g}x{ph:g} mm)"
+                findings.append(Finding("rules:sheet_framing", f"board outline ({xmin:.1f},{ymin:.1f})..({xmax:.1f},{ymax:.1f}) {why}"))
+        if segs:
+            min_copper_edge = round(min(
+                min(px - xmin, xmax - px, py - ymin, ymax - py) - t.width / 2.0
+                for t in segs for (px, py) in (t.start, t.end)
+            ), 4)
+        if vias:
+            min_via_edge = round(min(
+                min(v.start[0] - xmin, xmax - v.start[0], v.start[1] - ymin, ymax - v.start[1]) - v.width / 2.0
+                for v in vias
+            ), 4)
+        edge_floor = float(rules_cfg.get("min_edge_clearance_mm", eng.get("preferred_board_edge_copper_clearance_mm", 0.254)))
+        if min_copper_edge is not None and min_copper_edge < edge_floor - 1e-4:
+            findings.append(Finding("rules:edge_clearance", f"copper track reaches {min_copper_edge:.3f} mm from board edge (min {edge_floor:.3f} mm)"))
+        if min_via_edge is not None and min_via_edge < edge_floor - 1e-4:
+            findings.append(Finding("rules:via_edge_clearance", f"via pad reaches {min_via_edge:.3f} mm from board edge (min {edge_floor:.3f} mm)"))
+
+    # 5. .kicad_pro suppressed DRC severities & relaxed global constraints (`drc_rules.yaml`)
+    if has_drc_pack and p.project_file.is_file():
+        try:
+            pro_data = json.loads(p.project_file.read_text(errors="replace"))
+        except ValueError:
+            pro_data = {}
+        ds = (pro_data.get("board") or {}).get("design_settings") or {}
+        pro_sevs = ds.get("rule_severities") or {}
+        pro_rules = ds.get("rules") or {}
+        ignored = sorted(k for k in _GUARDED_DRC_RULES if pro_sevs.get(k) == "ignore")
+        if ignored:
+            findings.append(Finding(
+                "rules:suppressed_drc_severity",
+                f"{p.project_file.name} suppresses DRC check(s) to 'ignore': {', '.join(ignored)}",
+            ))
+        if has_layout_pack:
+            th_rule = pro_rules.get("min_text_height")
+            if th_rule is not None and float(th_rule) < 0.8128 - 1e-4:
+                findings.append(Finding("rules:relaxed_project_rule",
+                                        f"{p.project_file.name} sets min_text_height={th_rule} mm below 0.8128 mm (32 mil)"))
+            tt_rule = pro_rules.get("min_text_thickness")
+            if tt_rule is not None and float(tt_rule) < 0.127 - 1e-4:
+                findings.append(Finding("rules:relaxed_project_rule",
+                                        f"{p.project_file.name} sets min_text_thickness={tt_rule} mm below 0.127 mm (5 mil)"))
+            sc_rule = pro_rules.get("min_silk_clearance")
+            if sc_rule is not None and float(sc_rule) < 0.127 - 1e-4:
+                findings.append(Finding("rules:relaxed_project_rule",
+                                        f"{p.project_file.name} sets min_silk_clearance={sc_rule} mm below 0.127 mm (5 mil)"))
+
+    # 6. Footprints, FPID library hygiene, 3D model path resolution, and silkscreen text checks
+    fp_tbl_path = p.board.parent / "fp-lib-table"
+    has_fp_table = fp_tbl_path.is_file()
+    fp_libs = _parse_fp_lib_table(fp_tbl_path) if has_fp_table else {}
+    stock_fp_dirs = [Path(d) for d in boardgen.standard_libs()] if has_fp_table else []
+    model_dirs = _kicad_3d_dirs() if (has_3d_pack and has_fp_table) else []
+
+    bare_fpids: list[str] = []
+    unresolved_libs: list[str] = []
+    missing_3d: list[str] = []
+    dangling_3d: list[str] = []
+    hidden_refs: list[str] = []
+    small_silk: list[str] = []
+    thin_silk: list[str] = []
+    visible_values: list[str] = []
+    non90_silk: list[str] = []
+
+    for node in board.tree:
+        if not (isinstance(node, list) and node and node[0] == "footprint"):
+            continue
+        fpid = str(node[1]) if len(node) > 1 else ""
+        ref = "?"
+        models: list[str] = []
+        for ch in node[2:]:
+            if not (isinstance(ch, list) and ch):
+                continue
+            if ch[0] == "property" and len(ch) >= 3:
+                pname, pval = str(ch[1]), str(ch[2])
+                if pname == "Reference":
+                    ref = pval
+                lyr = next((str(x[1]) for x in ch[3:] if isinstance(x, list) and len(x) >= 2 and x[0] == "layer"), "")
+                hidden = any((isinstance(x, list) and x and x[0] == "hide" and (len(x) == 1 or x[1] == "yes")) or x == "hide" for x in ch[3:])
+                eff = next((x for x in ch[3:] if isinstance(x, list) and x and x[0] == "effects"), None)
+                if eff and any((isinstance(x, list) and x and x[0] == "hide" and (len(x) == 1 or x[1] == "yes")) or x == "hide" for x in eff[1:]):
+                    hidden = True
+                if pname == "Reference" and hidden:
+                    hidden_refs.append(pval)
+                if has_layout_pack and "SilkS" in lyr and not hidden and pval.strip():
+                    if pname == "Value":
+                        visible_values.append(ref)
+                    at_p = next((x for x in ch[3:] if isinstance(x, list) and x and x[0] == "at"), None)
+                    if at_p and len(at_p) >= 4 and (round(float(at_p[3])) % 360) not in (0, 90, 180, 270):
+                        non90_silk.append(ref)
+                    fnt = next((x for x in (eff[1:] if eff else ()) if isinstance(x, list) and x and x[0] == "font"), None)
+                    if fnt:
+                        sz = next((x for x in fnt[1:] if isinstance(x, list) and len(x) >= 3 and x[0] == "size"), None)
+                        th = next((x for x in fnt[1:] if isinstance(x, list) and len(x) >= 2 and x[0] == "thickness"), None)
+                        if sz and (float(sz[1]) < 0.8128 - 1e-4 or float(sz[2]) < 0.8128 - 1e-4):
+                            small_silk.append(f"{ref}({min(float(sz[1]), float(sz[2])):.2f}mm)")
+                        if th and float(th[1]) < 0.127 - 1e-4:
+                            thin_silk.append(f"{ref}({float(th[1]):.3f}mm)")
+            elif ch[0] == "model" and len(ch) >= 2:
+                models.append(str(ch[1]))
+
+        if has_fp_pack:
+            if ":" not in fpid:
+                bare_fpids.append(f"{ref}({fpid})")
+            elif has_fp_table:
+                lib_nm, mod_nm = fpid.split(":", 1)
+                in_prj = lib_nm in fp_libs and (fp_libs[lib_nm] / f"{mod_nm}.kicad_mod").is_file()
+                in_stock = any((sd / f"{lib_nm}.pretty" / f"{mod_nm}.kicad_mod").is_file() for sd in stock_fp_dirs)
+                if not (in_prj or in_stock):
+                    unresolved_libs.append(f"{ref}({fpid})")
+
+        if has_3d_pack and has_fp_table:
+            exempt = any(k in fpid for k in ("MountingHole", "TestPoint", "Fiducial")) or bool(
+                re.match(r"^(?:TP|FID|MH|H)\d+$", ref, re.I)
+            )
+            if not exempt:
+                if not models:
+                    missing_3d.append(f"{ref}({fpid})")
+                else:
+                    for mp_raw in models:
+                        if _resolve_model_path(mp_raw, p.board.parent, model_dirs) is None:
+                            dangling_3d.append(f"{ref}->{mp_raw}")
+
+    if has_layout_pack:
+        for node in board.tree:
+            if not (isinstance(node, list) and len(node) >= 2 and node[0] == "gr_text"):
+                continue
+            lyr = next((str(c[1]) for c in node[1:] if isinstance(c, list) and len(c) >= 2 and c[0] == "layer"), "")
+            if "SilkS" not in lyr:
+                continue
+            eff = next((x for x in node[1:] if isinstance(x, list) and x and x[0] == "effects"), None)
+            fnt = next((x for x in (eff[1:] if eff else ()) if isinstance(x, list) and x and x[0] == "font"), None)
+            if fnt:
+                sz = next((x for x in fnt[1:] if isinstance(x, list) and len(x) >= 3 and x[0] == "size"), None)
+                th = next((x for x in fnt[1:] if isinstance(x, list) and len(x) >= 2 and x[0] == "thickness"), None)
+                label = str(node[1])[:24]
+                if sz and (float(sz[1]) < 0.8128 - 1e-4 or float(sz[2]) < 0.8128 - 1e-4):
+                    small_silk.append(f"gr_text:{label}({min(float(sz[1]), float(sz[2])):.2f}mm)")
+                if th and float(th[1]) < 0.127 - 1e-4:
+                    thin_silk.append(f"gr_text:{label}({float(th[1]):.3f}mm)")
+
+    if bare_fpids:
+        findings.append(Finding("rules:bare_fpid", f"{len(bare_fpids)} footprint(s) missing library prefix in FPID: {', '.join(bare_fpids[:8])}"))
+    if unresolved_libs:
+        findings.append(Finding("rules:unresolved_footprint_lib",
+                                f"{len(unresolved_libs)} footprint(s) reference unresolved/synthetic library: {', '.join(unresolved_libs[:8])}"))
+    if missing_3d:
+        findings.append(Finding("rules:missing_3d_model",
+                                f"{len(missing_3d)} non-exempt footprint(s) missing 3D model: {', '.join(missing_3d[:8])}"))
+    if dangling_3d:
+        findings.append(Finding("rules:dangling_3d_model",
+                                f"{len(dangling_3d)} footprint 3D model path(s) do not exist on disk: {', '.join(dangling_3d[:6])}"))
+    if small_silk:
+        findings.append(Finding("rules:silk_text_height",
+                                f"{len(small_silk)} silkscreen label(s) below 0.8128 mm (32 mil): {', '.join(small_silk[:8])}"))
+    if thin_silk:
+        findings.append(Finding("rules:silk_text_thickness",
+                                f"{len(thin_silk)} silkscreen label(s) below 0.127 mm (5 mil) stroke: {', '.join(thin_silk[:8])}"))
+    if visible_values:
+        findings.append(Finding("rules:silk_visible_value",
+                                f"{len(visible_values)} component Value field(s) visible on silkscreen: {', '.join(visible_values[:8])}", "warning"))
+    if non90_silk:
+        findings.append(Finding("rules:silk_rotation",
+                                f"{len(non90_silk)} silkscreen reference(s) rotated off 90-deg increments: {', '.join(non90_silk[:8])}", "warning"))
+
     floating = sorted(x["name"] for x in board.all_pads() if not x["net"] and not x["name"].endswith("."))
     if floating:
         findings.append(Finding("rules:pad_on_no_net",
                                 f"{len(floating)} numbered pad(s) on no net, so their pins may be missing from the schematic. "
                                 f"Check them against the datasheet: {', '.join(floating[:12])}{' and more' if len(floating) > 12 else ''}", "warning"))
-    metrics = {"pads_on_no_net": floating, "min_track_mm": min_width, "min_drill_mm": min(drills) if drills else None,
-               "min_annular_mm": round(ring, 4) if ring is not None else None, "profile": std["manufacturer"]["name"],
-               "hdi_profile": hdi_mode}
-    return Outcome({**_files(p, p.board), **_chain_files(p), "rule_profile": _config(p, "rule_profile"),
+    stackup_confirmed = bool(rules_cfg.get("stackup_confirmed", False))
+    metrics = {
+        "pads_on_no_net": floating,
+        "min_track_mm": min_width,
+        "min_drill_mm": min(drills) if drills else None,
+        "min_annular_mm": round(ring, 4) if ring is not None else None,
+        "min_copper_to_edge_mm": min_copper_edge,
+        "min_via_to_edge_mm": min_via_edge,
+        "via_in_pad_hits": via_in_pad_hits,
+        "board_at_origin": board_at_origin,
+        "sheet_framed": sheet_framed,
+        "hidden_references": sorted(hidden_refs),
+        "missing_3d_models": missing_3d,
+        "dangling_3d_models": dangling_3d,
+        "stackup_confirmed": stackup_confirmed,
+        "profile": std["manufacturer"]["name"],
+        "hdi_profile": hdi_mode,
+    }
+    return Outcome({**_files(p, p.board, p.project_file, fp_tbl_path), **_chain_files(p),
+                    "rule_profile": _config(p, "rule_profile"),
                     "rf_config": _config(p, "rf_config"), "hdi_config": _config(p, "hdi_config")},
                    metrics, findings, {"rule pack": str(pack.name)})
 
@@ -1471,18 +1868,21 @@ def spice_benches(p: Project) -> Outcome:
                    metrics, findings, {}, artifacts)
 
 
-@check("hdi", "verify", needs_board=True, version=2)
+@check("hdi", "verify", needs_board=True, version=3)
 def hdi_audit(p: Project) -> Outcome:
     """Audit HDI microvia/buried-via rules, differential-pair length/skew, and zone priority collisions."""
     from . import hdi
     board = Board(p.board)
-    cfg = p.section("hdi")
+    cfg = dict(p.section("hdi"))
+    pairs_file = p.root / str(cfg["pairs_file"]) if cfg.get("pairs_file") else None
+    if pairs_file is not None:
+        cfg["pairs_file"] = str(pairs_file)
     metrics, raw = hdi.audit(board, cfg)
     findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
-    return Outcome({**_files(p, p.board), "hdi_config": _config(p, "hdi_config")}, metrics, findings)
+    return Outcome({**_files(p, p.board, pairs_file), "hdi_config": _config(p, "hdi_config")}, metrics, findings)
 
 
-@check("hsi_integrity", "verify", needs_board=True, version=1)
+@check("hsi_integrity", "verify", needs_board=True, version=2)
 def hsi_integrity_check(p: Project) -> Outcome:
     """Audit HSI diff pairs and clocks for split-plane crossings, return vias at layer changes, and 3W/5W crosstalk."""
     from . import hdi
@@ -1501,7 +1901,7 @@ def hsi_integrity_check(p: Project) -> Outcome:
     return Outcome(inputs, metrics, findings)
 
 
-@check("pin_contracts", "verify", needs_board=True, version=3)
+@check("pin_contracts", "verify", needs_board=True, version=4)
 def pin_contracts_check(p: Project) -> Outcome:
     """Verify part pin roles (NC, EN/MODE, supervisor SENSE/MR, balun ports), symbol/IBIS/Datasheets.md contracts, KiCad 11 pin maps, and RF chain continuity."""
     from . import datasheets, pin_contracts
@@ -1539,7 +1939,9 @@ def pin_contracts_check(p: Project) -> Outcome:
     metrics, raw = pin_contracts.audit_pin_contracts(
         board=board, chains=chains, parts_meta=parts_meta, custom_contracts=custom,
         sym_paths=sym_paths, ibis_paths=ibis_paths or None, pin_maps=pin_maps or None,
-        datasheet_specs=ds_specs,
+        datasheet_specs=ds_specs, rails=cfg.get("rails") if isinstance(cfg, dict) else None,
+        divider_windows=cfg.get("divider_windows") if isinstance(cfg, dict) else None,
+        extra_dividers=cfg.get("dividers") if isinstance(cfg, dict) else None,
     )
     findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
     ibis_files = list(ibis_paths.values()) if isinstance(ibis_paths, dict) else list(ibis_paths)
@@ -1574,7 +1976,7 @@ def pdn_check(p: Project) -> Outcome:
     return Outcome(inputs, metrics, findings, artifacts=artifacts)
 
 
-@check("part_lifecycle", "verify", needs_board=False, version=1)
+@check("part_lifecycle", "verify", needs_board=False, version=2)
 def part_lifecycle_check(p: Project) -> Outcome:
     """Audit component lifecycle status against `.kicad_dbl`, `Datasheets.md`, or KiCAD-Prism catalog manifests."""
     from . import datasheets
@@ -1595,6 +1997,7 @@ def part_lifecycle_check(p: Project) -> Outcome:
             ref = str(_val(fp, "fp_text", "?"))
             val = ""
             mpn = ""
+            sheet = ""
             for pr in _children(fp, "property"):
                 if len(pr) >= 3:
                     if pr[1] == "Reference":
@@ -1603,7 +2006,9 @@ def part_lifecycle_check(p: Project) -> Outcome:
                         val = str(pr[2])
                     elif pr[1] == "MPN":
                         mpn = str(pr[2])
-            parts_list.append({"ref": ref, "value": val, "mpn": mpn})
+                    elif pr[1] == "Datasheet":
+                        sheet = str(pr[2])
+            parts_list.append({"ref": ref, "value": val, "mpn": mpn, "datasheet": sheet})
 
     catalog: list[dict] = []
     extra_files: list[Path] = []
@@ -1629,6 +2034,7 @@ def part_lifecycle_check(p: Project) -> Outcome:
         catalog=catalog or None,
         datasheet_specs=ds_specs or None,
         require_released=bool(cfg.get("require_released", False)),
+        access_cfg={k: cfg.get(k) for k in ("nda_severity", "flag_registration", "require_datasheet") if k in cfg},
     )
     findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
     inputs = {
@@ -1636,6 +2042,49 @@ def part_lifecycle_check(p: Project) -> Outcome:
         "part_lifecycle_config": _config(p, "part_lifecycle_config"),
     }
     return Outcome(inputs, metrics, findings)
+
+
+@check("copper_hygiene", "verify", needs_board=True, version=1)
+def copper_hygiene_check(p: Project) -> Outcome:
+    """Find same-net copper slivers (acute track wedges) with their position, which KiCad's DRC may report without one."""
+    from . import copper_hygiene
+    drc_path = p.work / "drc.json"
+    drc_report = None
+    if drc_path.exists():
+        try:
+            drc_report = json.loads(drc_path.read_text())
+        except ValueError:
+            drc_report = None
+    metrics, raw = copper_hygiene.audit(Board(p.board), p.section("copper_hygiene"), drc_report=drc_report)
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    return Outcome({**_files(p, p.board, drc_path), "copper_hygiene_config": _config(p, "copper_hygiene_config")}, metrics, findings)
+
+
+@check("net_hygiene", "verify", needs_board=True, version=1)
+def net_hygiene_check(p: Project) -> Outcome:
+    """Find single-pin nets from the board's pads, before KiCad's ERC is reached; pins a contract lets float are named so."""
+    from . import net_hygiene
+    metrics, raw = net_hygiene.audit(Board(p.board), p.section("net_hygiene"))
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    return Outcome({**_files(p, p.board), "net_hygiene_config": _config(p, "net_hygiene_config")}, metrics, findings)
+
+
+@check("retention", "verify", needs_board=True, version=1)
+def retention_check(p: Project) -> Outcome:
+    """Plug-in modules (SOM, mezzanine, M.2) have standoff holes where the maker's drawing puts them, with the right drill and keepout."""
+    from . import retention
+    metrics, raw = retention.audit(Board(p.board), p.section("mechanical"))
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    return Outcome({**_files(p, p.board), "retention_config": _config(p, "retention_config")}, metrics, findings)
+
+
+@check("isolation", "verify", needs_board=True, version=1)
+def isolation_check(p: Project) -> Outcome:
+    """Isolation barriers: the stated copper gap between two groups of nets on every layer, and the moat corridor kept clear."""
+    from . import isolation
+    metrics, raw = isolation.audit(Board(p.board), p.section("isolation"))
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    return Outcome({**_files(p, p.board), "isolation_config": _config(p, "isolation_config")}, metrics, findings)
 
 
 @check("symbolic", "verify", needs_board=False, version=1)
@@ -1793,7 +2242,7 @@ CONFIG_DIGESTS = {
     "em_hops_table": _hop_table_digest,
     "stackup": lambda p: Board(p.board).stackup_digest(),
     "stages": lambda p: _digest(p.section("cascade")),
-    "rule_profile": lambda p: _digest(_rule_profile(p)[1]),
+    "rule_profile": lambda p: _digest([_rule_profile(p)[1], p.section("rules")]),
     "spice_config": _spice_digest,
     "hdi_config": lambda p: _digest(p.section("hdi")),
     "hsi_integrity_config": lambda p: _digest([p.section("hdi"), p.section("route")]),
@@ -1801,6 +2250,10 @@ CONFIG_DIGESTS = {
     "pdn_config": lambda p: _digest(p.section("pdn")),
     "part_lifecycle_config": lambda p: _digest(p.section("part_lifecycle")),
     "symbolic_config": lambda p: _digest(p.section("symbolic")),
+    "copper_hygiene_config": lambda p: _digest(p.section("copper_hygiene")),
+    "net_hygiene_config": lambda p: _digest(p.section("net_hygiene")),
+    "retention_config": lambda p: _digest(p.section("mechanical").get("modules")),
+    "isolation_config": lambda p: _digest(p.section("isolation")),
     "doc_hygiene_config": lambda p: _digest(p.section("doc_hygiene")),
     "dft_config": lambda p: _digest([p.section("dft"), p.section("mechanical")]),
     "rigid_flex_config": lambda p: _digest(p.section("rigid_flex")),

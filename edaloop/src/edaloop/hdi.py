@@ -160,6 +160,15 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
     """Measure routed length, intra-pair skew, via-count balance, and inter-pair group skew."""
     c = dict(cfg or {})
     explicit = list(c.get("diff_pairs") or [])
+    if c.get("pairs_file"):
+        from pathlib import Path as _Path
+
+        import yaml as _yaml
+        pf = _Path(str(c["pairs_file"]))
+        if not pf.exists():
+            raise FileNotFoundError(f"hdi.pairs_file {pf} doesn't exist, so the declared pairs can't be checked")
+        loaded = _yaml.safe_load(pf.read_text()) or []
+        explicit += list(loaded.get("diff_pairs", []) if isinstance(loaded, dict) else loaded)
     auto = bool(c.get("auto_discover", not explicit))
     include_barrel = bool(c.get("include_via_barrel", False))
     default_max_skew = float(c.get("max_skew_mm", 0.5))
@@ -183,11 +192,13 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
             net_len[t.net] = net_len.get(t.net, 0.0) + math.dist(t.start, t.end)
 
     pairs = list(explicit)
+    board_nets = board.net_names() | {t.net for t in board.tracks if t.net}
+    routed_nets = {t.net for t in board.tracks if t.kind != "via" and t.net}
+    declared = {(str(p["pos"]), str(p["neg"])) for p in explicit}
+    discovered = _discover_pairs(routed_nets)
     if auto:
-        known = {(p["pos"], p["neg"]) for p in pairs}
-        routed_nets = {t.net for t in board.tracks if t.kind != "via" and t.net}
-        for row in _discover_pairs(routed_nets):
-            if (row["pos"], row["neg"]) not in known:
+        for row in discovered:
+            if (row["pos"], row["neg"]) not in declared:
                 pairs.append(row)
 
     findings: list[tuple] = []
@@ -208,6 +219,13 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
             "pos": pos, "neg": neg, "pos_mm": l_pos, "neg_mm": l_neg,
             "skew_mm": skew, "pos_vias": v_pos, "neg_vias": v_neg, "via_diff": via_diff,
         }
+        absent = [n for n in (pos, neg) if n not in board_nets]
+        if absent and (pos, neg) in declared:
+            rows[name]["missing"] = absent
+            findings.append((f"hdi:diff_pair:{name}:not_on_board",
+                             f"declared diff pair {name}: {', '.join(absent)} isn't a net on this board. A renamed or dropped "
+                             "net leaves the pair unchecked; update the declaration or the board", skew_sev))
+            continue
         if l_pos == 0.0 or l_neg == 0.0:
             findings.append((f"hdi:diff_pair:{name}:unrouted",
                              f"diff pair {name} ({pos}/{neg}) has zero routed length ({l_pos}/{l_neg} mm)", skew_sev))
@@ -245,7 +263,20 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
                              f"diff-pair group {grp} inter-pair skew {spread:.3f} mm exceeds {float(glim):.3f} mm",
                              skew_sev))
 
-    return {"pairs": rows, "groups": group_metrics, "pair_count": len(rows), "max_skew_mm": round(max_skew_seen, 4)}, findings
+    coverage = {}
+    if explicit:
+        undeclared = sorted(f"{r['pos']}/{r['neg']}" for r in discovered if (r["pos"], r["neg"]) not in declared)
+        missing = sorted(n for n, r in rows.items() if r.get("missing"))
+        unrouted = sorted(n for n, r in rows.items() if not r.get("missing") and (r["pos_mm"] == 0.0 or r["neg_mm"] == 0.0))
+        coverage = {"declared": len(declared), "on_board": len(declared) - len(missing), "missing": missing,
+                    "unrouted": unrouted, "undeclared": undeclared}
+        if undeclared and c.get("require_declared", False):
+            for u in undeclared:
+                findings.append((f"hdi:diff_pair:{u}:undeclared",
+                                 f"{u} is routed as a differential pair but isn't in the declared list, so its skew limit is the "
+                                 "default one. Declare it, or rename the nets if they aren't a pair", "warning"))
+    return {"pairs": rows, "groups": group_metrics, "pair_count": len(rows), "max_skew_mm": round(max_skew_seen, 4),
+            "coverage": coverage}, findings
 
 
 def audit_zone_priorities(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]]:
@@ -339,7 +370,7 @@ def companion_return_vias(
     tracks: list[Track] = (),
     ground_net: str = "GND",
     offset_mm: float = 0.65,
-    via_size: float = 0.56,
+    via_size: float = 0.6096,
     via_drill: float = 0.254,
     clearance_mm: float = 0.18,
     outline: tuple[float, float, float, float] | None = None,
@@ -457,7 +488,19 @@ def audit_hsi_integrity(
 
     c = dict(cfg or {})
     rc = dict(route_cfg or {})
-    ground_nets = set(c.get("ground_nets") or rc.get("keep_nets") or ["GND"])
+    _REF_NET_RE = re.compile(r"(?i)(?:^|[_-])(?:gnd|vss|shield|chassis|earth|rtn|0v)(?:$|[_-]|[0-9])")
+    if c.get("ground_nets"):
+        ground_nets = set(c["ground_nets"])
+    else:
+        ground_nets = set(rc.get("keep_nets") or ["GND"])
+        ref_zone_layers: dict[str, set[str]] = {}
+        for z in board.zones():
+            zn = str(z.get("net") or "")
+            if not z.get("is_keepout") and zn and _REF_NET_RE.search(zn):
+                ref_zone_layers.setdefault(zn, set()).update(z.get("layers") or ())
+        for zn, zlyrs in ref_zone_layers.items():
+            if len(zlyrs) >= 2:
+                ground_nets.add(zn)
     pairs = list(c.get("diff_pairs") or c.get("hsi_pairs") or rc.get("hsi_pairs") or [])
     if bool(c.get("auto_discover", False)):
         known = {(p["pos"], p["neg"]) for p in pairs}
@@ -480,12 +523,25 @@ def audit_hsi_integrity(
     segs = [t for t in board.tracks if t.kind != "via"]
     vias = [t for t in board.tracks if t.kind == "via"]
     gnd_vias = [(v.start[0], v.start[1]) for v in vias if v.net in ground_nets]
+    gnd_vias_by_net: dict[str, list[tuple[float, float]]] = {}
+    for v in vias:
+        if v.net in ground_nets:
+            gnd_vias_by_net.setdefault(v.net, []).append((v.start[0], v.start[1]))
     refs_map = _ref_planes_by_layer(board, rc)
     layers_list = board.copper_layers() or ["F.Cu", "B.Cu"]
 
     keepouts_by_layer: dict[str, list[Polygon]] = {}
+    ref_polys_by_net: dict[str, list[Polygon]] = {}
     for z in board.zones():
-        if not z["is_keepout"] or len(z["outline"]) < 3:
+        if len(z["outline"]) < 3:
+            continue
+        if not z["is_keepout"] and z.get("net") in ground_nets:
+            rpoly = Polygon(z["outline"])
+            if not rpoly.is_valid:
+                rpoly = rpoly.buffer(0)
+            if not rpoly.is_empty:
+                ref_polys_by_net.setdefault(str(z["net"]), []).append(rpoly)
+        if not z["is_keepout"]:
             continue
         poly = Polygon(z["outline"])
         if not poly.is_valid:
@@ -515,7 +571,7 @@ def audit_hsi_integrity(
             seen_ids.add(fid)
             findings.append((fid, msg, sev))
 
-    from shapely.geometry import LineString
+    from shapely.geometry import LineString, Point
 
     # 1. Reference-plane split crossings (tracks or keepouts on reference planes under HSI/clock tracks)
     for t in segs:
@@ -555,7 +611,13 @@ def audit_hsi_integrity(
         needs_ret = len(layers_list) > 2 or not (end_refs[0] & end_refs[1])
         if not needs_ret:
             continue
-        nearest = min((math.dist(v.start, g) for g in gnd_vias), default=math.inf)
+        if ref_polys_by_net:
+            v_pt = Point(v.start)
+            local_refs = [gn for gn, polys in ref_polys_by_net.items() if any(p.buffer(0.6).contains(v_pt) for p in polys)]
+            cand_gnd_vias = [pt for gn in (local_refs or list(ground_nets)) for pt in gnd_vias_by_net.get(gn, ())]
+        else:
+            cand_gnd_vias = gnd_vias
+        nearest = min((math.dist(v.start, g) for g in cand_gnd_vias), default=math.inf)
         if nearest > max_ret_mm + 1e-3:
             missing_return_vias += 1
             add_finding(
@@ -589,23 +651,42 @@ def audit_hsi_integrity(
                     sev,
                 )
 
+    # 4. 90-degree bend check on controlled-impedance HSI diff pairs & clocks (`high_speed_rules.yaml`)
+    right_angle_bends = 0
+    if bool(c.get("prohibit_90_degree", True)) and watched_nets:
+        ignore_meanders = bool(c.get("allow_tuning_meanders", False))
+        for where in board.right_angles(watched_nets - iso_nets, ignore_meanders=ignore_meanders):
+            right_angle_bends += 1
+            bnet = where.split(" at ", 1)[0]
+            add_finding(
+                f"hsi:right_angle:{bnet}",
+                f"90 degree or sharper bend on controlled-impedance net {where}",
+                "error",
+            )
+
     metrics = {
         "watched_nets": len(watched_nets),
         "split_crossings": split_crossings,
         "missing_return_vias": missing_return_vias,
         "crosstalk_violations": crosstalk_violations,
+        "right_angle_bends": right_angle_bends,
     }
     return metrics, findings
 
 
 def audit(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]]:
-    """Run all HDI / mixed-signal audits (vias, diff pairs, zone priorities, and HSI integrity)."""
+    """Run all HDI / mixed-signal audits (vias, diff pairs, single-ended bus skew, zone priorities, and HSI integrity)."""
     c = dict(cfg or {})
     v_metrics, v_find = audit_vias(board, c)
     d_metrics, d_find = audit_diff_pairs(board, c)
     z_metrics, z_find = audit_zone_priorities(board, c)
     all_findings = [*v_find, *d_find, *z_find]
     metrics = {"vias": v_metrics, "diff_pairs": d_metrics, "zones": z_metrics}
+    if c.get("buses"):
+        from .bus_skew import audit_buses
+        b_metrics, b_find = audit_buses(board, c)
+        metrics["buses"] = b_metrics["buses"]
+        all_findings.extend(b_find)
     if any(c.get(k) for k in ("hsi_pairs", "diff_pairs", "hsi_clocks", "clocks")) or d_metrics["pair_count"] > 0:
         i_metrics, i_find = audit_hsi_integrity(board, c)
         metrics["integrity"] = i_metrics
@@ -755,10 +836,10 @@ def tune_pair_skew(
     min_gap_mm: float | None = None,
     max_amp_mm: float = 1.5,
     side: int = 1,
-    chamfer: bool = False,
+    chamfer: bool = True,
     chamfer_mm: float | None = None,
 ) -> dict:
-    """Replace a straight segment with a trombone meander adding `delta_mm` of routed length."""
+    """Replace a straight segment with an octilinear (45° chamfered by default) meander adding `delta_mm` of routed length."""
     if delta_mm <= 0:
         raise ValueError("delta_mm must be positive")
     (ax, ay), (bx, by) = tuple(segment["start"]), tuple(segment["end"])
@@ -768,53 +849,75 @@ def tune_pair_skew(
     pitch = width + gap
     ux, uy = (bx - ax) / length, (by - ay) / length
     nx, ny = -uy * (1 if side >= 0 else -1), ux * (1 if side >= 0 else -1)
-    # Try N=1,2,... U-bumps: each bump adds 2*amp (minus 4*(2-sqrt(2))*c when 45° chamfered).
     margin = max(pitch, 0.2)
     usable = length - 2 * margin
     if usable < pitch:
         raise ValueError(f"segment length {length:.3f} mm too short for trombone pitch {pitch:.3f} mm")
     max_bumps = max(1, int(usable // (2 * pitch)))
     chosen = None
-    step_preview = 0.0
-    for bumps in range(1, max_bumps + 1):
-        step_preview = usable / bumps
-        w_bump = min(pitch, step_preview * 0.5)
-        c = 0.0
-        if chamfer:
-            c_req = float(chamfer_mm) if chamfer_mm is not None else 0.35 * pitch
-            c = min(c_req, 0.4 * w_bump, 0.4 * max(step_preview - w_bump, 1e-4), 0.4 * (delta_mm / (2.0 * bumps)))
-        amp = (delta_mm / bumps + 4.0 * (2.0 - math.sqrt(2.0)) * c) / 2.0
-        if amp <= max_amp_mm + 1e-9:
-            chosen = (bumps, amp, c)
-            break
+    k45 = 2.0 * (math.sqrt(2.0) - 1.0)
+    min_flat = max(width, 0.12)
+    if chamfer:
+        # Prefer pure 45-degree trapezoidal ramps (0 -> +45 -> 0 -> -45 -> 0): zero 90-deg turns at every delta_mm!
+        for bumps in range(1, max_bumps + 1):
+            step_preview = usable / bumps
+            h = (delta_mm / bumps) / k45
+            if h <= max_amp_mm + 1e-9 and (2.0 * h + min_flat) <= step_preview - 0.02:
+                w_top = min(pitch, step_preview - 2.0 * h - 0.02)
+                chosen = ("trap45", bumps, h, w_top)
+                break
+    if chosen is None:
+        for bumps in range(1, max_bumps + 1):
+            step_preview = usable / bumps
+            w_bump = min(pitch, step_preview * 0.5)
+            c = 0.0
+            if chamfer:
+                c_req = float(chamfer_mm) if chamfer_mm is not None else 0.35 * pitch
+                c = min(c_req, 0.4 * w_bump, 0.4 * max(step_preview - w_bump, 1e-4), 0.4 * (delta_mm / (2.0 * bumps)))
+            amp = (delta_mm / bumps + 4.0 * (2.0 - math.sqrt(2.0)) * c) / 2.0
+            if amp <= max_amp_mm + 1e-9:
+                chosen = ("ubump", bumps, amp, c)
+                break
     if chosen is None:
         raise ValueError(f"delta_mm={delta_mm:.3f} exceeds max_amp_mm={max_amp_mm:.3f} over usable span {usable:.3f} mm")
-    bumps, amp, c = chosen
+    mode, bumps, amp, aux = chosen
     pts: list[tuple[float, float]] = [(ax, ay)]
     step = usable / bumps
     s = margin
     for _ in range(bumps):
-        w_bump = min(pitch, step * 0.5)
-        s0 = s + (step - w_bump) / 2.0
-        s1 = s0 + w_bump
-        if chamfer and c > 1e-5:
+        if mode == "trap45":
+            w_top = aux
+            s0 = s + (step - w_top) / 2.0
+            s1 = s0 + w_top
             pts.extend([
-                (ax + ux * (s0 - c), ay + uy * (s0 - c)),
-                (ax + ux * s0 + nx * c, ay + uy * s0 + ny * c),
-                (ax + ux * s0 + nx * (amp - c), ay + uy * s0 + ny * (amp - c)),
-                (ax + ux * (s0 + c) + nx * amp, ay + uy * (s0 + c) + ny * amp),
-                (ax + ux * (s1 - c) + nx * amp, ay + uy * (s1 - c) + ny * amp),
-                (ax + ux * s1 + nx * (amp - c), ay + uy * s1 + ny * (amp - c)),
-                (ax + ux * s1 + nx * c, ay + uy * s1 + ny * c),
-                (ax + ux * (s1 + c), ay + uy * (s1 + c)),
-            ])
-        else:
-            pts.extend([
-                (ax + ux * s0, ay + uy * s0),
+                (ax + ux * (s0 - amp), ay + uy * (s0 - amp)),
                 (ax + ux * s0 + nx * amp, ay + uy * s0 + ny * amp),
                 (ax + ux * s1 + nx * amp, ay + uy * s1 + ny * amp),
-                (ax + ux * s1, ay + uy * s1),
+                (ax + ux * (s1 + amp), ay + uy * (s1 + amp)),
             ])
+        else:
+            c = aux
+            w_bump = min(pitch, step * 0.5)
+            s0 = s + (step - w_bump) / 2.0
+            s1 = s0 + w_bump
+            if chamfer and c > 1e-5:
+                pts.extend([
+                    (ax + ux * (s0 - c), ay + uy * (s0 - c)),
+                    (ax + ux * s0 + nx * c, ay + uy * s0 + ny * c),
+                    (ax + ux * s0 + nx * (amp - c), ay + uy * s0 + ny * (amp - c)),
+                    (ax + ux * (s0 + c) + nx * amp, ay + uy * (s0 + c) + ny * amp),
+                    (ax + ux * (s1 - c) + nx * amp, ay + uy * (s1 - c) + ny * amp),
+                    (ax + ux * s1 + nx * (amp - c), ay + uy * s1 + ny * (amp - c)),
+                    (ax + ux * s1 + nx * c, ay + uy * s1 + ny * c),
+                    (ax + ux * (s1 + c), ay + uy * (s1 + c)),
+                ])
+            else:
+                pts.extend([
+                    (ax + ux * s0, ay + uy * s0),
+                    (ax + ux * s0 + nx * amp, ay + uy * s0 + ny * amp),
+                    (ax + ux * s1 + nx * amp, ay + uy * s1 + ny * amp),
+                    (ax + ux * s1, ay + uy * s1),
+                ])
         s += step
     pts.append((bx, by))
     segs = [
@@ -860,7 +963,7 @@ def tune_pair_skew_corridor(
     max_amp_sweep: tuple[float, ...] = (0.45, 0.75, 1.1, 1.5, 2.2),
     clearance_mm: float = 0.1,
     partner_segments: list[dict] | None = None,
-    chamfer: bool = False,
+    chamfer: bool = True,
 ) -> dict:
     """Corridor-aware multi-segment skew tuning: distributes `delta_mm` across eligible segments while checking clearances."""
     if delta_mm <= 1e-6:
