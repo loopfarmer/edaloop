@@ -359,7 +359,7 @@ wheels = [
 
 [[package]]
 name = "kicad-python"
-version = "0.9.2"
+version = "0.9.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsonschema" },
@@ -368,9 +368,9 @@ dependencies = [
     { name = "typing-extensions", marker = "python_full_version < '3.13'" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/17/ec/718c345cc0dc2d6663410bff30117d0a526b1bea5b1fd60a88ed35b83049/kicad_python-0.9.2.tar.gz", hash = "sha256:2f3b868bad9deb0a278b1dcab0996f6972da9c34ee9d4ff0f11a8382b3204ef9", size = 422488, upload-time = "2026-11-26T16:11:57.663Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/92/7c/82795b9d93f9630d6fcbc094c32d76c653c953cc8f362de025628d52ee60/kicad_python-0.9.3.tar.gz", hash = "sha256:cdd5f5cb8f1f252d04e9675e28ed3f6db6309192b693b2ada872492553ae59f6", size = 427376, upload-time = "2026-12-01T22:59:43.831Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/19/ee/7b45148057a8bc329b4369fd52c23a6673e849c72de0b369a795ead99915/kicad_python-0.9.2-py3-none-any.whl", hash = "sha256:20bc5d1f95f26dd0adac5b4e50de9f33be3bb451574e8bedb7918d2005ab9f11", size = 718577, upload-time = "2026-11-26T16:11:58.802Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/6e/70ff6b5065ef8f00d7b08ce9fe4ce1d0f0f32b1d616fffe98f18b4004351/kicad_python-0.9.3-py3-none-any.whl", hash = "sha256:9d8d9229866a8697595fa1f113d2b6d4e79e0289eeafbfa950286124dab1b152", size = 724364, upload-time = "2026-12-01T22:59:45.039Z" },
 ]
 
 [[package]]
@@ -1232,7 +1232,7 @@ wheels = [
 
 [[package]]
 name = "scikit-rf"
-version = "2.2.0"
+version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -1242,9 +1242,9 @@ dependencies = [
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/04/89/9302c7f9981452f2582ccf49420a9357d7f3fc8e8e5e406fb8f6d3246a3b/scikit_rf-2.2.0.tar.gz", hash = "sha256:783ec626047c852929ffde032dca067e701afe49b9573ca0c1fa1b2335f16a59", size = 644001, upload-time = "2026-10-18T05:42:48.221Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/fa/b74332ffb0fc16744e56467217cebd28020482e975ee0dabe841d45acc55/scikit_rf-2.3.0.tar.gz", hash = "sha256:3bae224a2eecfcae0bbc115dff1c99b569926d7ac6593aef96b6dd2ffcdbdcf5", size = 677643, upload-time = "2026-12-01T22:11:40.111Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/86/5c/ca4cfb2d726a9cce12952ef59bb285ec493777d4b61bd5971d338692cebc/scikit_rf-2.2.0-py3-none-any.whl", hash = "sha256:95db99c861cc925454d4a427e004b3281f7bf25b27874b9baaec6521058f9804", size = 689308, upload-time = "2026-10-18T05:42:46.346Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/50/ffb990c0a1ffcb1a94bbedfc70b06917314bdbad8f0196ac33efc398bb13/scikit_rf-2.3.0-py3-none-any.whl", hash = "sha256:c94537ff37ed2e1070e632ef7520a7387645f2348b630845f6ff0647452ed4d7", size = 724246, upload-time = "2026-12-01T22:11:38.567Z" },
 ]
 
 [[package]]
