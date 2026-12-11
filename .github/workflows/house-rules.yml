@@ -1,0 +1,43 @@
+name: House rules (open rulesets)
+
+# The testbench for the public-web house recipes (JLCPCB, PCBWay, OSH Park, Advanced Circuits, Eurocircuits):
+# it fetches each house's live pages, builds the package and runs it through the DRU emitter, the validator, the
+# `rules`/`house_rules` checks and the HDI audit. Houses change their pages without notice, so it runs weekly as
+# well as on changes to the house-rules code. A failure most often means a page changed and the recipe needs a
+# person; a house whose site is down (5xx, timeout) is skipped and says so, not failed. KiCad isn't installed here,
+# so the KiCad DRC test skips; run it locally with kicad-cli on the path.
+
+on:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "edaloop/src/edaloop/houserules/**"
+      - "edaloop/tests/test_house_*.py"
+      - ".github/workflows/house-rules.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: house-rules-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  open-rulesets:
+    name: Open rulesets, built from the live pages
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: edaloop
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: edaloop/uv.lock
+      - run: uv sync --extra dev --locked --python 3.13
+      - run: uv run pytest -ra tests/test_house_rules_open.py
+        env:
+          EDALOOP_FETCH_TESTS: "1"
