@@ -1,0 +1,448 @@
+# Recipe for OSH Park: where each rule is printed on the house's own pages, with none of its numbers.
+# Build the package from your own saved copy of each page:
+#   edaloop rules build oshpark --source s2=PAGE.html --source s4=PAGE.html --source s6=PAGE.html --source kicad=PAGE.html
+# (or --fetch to download them from the URLs below).
+schema: edaloop.house-recipe/1
+id: oshpark
+name: OSH Park
+aliases:
+- osh-park
+package_version: 2026.12.09
+kind: fabrication
+url: https://oshpark.com/
+summary: Shared-panel prototype service with fixed two-, four- and six-layer stackups and ENIG.
+tiers:
+  2layer:
+    text: Two-layer service
+  4layer:
+    text: Four-layer service
+  6layer:
+    text: Six-layer service
+tier_order:
+- 2layer
+- 4layer
+- 6layer
+tier_aliases:
+  standard: 2layer
+  two: 2layer
+  four: 4layer
+  six: 6layer
+default_tier: 2layer
+ipc_classes:
+- 2
+default_class: 2
+coverage_note: OSH Park states no IPC class. Class 2 is the selection label only.
+sources:
+  s2:
+    title: 2 Layer Prototype Service
+    publisher: OSH Park
+    kind: html
+    url: https://docs.oshpark.com/services/two-layer/
+    retrieved: '2026-12-09'
+  s4:
+    title: 4 Layer Prototype Service
+    publisher: OSH Park
+    kind: html
+    url: https://docs.oshpark.com/services/four-layer/
+    retrieved: '2026-12-09'
+  s6:
+    title: 6 Layer Prototype Service
+    publisher: OSH Park
+    kind: html
+    url: https://docs.oshpark.com/services/six-layer/
+    retrieved: '2026-12-09'
+  kicad:
+    title: KiCad Design Rules
+    publisher: OSH Park
+    kind: html
+    url: https://docs.oshpark.com/design-tools/kicad/kicad-design-rules/
+    retrieved: '2026-12-09'
+review:
+  note: Recipe derived by `edaloop rules derive` from a curated package and the pages it cites, then checked by building from those pages. Locators marked `unplaced`
+    need a person to add one.
+open_items:
+- 'drill.to_copper: the four- and six-layer pages and the KiCad page print different drill-to-copper figures. The stricter is kept for the multilayer services.'
+- The four- and six-layer impedance tables are images and were not read.
+- The six-layer page names one substrate but links another's datasheet.
+rules:
+  board.layer_count:
+    tiers:
+      2layer:
+        cite:
+          source: s2
+          section: Common Specs
+        extract:
+          given: true
+        low: 2
+        high: 2
+      4layer:
+        cite:
+          source: s4
+          section: Common Specs
+        extract:
+          given: true
+        low: 4
+        high: 4
+      6layer:
+        cite:
+          source: s6
+          section: Common Specs
+        extract:
+          given: true
+        low: 6
+        high: 6
+  board.thickness:
+    tiers:
+      2layer:
+        unit: mm
+        note: 'as printed: {row}'
+        cite:
+          source: s2
+          section: Material Specs
+          label: Board Thickness
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 0
+          nth_hi: 0
+      4layer:
+        unit: mm
+        cite:
+          source: s4
+          section: Material Specs
+          label: Board Thickness
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 0
+          nth_hi: 0
+      6layer:
+        unit: mm
+        cite:
+          source: s6
+          section: Material Specs
+          label: Board Thickness
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 0
+          nth_hi: 0
+  board.max_size:
+    cite:
+      source: s2
+      section: Material Specs
+      label: Maximum board size
+    extract:
+      kind: text
+      occurrence: 1
+    status: needs_review
+  board.min_size:
+    cite:
+      source: s2
+      section: Material Specs
+      label: Minimum board size
+    extract:
+      kind: text
+      occurrence: 1
+    status: needs_review
+  board.materials:
+    tiers:
+      2layer:
+        cite:
+          source: s2
+          section: Material Specs
+          label: Substrate
+        extract:
+          kind: text
+          occurrence: 1
+        status: needs_review
+      4layer:
+        cite:
+          source: s4
+          section: Material Specs
+          label: Substrate
+        extract:
+          kind: text
+          occurrence: 1
+        status: needs_review
+      6layer:
+        status: ambiguous
+        note: 'as printed: {row}'
+        cite:
+          source: s6
+          section: Material Specs
+          label: Substrate
+        extract:
+          kind: text
+          occurrence: 1
+  copper.outer.weight_oz:
+    unit: oz
+    cite:
+      source: s2
+      section: Copper Specifications
+      label: Copper Weight
+    extract:
+      occurrence: 1
+      span: 0
+      nth_lo: 0
+      nth_hi: 0
+  copper.inner.weight_oz:
+    tiers:
+      4layer:
+        unit: oz
+        cite:
+          source: s4
+          section: Copper Specifications
+          label: Copper Weight
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 1
+          nth_hi: 1
+  copper.outer.min_width:
+    tiers:
+      2layer:
+        unit: mil
+        cite:
+          source: s2
+          section: Copper Specifications
+          label: Trace Width
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+      4layer:
+        unit: mil
+        cite:
+          source: s4
+          section: Copper Specifications
+          label: Trace Width
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  copper.outer.min_space:
+    tiers:
+      2layer:
+        unit: mil
+        cite:
+          source: s2
+          section: Copper Specifications
+          label: Trace Spacing
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+      4layer:
+        unit: mil
+        cite:
+          source: s4
+          section: Copper Specifications
+          label: Trace Spacing
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  copper.inner.min_width:
+    tiers:
+      4layer:
+        unit: mil
+        cite:
+          source: s4
+          section: Copper Specifications
+          label: Trace Width
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  copper.inner.min_space:
+    tiers:
+      4layer:
+        unit: mil
+        cite:
+          source: s4
+          section: Copper Specifications
+          label: Trace Spacing
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  copper.to_edge:
+    unit: mil
+    note: from the nominal board edge
+    cite:
+      source: s2
+      section: Copper Specifications
+      label: Board Edge Keepout
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  drill.mech.min:
+    tiers:
+      2layer:
+        unit: mil
+        cite:
+          source: s2
+          section: Drill Specifications
+          label: Minimum Drill Size
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+      6layer:
+        unit: mil
+        cite:
+          source: s6
+          section: Drill Specifications
+          label: Minimum Drill Size
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  drill.pth_tolerance:
+    unit: mil
+    note: 'as printed: {row}'
+    cite:
+      source: s2
+      section: Drill Specifications
+      label: Drill Size tolerance
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  drill.hole_to_hole:
+    unit: mil
+    cite:
+      source: kicad
+      section: Design Rules > Constraints
+      label: Hole to hole clearance
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  drill.to_copper:
+    tiers:
+      2layer:
+        unit: mil
+        cite:
+          source: kicad
+          section: Design Rules > Constraints
+          label: Copper to hole clearance
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+      4layer:
+        unit: mil
+        status: ambiguous
+        note: 'as printed: {row}'
+        cite:
+          source: s4
+          section: Copper Specifications
+          label: Plated Drill to Internal Layer Copper Clearance
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  ring.mech.min:
+    tiers:
+      2layer:
+        unit: mil
+        cite:
+          source: s2
+          section: Drill Specifications
+          label: Minimum Annular Ring
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+      4layer:
+        unit: mil
+        cite:
+          source: s4
+          section: Drill Specifications
+          label: Minimum Annular Ring
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  via.blind:
+    cite:
+      source: s2
+      section: Drill Specifications
+      label: Blind Via
+    extract:
+      occurrence: 1
+  via.buried:
+    cite:
+      source: s2
+      section: Drill Specifications
+      label: Buried Via
+    extract:
+      occurrence: 1
+  via.micro:
+    status: needs_review
+    note: no microvia service is offered; the KiCad page's uVia values only mirror the through-via limits
+    cite:
+      source: s2
+      section: Drill Specifications
+    extract:
+      given: true
+    value: false
+  via.in_pad:
+    cite:
+      source: s2
+      section: Drill Specifications
+      label: Filled+Plated Vias (via-in-pad)
+    extract:
+      occurrence: 1
+  via.castellation:
+    note: allowed, not guaranteed
+    cite:
+      source: s2
+      section: Drill Specifications
+      label: Castellations
+    extract:
+      kind: present
+  mask.min_web:
+    unit: mil
+    cite:
+      source: s2
+      section: Material Specs
+      label: Minimum soldermask web
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  mask.min_clearance:
+    unit: mil
+    note: 'as printed: {row}'
+    cite:
+      source: kicad
+      section: Board Stackup > Soldermask/Paste
+      label: Solder Mask Expansion
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  silk.min_line_width:
+    unit: mil
+    note: 'as printed: {row}'
+    cite:
+      source: s2
+      section: Material Specs
+      label: Silkscreen minimum line width
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  finish.options:
+    cite:
+      source: s2
+      section: Common Specs
+      label: PCB Finish
+    extract:
+      kind: text
+      occurrence: 1
+    status: needs_review

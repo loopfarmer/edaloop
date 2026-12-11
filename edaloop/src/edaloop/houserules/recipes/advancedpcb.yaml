@@ -1,0 +1,322 @@
+# Recipe for Advanced Circuits (AdvancedPCB): where each rule is printed on the house's own pages, with none of its numbers.
+# Build the package from your own saved copy of each page:
+#   edaloop rules build advancedpcb --source std=PAGE.html --source adv=PAGE.html
+# (or --fetch to download them from the URLs below).
+schema: edaloop.house-recipe/1
+id: advancedpcb
+name: Advanced Circuits (AdvancedPCB)
+aliases:
+- advanced-circuits
+- 4pcb
+package_version: 2026.12.09
+kind: fabrication
+url: https://www.advancedpcb.com/
+summary: 'US quick-turn and production boards: a standard spec and a custom (advanced) spec.'
+tiers:
+  standard:
+    text: 'Standard PCBs: basic FR-4'
+  custom:
+    text: Custom / advanced PCBs
+tier_order:
+- standard
+- custom
+tier_aliases:
+  advanced: custom
+ipc_classes:
+- 2
+coverage_note: 'Partial package: no annular ring, hole-to-copper, mask, legend or aspect ratio on the pages read.'
+sources:
+  std:
+    title: Standard PCBs
+    publisher: AdvancedPCB
+    kind: html
+    url: https://www.advancedpcb.com/en-us/services/standard-pcbs/
+    retrieved: '2026-12-09'
+  adv:
+    title: Advanced PCBs
+    publisher: AdvancedPCB
+    kind: html
+    url: https://www.advancedpcb.com/en-us/solutions/advanced-pcbs/
+    retrieved: '2026-12-09'
+review:
+  note: Recipe derived by `edaloop rules derive` from a curated package and the pages it cites, then checked by building from those pages. Locators marked `unplaced`
+    need a person to add one.
+open_items:
+- 'Standard layer count: the standard and advanced pages print different maxima. The smaller is kept.'
+- The tolerances page (https://www.advancedpcb.com/en-us/resources/tolerances/) was not read and may hold ring and clearance values.
+rules:
+  board.layer_count:
+    tiers:
+      standard:
+        status: ambiguous
+        note: 'as printed: {row}'
+        cite:
+          source: adv
+          section: Standard vs. Advanced
+          label: Layer Count
+        extract:
+          occurrence: 1
+          span: 7
+          nth_lo: 6
+          nth_hi: 1
+      custom:
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Layer Count
+          column: Custom
+        extract:
+          occurrence: 2
+          span: 7
+          nth_lo: 6
+          nth_hi: 3
+  board.thickness:
+    tiers:
+      standard:
+        unit: in
+        note: 'as printed: {row}'
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Board Thickness
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 0
+          nth_hi: 3
+  copper.inner.weight_oz:
+    tiers:
+      standard:
+        unit: oz
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Copper Weight
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 0
+          nth_hi: 0
+      custom:
+        unit: oz
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Copper Weight
+          column: Custom
+        extract:
+          occurrence: 2
+          span: 2
+          nth_lo: 2
+          nth_hi: 3
+  copper.outer.weight_oz:
+    tiers:
+      standard:
+        unit: oz
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Copper Weight
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 0
+          nth_hi: 1
+      custom:
+        unit: oz
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Copper Weight
+          column: Custom
+        extract:
+          occurrence: 2
+          span: 2
+          nth_lo: 0
+          nth_hi: 5
+  copper.outer.min_width:
+    tiers:
+      standard:
+        unit: mil
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Trace/Space
+        extract:
+          occurrence: 1
+          span: 1
+          nth: 0
+      custom:
+        unit: mil
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Trace/Space
+          column: Custom
+        extract:
+          occurrence: 1
+          span: 2
+          nth: 2
+  copper.outer.min_space:
+    tiers:
+      standard:
+        unit: mil
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Trace/Space
+        extract:
+          occurrence: 1
+          span: 1
+          nth: 0
+      custom:
+        unit: mil
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Trace/Space
+          column: Custom
+        extract:
+          occurrence: 1
+          span: 2
+          nth: 3
+  copper.inner.min_width:
+    tiers:
+      standard:
+        unit: mil
+        status: needs_review
+        note: one trace/space figure for all layers
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Trace/Space
+        extract:
+          occurrence: 1
+          span: 1
+          nth: 0
+      custom:
+        unit: mil
+        status: needs_review
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Trace/Space
+          column: Custom
+        extract:
+          occurrence: 1
+          span: 2
+          nth: 2
+  copper.inner.min_space:
+    tiers:
+      standard:
+        unit: mil
+        status: needs_review
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Trace/Space
+        extract:
+          occurrence: 1
+          span: 1
+          nth: 0
+      custom:
+        unit: mil
+        status: needs_review
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Trace/Space
+          column: Custom
+        extract:
+          occurrence: 1
+          span: 2
+          nth: 3
+  copper.to_edge_vscore:
+    unit: in
+    status: needs_review
+    note: 'as printed: {row}'
+    cite:
+      source: std
+      section: Scoring
+    extract:
+      unplaced: true
+  drill.mech.min:
+    tiers:
+      standard:
+        unit: in
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Min. Hole Size
+        extract:
+          occurrence: 1
+          span: 1
+          nth: 0
+      custom:
+        unit: in
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Min. Hole Size
+          column: Custom
+        extract:
+          occurrence: 1
+          span: 2
+          nth: 1
+  drill.pth_tolerance:
+    tiers:
+      standard:
+        unit: in
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Hole Tolerance
+        extract:
+          occurrence: 1
+          span: 1
+          nth: 0
+      custom:
+        unit: in
+        note: upon request
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Hole Tolerance
+          column: Custom
+        extract:
+          occurrence: 1
+          span: 2
+          nth: 1
+  board.outline_tolerance:
+    tiers:
+      standard:
+        unit: in
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Rout Tolerance
+        extract:
+          occurrence: 1
+          span: 1
+          nth: 0
+      custom:
+        unit: in
+        note: upon request
+        cite:
+          source: std
+          section: Standard vs. Advanced PCB Solutions
+          label: Rout Tolerance
+          column: Custom
+        extract:
+          occurrence: 1
+          span: 2
+          nth: 1
+  panel.board_spacing:
+    unit: in
+    status: needs_review
+    note: tab-route spacing; source page URL not recorded; confirm
+    cite:
+      source: std
+      section: Tab route
+    extract:
+      unplaced: true
