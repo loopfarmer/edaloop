@@ -33,6 +33,10 @@ REMEDY = {
     "copper_hygiene": "Run `edaloop fix-slivers <board>` to replace doubled-back tracks with perpendicular stubs, or move the named track so the two legs meet at 25 degrees or more.",
     "net_hygiene": "Connect the named pin to what it should drive or sense, or remove the net so the pin is unconnected (KiCad names it unconnected-...). Where the message says the datasheet lets the pin float, remove the net. Builders can call net_hygiene.lint_netmap on their net map before writing any file.",
     "retention": "Place a mounting-hole footprint at each standoff position the finding gives (from the module maker's drawing), with the drill and net it names, and move any part out of its keepout. No positions given: copy them from the drawing into mechanical.modules.",
+    "house_rules": "Each finding cites the house's page. Widen the feature the finding names (track, drill, ring, gap, text), "
+                   "or choose a tier that allows it (rules.house, e.g. summit/advanced/class2) and accept its cost. A value marked "
+                   "ambiguous or needs_review is in doubt in the house's own document: ask the house before relying on either reading. "
+                   "Rebuild the package (`edaloop rules build`) when the house issues a new document.",
     "isolation": "Move the named copper out of the barrier's gap on that layer (re-route, or pull back the pour), or move the named part out of the moat corridor. Only parts that cross the barrier by design (magnetics, a Bob Smith capacitor) belong in allowed_refs, and adding one is a person's decision.",
     "part_lifecycle": "Replace NRND/EOL/obsolete or unreleased components in the governed `.kicad_dbl`, `Datasheets.md`, or Remote Symbol Provider catalog. An NDA-only datasheet: choose a part whose datasheet the team can read, or, once an NDA is signed and the datasheet is in hand, set the part's `access: held` in the catalog or Datasheets.md.",
     "symbolic": "Adjust component values or feedback topology in the symbolic linear stage to satisfy gain, bandwidth, and LHP stability bounds.",

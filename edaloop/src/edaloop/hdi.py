@@ -76,6 +76,23 @@ def _via_stacks(micros: list[Track], tol_mm: float = 0.02) -> dict[tuple[float, 
 def audit_vias(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]]:
     """Audit through, blind/buried, and microvias for span legality, aspect ratio, and stack depth."""
     c = dict(cfg or {})
+    house = c.get("house_rules") or c.get("house")
+    cite: dict = {}
+    findings: list[tuple] = []
+    if house is not None:
+        # A house-rules selection supplies the limits this config doesn't set, and each finding cites the page.
+        if isinstance(house, str):
+            from .houserules import select
+            house = select(house)
+        for k, v in house.hdi_config().items():
+            if k != "house_rules":
+                c.setdefault(k, v)
+        cite = {k: f" [{house.selector}: {house.cite(k)}]" for k in
+                ("drill.laser.aspect_ratio", "via.max_stacked_microvias", "drill.blind_buried.min")}
+        if house.number("via.max_stacked_microvias") is None and "max_stacked_microvias" not in (cfg or {}):
+            findings.append(("hdi:house:stacked_unpublished",
+                             f"{house.package.name} publishes no stacked-microvia limit ({house.selector}); the default of "
+                             f"{int(c.get('max_stacked_microvias', 2))} is edaloop's, not the house's. Ask the house.", "warning"))
     max_aspect = float(c.get("max_microvia_aspect", 1.0))
     max_stacked = int(c.get("max_stacked_microvias", 2))
     stacked_sev = str(c.get("stacked_severity", "error"))
@@ -86,7 +103,6 @@ def audit_vias(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]
     through = [v for v in vias if v.via_type == "through"]
     blind = [v for v in vias if v.via_type == "blind"]
     micro = [v for v in vias if v.via_type == "micro"]
-    findings: list[tuple] = []
     worst_aspect = 0.0
 
     for v in micro:
@@ -104,7 +120,7 @@ def audit_vias(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]
                 if aspect > max_aspect + 1e-6:
                     findings.append(("hdi:via:micro_aspect",
                                      f"microvia on {v.net} at ({x}, {y}) aspect ratio {aspect:.2f} exceeds {max_aspect:.2f} "
-                                     f"(dielectric {gap:.3f} mm / drill {v.drill:.3f} mm)",
+                                     f"(dielectric {gap:.3f} mm / drill {v.drill:.3f} mm){cite.get('drill.laser.aspect_ratio', '')}",
                                      "error"))
 
     for v in blind:
@@ -115,7 +131,8 @@ def audit_vias(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]
                              "error"))
         if min_drill is not None and v.drill < float(min_drill) - 1e-6:
             findings.append(("hdi:via:drill_min",
-                             f"blind/buried via on {v.net} at ({x}, {y}) drill {v.drill:.3f} mm below min {float(min_drill):.3f} mm",
+                             f"blind/buried via on {v.net} at ({x}, {y}) drill {v.drill:.3f} mm below min {float(min_drill):.3f} mm"
+                             f"{cite.get('drill.blind_buried.min', '')}",
                              "error"))
 
     stacks = _via_stacks(micro)
@@ -127,7 +144,8 @@ def audit_vias(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]
         stacked_max = max(stacked_max, depth)
         if depth > max_stacked:
             findings.append(("hdi:via:stacked_depth",
-                             f"{depth} stacked microvias at ({sx}, {sy}) exceeds max_stacked_microvias={max_stacked}",
+                             f"{depth} stacked microvias at ({sx}, {sy}) exceeds max_stacked_microvias={max_stacked}"
+                             f"{cite.get('via.max_stacked_microvias', '')}",
                              stacked_sev))
 
     metrics = {

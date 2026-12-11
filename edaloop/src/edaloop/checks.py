@@ -1005,6 +1005,12 @@ def net_file_name(net: str, suffix: str, taken: set[str]) -> str:
 
 def _rule_profile(p: Project) -> tuple[Path, dict]:
     cfg = p.section("rules")
+    if cfg.get("house"):
+        # The fab house's own rules, built from its document (`edaloop rules build`), in the rule pack's profile shape.
+        # The pack, if installed, still supplies its layout, footprint and sheet rule files.
+        from .houserules import kicad_mcp, select
+        pack = Path(cfg.get("pack") or toolchain.paths().get("rule_pack") or "/nonexistent").expanduser()
+        return pack, kicad_mcp.export_profile(select(cfg["house"], context=cfg.get("house_context")), cfg.get("house_margin"))
     pack = Path(cfg.get("pack") or toolchain.paths()["rule_pack"]).expanduser()
     profile = pack / cfg.get("profile", "manufacture/summit_standard.yaml")
     if not profile.exists():
@@ -1153,7 +1159,9 @@ def rules(p: Project) -> Outcome:
     """Fabricator limits, layout/silkscreen/3D/sheet hygiene, and RF routing rules from the rule pack, applied to the board."""
     from . import boardgen
     pack, std = _rule_profile(p)
-    cap, eng = std["published_capabilities"], std["engineering_defaults"]
+    # A house package may not publish every limit; a missing one is skipped and named, never guessed.
+    cap, eng = std.get("published_capabilities") or {}, std.get("engineering_defaults") or {}
+    mech, ann = cap.get("mechanical_drill") or {}, cap.get("annular_ring") or {}
     rules_cfg = p.section("rules")
     hdi_cfg = p.section("hdi")
     board = Board(p.board)
@@ -1163,6 +1171,16 @@ def rules(p: Project) -> Outcome:
     vippo_mode = hdi_mode or bool(rules_cfg.get("vippo", False))
     hdi_caps = cap.get("hdi") or {}
     findings: list[Finding] = []
+    unpublished: list[str] = []
+
+    def limit(cfg_key, value, what):
+        """The project's own setting, else the profile's value, else None (and say so)."""
+        if cfg_key in rules_cfg:
+            return float(rules_cfg[cfg_key])
+        if value is None:
+            unpublished.append(what)
+            return None
+        return float(value)
 
     has_layout_pack = (pack / "manufacture/pcb_layout_rules.yaml").is_file()
     has_drc_pack = (pack / "manufacture/drc_rules.yaml").is_file()
@@ -1172,41 +1190,42 @@ def rules(p: Project) -> Outcome:
 
     # 1. Minimum trace width, drill, and IPC Class 2 / Class 3 annular ring
     min_width = min((t.width for t in segs), default=None)
-    min_trace_limit = (
-        float(rules_cfg["min_trace_mm"]) if "min_trace_mm" in rules_cfg
-        else (float(hdi_caps.get("min_trace_mm", 0.0762)) if hdi_mode else float(eng["min_trace_mm"]))
-    )
-    if min_width is not None and min_width < min_trace_limit - 1e-6:
+    min_trace_limit = limit("min_trace_mm", hdi_caps.get("min_trace_mm", 0.0762) if hdi_mode else eng.get("min_trace_mm"),
+                            "minimum trace (min_trace_mm)")
+    if min_width is not None and min_trace_limit is not None and min_width < min_trace_limit - 1e-6:
         findings.append(Finding("rules:min_trace", f"narrowest track {min_width} mm is under {min_trace_limit} mm"))
     drills = [v.drill for v in vias]
     if drills:
         if hdi_mode:
-            hard = float(rules_cfg.get("min_drill_mm", hdi_caps.get("microvia_drill_min_mm", 0.10)))
-            pref = float(rules_cfg.get("preferred_drill_mm", hdi_caps.get("preferred_drill_mm", 0.15)))
+            hard = limit("min_drill_mm", hdi_caps.get("microvia_drill_min_mm", 0.10), "microvia drill")
+            pref = limit("preferred_drill_mm", hdi_caps.get("preferred_drill_mm", 0.15), "preferred microvia drill")
         else:
-            hard = float(rules_cfg.get("min_drill_mm", cap["mechanical_drill"]["minimum_in"] * 25.4))
-            pref = float(rules_cfg.get("preferred_drill_mm", cap["mechanical_drill"]["preferred_design_mm"]))
-        if min(drills) < hard - 1e-6:
+            hard = limit("min_drill_mm", mech["minimum_in"] * 25.4 if mech.get("minimum_in") is not None else None,
+                         "minimum mechanical drill (min_drill_mm)")
+            pref = limit("preferred_drill_mm", mech.get("preferred_design_mm"), "preferred drill (preferred_drill_mm)")
+        if hard is not None and min(drills) < hard - 1e-6:
             findings.append(Finding("rules:min_drill", f"via drill {min(drills)} mm is under the {hard:.3f} mm process limit"))
-        elif not hdi_mode and min(drills) < pref - 1e-6:
+        elif not hdi_mode and pref is not None and min(drills) < pref - 1e-6:
             n = sum(d < pref - 1e-6 for d in drills)
             findings.append(Finding("rules:preferred_drill",
                                     f"{n} via(s) at {min(drills)} mm drill, under the preferred {pref} mm", "warning"))
         ring = min((v.width - v.drill) / 2 for v in vias)
         if hdi_mode:
-            need = float(rules_cfg.get("min_annular_mm", hdi_caps.get("microvia_annular_min_mm", 0.05)))
+            need = limit("min_annular_mm", hdi_caps.get("microvia_annular_min_mm", 0.05), "microvia annular ring")
             ring_cls = "HDI"
         else:
-            need = float(rules_cfg.get("min_annular_mm", cap["annular_ring"]["class_2_min_in"] * 25.4))
+            need = limit("min_annular_mm", ann["class_2_min_in"] * 25.4 if ann.get("class_2_min_in") is not None else None,
+                         "class 2 annular ring (min_annular_mm)")
             ring_cls = "class 2"
-        if ring < need - 1e-6:
+        if need is not None and ring < need - 1e-6:
             findings.append(Finding("rules:annular_ring", f"annular ring {ring:.3f} mm is under {need:.3f} mm ({ring_cls})"))
-        elif not hdi_mode and "class_3_min_in" in (cap.get("annular_ring") or {}):
-            c3_need = float(cap["annular_ring"]["class_3_min_in"]) * 25.4
+        elif not hdi_mode and ann.get("class_3_min_in") is not None:
+            c3_need = float(ann["class_3_min_in"]) * 25.4
             if ring < c3_need - 1e-6:
                 c3_sev = "error" if int(rules_cfg.get("ipc_class", 2)) >= 3 else "warning"
                 findings.append(Finding("rules:class3_annular_ring",
-                                        f"annular ring {ring:.3f} mm is under preferred IPC Class 3 {c3_need:.4f} mm (7 mil)", c3_sev))
+                                        f"annular ring {ring:.3f} mm is under preferred IPC Class 3 {c3_need:.4f} mm "
+                                        f"({c3_need / 0.0254:.1f} mil)", c3_sev))
     else:
         ring = None
 
@@ -1448,9 +1467,14 @@ def rules(p: Project) -> Outcome:
         "missing_3d_models": missing_3d,
         "dangling_3d_models": dangling_3d,
         "stackup_confirmed": stackup_confirmed,
-        "profile": std["manufacturer"]["name"],
+        "profile": (std.get("manufacturer") or {}).get("name", ""),
         "hdi_profile": hdi_mode,
+        "limits_not_published": unpublished,
     }
+    if unpublished:
+        findings.append(Finding("rules:limit_not_published",
+                                f"{metrics['profile'] or 'the profile'} publishes no " + ", ".join(unpublished)
+                                + "; not checked. Set it under rules in edaloop.yaml once the house confirms a figure.", "warning"))
     return Outcome({**_files(p, p.board, p.project_file, fp_tbl_path), **_chain_files(p),
                     "rule_profile": _config(p, "rule_profile"),
                     "rf_config": _config(p, "rf_config"), "hdi_config": _config(p, "hdi_config")},
@@ -1882,6 +1906,31 @@ def hdi_audit(p: Project) -> Outcome:
     return Outcome({**_files(p, p.board, pairs_file), "hdi_config": _config(p, "hdi_config")}, metrics, findings)
 
 
+@check("house_rules", "verify", needs_board=True, version=1)
+def house_rules_check(p: Project) -> Outcome:
+    """The board against the fab house's own rules (rules.house in edaloop.yaml, e.g. summit/advanced/class2), each finding cited to its page."""
+    from .houserules import select, validate
+    cfg = p.section("rules")
+    inputs = {**_files(p, p.board), "house_rules_config": _config(p, "house_rules_config")}
+    if not cfg.get("house"):
+        return Outcome(inputs, {"configured": False}, [], summary="no rules.house in edaloop.yaml; nothing to check against")
+    rules = select(cfg["house"], context=cfg.get("house_context"))
+    res = validate.validate(p.board, rules)
+    findings = [Finding(f"house:{v['key']}",
+                        f"{v['message']}: {v['measured']} against {v['limit']}"
+                        + (f" ({v['count']} places, e.g. {v['where']})" if v["count"] > 1 else f" ({v['where']})")
+                        + f". {v['citation']}", v["severity"]) for v in res["violations"]]
+    if not res["signed_off"] and rules.package.data.get("default_status") == "draft":
+        findings.append(Finding("house:not_signed_off",
+                                f"nobody has signed off {rules.package.name}'s package, so its values are drafts and the findings "
+                                f"above are warnings, not errors. Check it against the document, then "
+                                f"`edaloop rules signoff {rules.package.id} --by NAME`.", "warning"))
+    metrics = {"configured": True, "selector": rules.selector, "package_digest": res["package_digest"],
+               "signed_off": res["signed_off"],
+               "errors": res["counts"]["error"], "warnings": res["counts"]["warning"], "not_checked": res["not_checked"]}
+    return Outcome(inputs, metrics, findings)
+
+
 @check("hsi_integrity", "verify", needs_board=True, version=2)
 def hsi_integrity_check(p: Project) -> Outcome:
     """Audit HSI diff pairs and clocks for split-plane crossings, return vias at layer changes, and 3W/5W crosstalk."""
@@ -2223,6 +2272,21 @@ def _requirements_digest(p: Project) -> str:
     return _digest([p.cfg.get("requirements"), read])
 
 
+def _house_package_digest(selector: str) -> str:
+    from .houserules import select
+    return select(selector).package.digest()
+
+
+def _house_rules_digest(p: Project) -> str:
+    """The selection and the package's own digest: rebuilding the package from a newer document makes evidence stale."""
+    cfg = p.section("rules")
+    if not cfg.get("house"):
+        return _digest(None)
+    from .houserules import select
+    rules = select(cfg["house"], context=cfg.get("house_context"))
+    return _digest([rules.selector, rules.package.digest(), cfg.get("house_context")])
+
+
 # Every input that isn't a file, and how to work out its digest again now. A check records a key through
 # _config, and current_inputs recomputes it from here, so the two can't drift apart. A key missing from
 # this table makes evidence stale, and a key that can no longer be worked out does too.
@@ -2244,7 +2308,9 @@ CONFIG_DIGESTS = {
     "stages": lambda p: _digest(p.section("cascade")),
     "rule_profile": lambda p: _digest([_rule_profile(p)[1], p.section("rules")]),
     "spice_config": _spice_digest,
-    "hdi_config": lambda p: _digest(p.section("hdi")),
+    "hdi_config": lambda p: (_digest(p.section("hdi")) if not p.section("hdi").get("house")
+                             else _digest([p.section("hdi"), _house_package_digest(p.section("hdi")["house"])])),
+    "house_rules_config": _house_rules_digest,
     "hsi_integrity_config": lambda p: _digest([p.section("hdi"), p.section("route")]),
     "pin_contracts_config": lambda p: _digest(p.section("pin_contracts")),
     "pdn_config": lambda p: _digest(p.section("pdn")),
