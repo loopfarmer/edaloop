@@ -16,6 +16,7 @@ _NETCLASS_B = re.compile(r"B\s*\.\s*(?:NetClass|netclass)\s*==\s*['\"]([^'\"]+)[
 _SINGLE_NETCLASS = re.compile(r"(?:A|B)\s*\.\s*(?:NetClass|netclass)\s*==\s*['\"]([^'\"]+)['\"]")
 _LAYER_COND = re.compile(r"A\s*\.\s*Layer\s*==\s*['\"]([^'\"]+)['\"]")
 _REF_COND = re.compile(r"A\s*\.\s*Reference\s*(?:==|match)\s*['\"]([^'\"]+)['\"]")
+_VIA_POLICY_COMMENT = re.compile(r"#\s*via_policy\s*:\s*([A-Za-z0-9_.-]+)")
 
 
 def _parse_mm(raw: str) -> float:
@@ -54,6 +55,8 @@ class CustomRuleSet:
     courtyard_overrides: list[CourtyardOverrideRule] = field(default_factory=list)
     edge_clearance_mm: float | None = None
     hole_clearance_mm: float | None = None
+    via_policy: str | None = None
+    via_weld_hole_gap_mm: float | None = None
     raw_rules: list[dict] = field(default_factory=list)
 
     def to_boardroute_clearances(self) -> list[dict]:
@@ -81,11 +84,14 @@ def parse_dru(source: str | Path) -> CustomRuleSet:
         return CustomRuleSet()
 
     # Strip KiCad line comments (`# ...`) outside strings before S-expr parsing.
+    m_vp = _VIA_POLICY_COMMENT.search(text)
     cleaned_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
     wrapped = "(\n" + "\n".join(cleaned_lines) + "\n)"
     nodes = parse_sexpr(wrapped)
 
     ruleset = CustomRuleSet()
+    if m_vp:
+        ruleset.via_policy = m_vp.group(1).strip()
     for node in nodes:
         if not isinstance(node, list) or not node:
             continue
@@ -133,6 +139,10 @@ def parse_dru(source: str | Path) -> CustomRuleSet:
                 ruleset.edge_clearance_mm = max(ruleset.edge_clearance_mm or 0.0, min_mm)
             elif ctype == "hole_clearance" and min_mm is not None and not _SINGLE_NETCLASS.search(cond):
                 ruleset.hole_clearance_mm = max(ruleset.hole_clearance_mm or 0.0, min_mm)
+                if "Via" in cond or "Mask_Dam" in name:
+                    ruleset.via_weld_hole_gap_mm = min_mm
+                    if not ruleset.via_policy:
+                        ruleset.via_policy = "option1_hybrid"
             if ctype in ("clearance", "edge_clearance", "hole_clearance") and min_mm is not None:
                 ma = _NETCLASS_A.search(cond)
                 mb = _NETCLASS_B.search(cond)
@@ -210,6 +220,17 @@ def generate_dru(
                 '  (severity error))',
                 "",
             ]
+        if rules.via_policy in ("option1_hybrid", "no_vippo"):
+            dam_mm = float(rules.via_weld_hole_gap_mm if rules.via_weld_hole_gap_mm is not None else 0.18)
+            lines = [f"# via_policy: {rules.via_policy}", "# small_pad_minor_max_mm: 1.25", *lines] + [
+                '(rule "Non_VIPPO_Small_Pad_Hole_Mask_Dam"',
+                f'  (constraint hole_clearance (min {dam_mm:.3f}mm))',
+                "  (condition \"A.Type == 'Via' && B.Type == 'Pad' && B.PadType == 'SMD' && B.NetName == 'GND'\")",
+                "  (severity error))",
+                "",
+            ]
+        elif rules.via_policy:
+            lines = [f"# via_policy: {rules.via_policy}", *lines]
         return "\n".join(lines).rstrip() + "\n"
 
     cfg = dict(rules or {})
@@ -300,6 +321,19 @@ def generate_dru(
             "  (severity error))",
             "",
         ]
+    via_policy = str(cfg.get("via_policy") or "")
+    if via_policy in ("option1_hybrid", "no_vippo"):
+        dam_mm = float(cfg.get("via_weld_hole_gap_mm", 0.18))
+        small_max = float(cfg.get("small_pad_minor_max_mm", 1.25))
+        lines = [f"# via_policy: {via_policy}", f"# small_pad_minor_max_mm: {small_max:.2f}", *lines] + [
+            '(rule "Non_VIPPO_Small_Pad_Hole_Mask_Dam"',
+            f'  (constraint hole_clearance (min {dam_mm:.3f}mm))',
+            "  (condition \"A.Type == 'Via' && B.Type == 'Pad' && B.PadType == 'SMD' && B.NetName == 'GND'\")",
+            "  (severity error))",
+            "",
+        ]
+    elif via_policy:
+        lines = [f"# via_policy: {via_policy}", *lines]
     return "\n".join(lines).rstrip() + "\n"
 
 

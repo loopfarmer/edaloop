@@ -25,7 +25,11 @@ LAND_PATTERNS = [
     (r"^QPL9547", {"paddle": {"9": (2, 2)}, "per_ground_pin": 1, "drawing": "Qorvo QPL9547 2x2mm DFN-8"}),
     (r"^TQP3M9037", {"paddle": {"9": (2, 2)}, "per_ground_pin": 1, "drawing": "Qorvo TQP3M9037 2x2mm DFN-8"}),
     (r"^PGA-103\+?", {"paddle": {"4": (2, 2)}, "per_ground_pin": 1, "drawing": "Mini-Circuits SOT-89 Thermal Tab"}),
-    (r"^PE43711", {"paddle": {"25": (3, 3)}, "per_ground_pin": 1, "drawing": "pSemi PE43711 4x4mm QFN-24"}),
+    (r"^PHA-1H\+?", {"paddle": {"4": (2, 2)}, "per_ground_pin": 1, "drawing": "Mini-Circuits SOT-89 High-Power LNA"}),
+    (r"^PE4371(1|2)", {"paddle": {"25": (3, 3)}, "per_ground_pin": 1, "drawing": "pSemi PE4371x 4x4mm QFN-24"}),
+    (r"^DG1677", {"paddle": {"9": (2, 2)}, "per_ground_pin": 1, "drawing": "Skyworks/Broadcom RF Limiter 2x2mm DFN"}),
+    (r"^LFCN-(530|630)\+?", {"per_ground_pin": 2, "drawing": "Mini-Circuits FV1206-7 LTCC Lowpass"}),
+    (r"^TPS7B81", {"paddle": {"7": (2, 2)}, "per_ground_pin": 1, "drawing": "TI TPS7B81 2x2mm WSON-6"}),
 ]
 # An RF connector, by its footprint, part number or value. Its ground pads are where the cable's shield meets the
 # board, so they get as many vias as fit. General RF practice, not a maker's drawing: no connector here has one
@@ -42,6 +46,18 @@ DEFAULTS = {"fence_band_mm": 1.5, "fence_line_mm": 0.58, "fence_min_seg_mm": 0.2
             "connector_ground_vias": "fill", "connector_ground_min_vias": 2,
             # Automatic exposed-pad thermal via grid & power-scaled thermal welding
             "thermal_ep_min_mm": 1.5, "thermal_via_pitch_mm": 1.0, "thermal_watts_per_via": 0.2,
+            # Option-1 Hybrid Via-Welding & VIPPO policy (locked across R3.1 4L vs 12L/14L HDI):
+            # - "option1_hybrid": zero non-VIPPO drills inside small SMD pads; twin outer-edge tangent annulus welds
+            #   with >= 0.18 mm LPI solder-mask dam on 4L RF; open 0.20-0.26 mm paddle arrays with 40-60% segmented paste.
+            "via_policy": "option1_hybrid",
+            "via_weld_hole_gap_mm": 0.18,
+            "via_mask_dam_error_mm": 0.10,
+            "via_mask_dam_warn_mm": 0.15,
+            "small_pad_minor_max_mm": 1.25,
+            "small_pad_area_max_mm2": 0.65,
+            "shunt_twin_weld_vias": True,
+            "paddle_paste_min_ratio": 0.40,
+            "paddle_paste_max_ratio": 0.60,
             # A number puts a shunt tap's RF pad beside the line, this far from the line's edge to the pad's edge, on a stub of the line.
             # {REF: mm} does it for the taps named only, as `describe` writes for a board with some taps beside the line and some on it.
             # 0.1 mm is a common fabricator's minimum solder-mask web, which keeps the land's opening off the line: an assumption, so check

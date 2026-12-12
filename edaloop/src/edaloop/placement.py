@@ -494,13 +494,15 @@ def critique(board: Board, chains: list, width: float = 0.3, net_width: dict | N
 
 
 def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[str], cfg: dict, weights: dict) -> tuple[dict, list[tuple], float]:
-    """Mixed-weighting physical & electrical placement guidelines (HSI, power IR, decoupling proximity, thermal crowding)."""
+    """Mixed-weighting physical & electrical placement guidelines (HSI, power IR, decoupling proximity, thermal crowding, ground-weld clearance)."""
     hsi_pairs = cfg.get("hsi_pairs") or []
     power_rails = cfg.get("power_rails") or []
     part_watts = cfg.get("part_watts") or {}
     proximity = cfg.get("proximity") or []
     moats = cfg.get("moats") or []
-    if not (hsi_pairs or power_rails or part_watts or proximity or moats):
+    weld_gap = cfg.get("via_weld_hole_gap_mm")
+    weld_w = float(weights.get("ground_weld_blocked", 0.0) or 0.0)
+    if not (hsi_pairs or power_rails or part_watts or proximity or moats or (weld_gap is not None and weld_w > 0.0)):
         return {}, [], 0.0
 
     findings: list[tuple] = []
@@ -619,6 +621,42 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
             findings.append((f"placement:moat:{name}:{ref}",
                              f"{ref} puts {', '.join(sorted(nets)[:4])} across the {name} isolation moat", "error"))
 
+    ground_weld_blocked = 0
+    if weld_gap is not None and weld_w > 0.0:
+        via_r = float(cfg.get("via_pad_mm", 0.62)) * 0.5
+        drill_r = float(cfg.get("via_drill_mm", 0.26)) * 0.5
+        clr = float(cfg.get("clearance_mm", 0.20))
+        off = drill_r + float(weld_gap)
+        all_pads = [p for pads in by_ref.values() for p in pads]
+        for ref, own in by_ref.items():
+            if len(own) != 2:
+                continue
+            gnd_pads = [p for p in own if p.net in ground]
+            sig_pads = [p for p in own if p.net not in ground]
+            if not gnd_pads or not sig_pads:
+                continue
+            gp = gnd_pads[0]
+            foreign = [p for p in all_pads if p.net not in ground]
+            ux, uy = gp.x - sig_pads[0].x, gp.y - sig_pads[0].y
+            norm = math.hypot(ux, uy) or 1.0
+            ux, uy = ux / norm, uy / norm
+            vx_cands = [
+                (gp.x + ux * (max(gp.hx, gp.hy) + off), gp.y + uy * (max(gp.hx, gp.hy) + off)),
+                (gp.x - uy * (min(gp.hx, gp.hy) + off), gp.y + ux * (min(gp.hx, gp.hy) + off)),
+                (gp.x + uy * (min(gp.hx, gp.hy) + off), gp.y - ux * (min(gp.hx, gp.hy) + off)),
+            ]
+            has_room = any(
+                all(max(abs(cx - fp.x) - fp.hx, 0.0) ** 2 + max(abs(cy - fp.y) - fp.hy, 0.0) ** 2 >= (via_r + clr) ** 2 for fp in foreign)
+                for cx, cy in vx_cands
+            )
+            if not has_room:
+                ground_weld_blocked += 1
+                findings.append((
+                    f"placement:ground_weld:{gp.ref}.{gp.num}",
+                    f"{gp.ref}.{gp.num}: outer-edge tangent-weld via site (>= {float(weld_gap):.2f} mm LPI dam) is blocked by adjacent non-GND copper",
+                    "warning",
+                ))
+
     extra_cost = (
         float(weights.get("proximity_mm", 2.0)) * proximity_excess
         + float(weights.get("moat_crossing", 25.0)) * moat_crossings
@@ -627,6 +665,7 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
         + float(weights.get("power_ir_mm_a", 1.0)) * power_ir_mm_a
         + float(weights.get("thermal_crowding", 2.0)) * thermal_crowding
         + float(weights.get("decoupling_mm", 1.5)) * decoupling_excess
+        + weld_w * ground_weld_blocked
     )
     extra_metrics = {
         "hsi_length_mm": round(hsi_len_total, 2),
@@ -636,6 +675,7 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
         "thermal_crowding": round(thermal_crowding, 3),
         "proximity_excess_mm": round(proximity_excess, 2),
         "moat_crossings": moat_crossings,
+        "ground_weld_blocked": ground_weld_blocked,
     }
     return extra_metrics, findings, extra_cost
 

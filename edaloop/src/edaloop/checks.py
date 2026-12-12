@@ -1148,6 +1148,65 @@ def _paper_dims_mm(tree: list) -> tuple[str, float, float] | None:
     return None
 
 
+def _smd_pads_with_rot(board: Board) -> tuple[list[dict], dict[str, dict[str, float]]]:
+    """Return single-sided SMD copper pads in exact local frame (`w`, `h`, `rot`) and per-footprint paste totals."""
+    from .pcbfile import _child, _val, footprint_pose
+    numbered = {x[1]: x[2] for x in board.tree if isinstance(x, list) and x and x[0] == "net" and len(x) > 2}
+    pads_out: list[dict] = []
+    paste_area_by_ref: dict[str, dict[str, float]] = {}
+    for fp in board.tree:
+        if not (isinstance(fp, list) and fp and fp[0] == "footprint"):
+            continue
+        fx, fy, frot = footprint_pose(fp)
+        props = [x for x in fp if isinstance(x, list) and x and x[0] == "property" and len(x) > 2 and x[1] == "Reference"]
+        ref = props[0][2] if props else (_val(fp, "fp_text") or "?")
+        th = math.radians(frot)
+        for pad in (x for x in fp if isinstance(x, list) and x and x[0] == "pad"):
+            layers_nd = _child(pad, "layers")
+            layers = [str(l) for l in (layers_nd[1:] if layers_nd else [])]
+            size = _child(pad, "size")
+            if not size or len(size) < 3:
+                continue
+            w, h = float(size[1]), float(size[2])
+            if ("F.Paste" in layers or "B.Paste" in layers) and not any(l.endswith(".Cu") for l in layers):
+                side = "F" if "F.Paste" in layers else "B"
+                paste_area_by_ref.setdefault(ref, {})[side] = paste_area_by_ref.get(ref, {}).get(side, 0.0) + w * h
+                continue
+            copper = [l for l in layers if l.endswith(".Cu")]
+            if not copper or (("F.Cu" in copper) == ("B.Cu" in copper)):
+                continue
+            pat = _child(pad, "at")
+            px, py = float(pat[1]), float(pat[2])
+            prot = float(pat[3]) if len(pat) > 3 else frot
+            n = _child(pad, "net")
+            net_name = numbered.get(n[-1], n[-1]) if n else ""
+            pads_out.append({
+                "ref": ref,
+                "name": f"{ref}.{pad[1]}",
+                "net": net_name,
+                "x": round(fx + px * math.cos(th) + py * math.sin(th), 5),
+                "y": round(fy - px * math.sin(th) + py * math.cos(th), 5),
+                "w": w,
+                "h": h,
+                "rot": prot,
+                "shape": str(pad[3] if len(pad) > 3 else "rect"),
+                "layers": copper,
+                "paste_layers": [l for l in layers if l in ("F.Paste", "B.Paste")],
+            })
+    return pads_out, paste_area_by_ref
+
+
+def _rot_pad_edge_dist(pad: dict, vx: float, vy: float) -> float:
+    """Exact distance from point `(vx, vy)` to the rotated pad rectangle (0.0 inside copper)."""
+    t = math.radians(pad["rot"])
+    dx, dy = vx - pad["x"], vy - pad["y"]
+    u = dx * math.cos(t) - dy * math.sin(t)
+    v = dx * math.sin(t) + dy * math.cos(t)
+    if pad.get("shape") == "circle":
+        return max(0.0, math.hypot(u, v) - min(pad["w"], pad["h"]) / 2.0)
+    return math.hypot(max(abs(u) - pad["w"] / 2.0, 0.0), max(abs(v) - pad["h"] / 2.0, 0.0))
+
+
 @check("rules", "verify", version=2)
 def rules(p: Project) -> Outcome:
     """Fabricator limits, layout/silkscreen/3D/sheet hygiene, and RF routing rules from the rule pack, applied to the board."""
@@ -1210,25 +1269,91 @@ def rules(p: Project) -> Outcome:
     else:
         ring = None
 
-    # 2. Non-VIPPO unfilled via-in-pad prohibition on ordinary SMD component leads
+    rf_layout_cfg = p.section("rf_layout")
+    via_policy = str(rules_cfg.get("via_policy") or rf_layout_cfg.get("via_policy") or ("type_vii_vippo" if vippo_mode else "option1_hybrid"))
+    small_minor_max = float(rf_layout_cfg.get("small_pad_minor_max_mm", 1.25))
+    small_area_max = float(rf_layout_cfg.get("small_pad_area_max_mm2", 0.65))
+    dam_err_mm = float(rf_layout_cfg.get("via_mask_dam_error_mm", 0.10))
+    dam_warn_mm = float(rf_layout_cfg.get("via_mask_dam_warn_mm", 0.15))
+
+    # 2. Option-1 Via-Welding & Non-VIPPO Via-in-Pad Policy (exact rotated pad + drill-wall intrusion check)
     via_in_pad_hits: list[str] = []
-    if not vippo_mode and has_layout_pack and vias:
-        smd_pads = [
-            pad for pad in board.all_pads()
-            if ("F.Cu" in pad["layers"]) != ("B.Cu" in pad["layers"])
-            and min(pad["hw"] * 2.0, pad["hh"] * 2.0) < 1.5
-        ]
-        for v in vias:
-            vx, vy = v.start
-            for pad in smd_pads:
-                if abs(vx - pad["x"]) <= pad["hw"] + 1e-4 and abs(vy - pad["y"]) <= pad["hh"] + 1e-4:
-                    via_in_pad_hits.append(f"{pad['name']}@({vx:.2f},{vy:.2f})")
-                    break
+    via_mask_dam_hits: list[str] = []
+    via_mask_dam_errs: list[str] = []
+    exposed_paddle_via_count = 0
+    if has_layout_pack and vias:
+        smd_rot_pads, paste_area_by_ref = _smd_pads_with_rot(board)
+        paddle_paste_over: list[str] = []
+        for pad in smd_rot_pads:
+            area = pad["w"] * pad["h"]
+            minor = min(pad["w"], pad["h"])
+            is_small_smd = minor < small_minor_max and area < small_area_max
+            is_gnd = pad["net"] == "GND"
+            is_exposed_paddle = is_gnd and not is_small_smd
+            side_ch = "F" if "F.Cu" in pad["layers"] else "B"
+            paddle_drills = 0
+            for v in vias:
+                vx, vy = v.start
+                if not (("F.Cu" in pad["layers"] and ("F.Cu" in v.layers or v.via_type == "thru")) or
+                        ("B.Cu" in pad["layers"] and ("B.Cu" in v.layers or v.via_type == "thru"))):
+                    continue
+                ed = _rot_pad_edge_dist(pad, vx, vy)
+                drill_r = v.drill / 2.0
+                if not vippo_mode:
+                    if is_exposed_paddle:
+                        if ed <= 1e-4:
+                            paddle_drills += 1
+                    elif is_small_smd or not is_gnd:
+                        if ed < drill_r - 1e-4:
+                            via_in_pad_hits.append(f"{pad['name']}@({vx:.2f},{vy:.2f})")
+                        elif is_gnd and ed < drill_r + dam_warn_mm - 1e-4 and ed - drill_r >= -1e-4:
+                            dam_gap = round(ed - drill_r, 3)
+                            tag = f"{pad['name']}(dam={dam_gap:.3f}mm)"
+                            via_mask_dam_hits.append(tag)
+                            if dam_gap < dam_err_mm - 1e-4:
+                                via_mask_dam_errs.append(tag)
+                elif is_exposed_paddle and ed <= 1e-4:
+                    paddle_drills += 1
+            exposed_paddle_via_count += paddle_drills
+            if not vippo_mode and paddle_drills > 0 and area > 0:
+                if pad["paste_layers"] and f"{side_ch}.Paste" in pad["paste_layers"]:
+                    paddle_paste_over.append(f"{pad['name']}(100% solid)")
+                elif side_ch in paste_area_by_ref.get(pad["ref"], {}):
+                    ratio = paste_area_by_ref[pad["ref"]][side_ch] / area
+                    if ratio > 0.75:
+                        paddle_paste_over.append(f"{pad['name']}({ratio:.0%})")
         if via_in_pad_hits:
             findings.append(Finding(
                 "rules:via_in_pad",
-                f"{len(via_in_pad_hits)} via(s) placed inside non-paddle SMD pad(s) without VIPPO process enabled: "
+                f"{len(via_in_pad_hits)} unfilled drill(s) intrude into small or non-GND SMD pad(s) without Type VII VIPPO: "
                 f"{', '.join(via_in_pad_hits[:8])}{' and more' if len(via_in_pad_hits) > 8 else ''}",
+            ))
+        if via_mask_dam_errs:
+            findings.append(Finding(
+                "rules:via_mask_dam",
+                f"{len(via_mask_dam_errs)} ground-weld via(s) breach minimum {dam_err_mm:.2f} mm LPI solder-mask dam: "
+                f"{', '.join(via_mask_dam_errs[:8])}",
+                "error",
+            ))
+        elif via_mask_dam_hits:
+            findings.append(Finding(
+                "rules:via_mask_dam",
+                f"{len(via_mask_dam_hits)} ground-weld via(s) have tight LPI mask dam (< {dam_warn_mm:.2f} mm): "
+                f"{', '.join(via_mask_dam_hits[:8])}",
+                "warning",
+            ))
+        if paddle_paste_over:
+            findings.append(Finding(
+                "rules:paddle_paste_ratio",
+                f"{len(paddle_paste_over)} open-via exposed paddle(s) exceed 75% paste coverage (recommend 40-60% windowed stencil): "
+                f"{', '.join(paddle_paste_over[:8])}",
+                "warning",
+            ))
+        if not vippo_mode and str(rules_cfg.get("paddle_via_treatment") or "").lower() in ("type_iii", "type_iv", "bottom_tented"):
+            findings.append(Finding(
+                "rules:tented_paddle_via",
+                "IPC-4761 Type III/IV bottom-tented paddle vias trap reflow gas and cause solder-balling/voiding; use open vias w/ 40-60% stencil or Type VII VIPPO",
+                "error",
             ))
 
     # 3. RF right-angle bends
@@ -1441,7 +1566,10 @@ def rules(p: Project) -> Outcome:
         "min_annular_mm": round(ring, 4) if ring is not None else None,
         "min_copper_to_edge_mm": min_copper_edge,
         "min_via_to_edge_mm": min_via_edge,
+        "via_policy": via_policy,
         "via_in_pad_hits": via_in_pad_hits,
+        "via_mask_dam_hits": via_mask_dam_hits,
+        "exposed_paddle_via_count": exposed_paddle_via_count,
         "board_at_origin": board_at_origin,
         "sheet_framed": sheet_framed,
         "hidden_references": sorted(hidden_refs),

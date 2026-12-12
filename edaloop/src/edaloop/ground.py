@@ -15,12 +15,74 @@ import yaml
 from . import rf_rules, route_classes, toolchain
 from .pcbfile import Board
 
-VIA, DRILL = 0.61, 0.254     # the fabricator's preferred drill, with its 0.178 mm annular ring
+VIA, DRILL = 0.62, 0.254     # 0.183 mm annular ring: outer annulus welds cleanly while drill wall keeps >= 0.18 mm LPI dam
 RADIUS = VIA / 2
 CLEAR = 0.2                 # copper to copper, the net class
-STUB = 0.2                  # a ground stub off a fine-pitch pin
-WELD = RADIUS - DRILL / 2 - 0.02   # how far a via's ring overlaps its pad's edge. The hole stays just outside, so the pad's solder can't wick into it
+STUB = 0.25                 # short full-width bridge strap for tangent annulus weld / fine-pitch stub
+WELD_HOLE_GAP_MM = 0.18     # minimum LPI solder-mask dam between SMD pad copper edge and open via drill wall
+# Historical name kept as alias: positive overlap when hole_gap < annular_ring; slightly <= 0 when hole_gap >= annular_ring
+WELD = RADIUS - DRILL / 2 - WELD_HOLE_GAP_MM
 HOLE_PITCH = 0.6            # via to via, centres
+
+
+def tangent_weld_offset_mm(via_d: float = VIA, drill_d: float = DRILL, hole_gap_mm: float = WELD_HOLE_GAP_MM) -> float:
+    """Center offset beyond an SMD pad edge so the drill wall stays >= hole_gap_mm behind the LPI mask dam."""
+    return float(drill_d) / 2.0 + float(hole_gap_mm)
+
+
+def paddle_paste_windows(
+    pad_w: float,
+    pad_h: float,
+    via_offsets: list[tuple[float, float]] | None = None,
+    *,
+    via_drill: float = DRILL,
+    target_ratio: float = 0.50,
+    clearance_mm: float = 0.15,
+) -> list[dict]:
+    """Return 40-60% segmented paste stencil windows inside an exposed paddle avoiding open thermal via barrels."""
+    pad_w, pad_h = float(pad_w), float(pad_h)
+    margin = 0.08
+    usable_w = max(0.0, pad_w - 2.0 * margin)
+    usable_h = max(0.0, pad_h - 2.0 * margin)
+    if usable_w < 0.25 or usable_h < 0.25:
+        return []
+    keepout_r = float(via_drill) / 2.0 + float(clearance_mm)
+    vias = list(via_offsets or ())
+    nx = 2 if usable_w >= 1.1 else 1
+    ny = 2 if usable_h >= 1.1 else 1
+    if usable_w >= 2.2:
+        nx = 3
+    if usable_h >= 2.2:
+        ny = 3
+    cell_w = usable_w / nx
+    cell_h = usable_h / ny
+    scale = math.sqrt(max(0.40, min(0.60, float(target_ratio))))
+    windows = []
+    for ix in range(nx):
+        for iy in range(ny):
+            cx = -usable_w / 2.0 + (ix + 0.5) * cell_w
+            cy = -usable_h / 2.0 + (iy + 0.5) * cell_h
+            ww = max(0.20, cell_w * scale)
+            wh = max(0.20, cell_h * scale)
+            # Shrink/skip any pane overlapped by a thermal via drill + pull-back clearance
+            if any(abs(cx - vx) < ww / 2.0 + keepout_r and abs(cy - vy) < wh / 2.0 + keepout_r for vx, vy in vias):
+                # Pull pane slightly inward away from nearest via center if room remains, else split/shrink
+                ww2, wh2 = cell_w * 0.52, cell_h * 0.52
+                if ww2 >= 0.20 and wh2 >= 0.20 and not any(
+                    abs(cx - vx) < ww2 / 2.0 + keepout_r * 0.7 and abs(cy - vy) < wh2 / 2.0 + keepout_r * 0.7
+                    for vx, vy in vias
+                ):
+                    ww, wh = ww2, wh2
+                else:
+                    continue
+            windows.append({"cx": round(cx, 4), "cy": round(cy, 4), "w": round(ww, 4), "h": round(wh, 4)})
+    if not windows:
+        # Single edge-recessed window pair along perimeter when central drills pack tightly
+        ww = round(min(usable_w * 0.35, usable_w), 4)
+        wh = round(min(usable_h * 0.72, usable_h), 4)
+        if ww >= 0.20 and wh >= 0.20:
+            windows.append({"cx": 0.0, "cy": 0.0, "w": ww, "h": wh})
+    return windows
 PLACEMENT_FAULTS = {"clearance", "hole_clearance", "hole_to_hole", "shorting_items", "items_not_allowed",
                     "copper_edge_clearance", "tracks_crossing", "track_dangling"}
 
@@ -158,18 +220,23 @@ def _planned_lines(bench: dict, facts: dict, board: Board | None = None) -> list
     return lines
 
 
-def _candidates(pad: dict, bias_from: tuple) -> list[tuple]:
-    """Points on each edge of a pad, welded to it, the side facing away from the RF line first."""
+def _candidates(pad: dict, bias_from: tuple, *, hole_gap_mm: float = WELD_HOLE_GAP_MM) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Points on each edge of a pad at tangent-annulus mask-dam distance, sorted away from the RF line first.
+
+    Returns tuples of ((vx, vy), (edge_x, edge_y)) so callers can emit a copper bridge strap if off >= RADIUS.
+    """
     out = []
     half_w, half_h = pad["w"] / 2, pad["h"] / 2
-    off = RADIUS - WELD
+    off = tangent_weld_offset_mm(VIA, DRILL, hole_gap_mm)
     along_v = [0.0] + [s * d for d in (0.2, 0.4, 0.6, 0.8) if d < half_h for s in (1, -1)]
     along_u = [0.0] + [s * d for d in (0.2, 0.4, 0.6, 0.8) if d < half_w for s in (1, -1)]
     for v in along_v:
-        out += [_from_pad(pad, half_w + off, v), _from_pad(pad, -half_w - off, v)]
+        out.append((_from_pad(pad, half_w + off, v), _from_pad(pad, half_w, v)))
+        out.append((_from_pad(pad, -half_w - off, v), _from_pad(pad, -half_w, v)))
     for u in along_u:
-        out += [_from_pad(pad, u, half_h + off), _from_pad(pad, u, -half_h - off)]
-    return sorted(out, key=lambda p: -min(_seg_gap(p, a, b) for a, b, _ in bias_from) if bias_from else 0)
+        out.append((_from_pad(pad, u, half_h + off), _from_pad(pad, u, half_h)))
+        out.append((_from_pad(pad, u, -half_h - off), _from_pad(pad, u, -half_h)))
+    return sorted(out, key=lambda item: -min(_seg_gap(item[0], a, b) for a, b, _ in bias_from) if bias_from else 0)
 
 
 def _load(p) -> tuple[dict, dict]:
@@ -319,6 +386,18 @@ def pad_vias(p) -> dict:
     field = Field(facts, [], [], lines)
     placed, bare, stubs = [], [], []
     rf_layout = {**rf_rules.DEFAULTS, **p.section("rf_layout")}
+    hole_gap_mm = float(rf_layout.get("via_weld_hole_gap_mm", WELD_HOLE_GAP_MM))
+    twin_shunts = bool(rf_layout.get("shunt_twin_weld_vias", True))
+    shunt_gnd_pads: set[str] = set()
+    if twin_shunts:
+        pads_by_ref: dict[str, list[dict]] = {}
+        for pad in facts["pads"]:
+            pads_by_ref.setdefault(pad["ref"], []).append(pad)
+        for ref, own in pads_by_ref.items():
+            if len(own) == 2 and any(q["net"] == "GND" for q in own) and any(q["net"] and q["net"] != "GND" for q in own):
+                for q in own:
+                    if q["net"] == "GND" and (q.get("drill") or 0) <= 0:
+                        shunt_gnd_pads.add(f"{ref}.{q['pad']}")
     patterned = maker_patterns(bench, facts, cfg, rf_layout)
     auto_paddles, extra_thermal = auto_thermal_paddles(bench, facts, patterned["paddle"], rf_layout)
     all_paddles = {**auto_paddles, **patterned["paddle"]}
@@ -358,18 +437,24 @@ def pad_vias(p) -> dict:
         name = f"{pad['ref']}.{pad['pad']}"
         if pad["net"] != "GND" or name in paddles or not (pad.get("front") or pad.get("back")):
             continue
-        asked = counts.get(name, counts.get(pad["ref"], 1))
+        default_ask = 2 if name in shunt_gnd_pads else 1
+        asked = counts.get(name, counts.get(pad["ref"], default_ask))
         # "fill" takes every welded site that clears. Short of the floor, it's reported like any other count.
         fill = str(asked).lower() == "fill"
         want = math.inf if fill else int(asked)
-        need = int(rf_layout["connector_ground_min_vias"]) if fill else want
+        need = int(rf_layout["connector_ground_min_vias"]) if fill else (1 if name in shunt_gnd_pads and name not in counts else want)
         got = 0
-        for x, y in _candidates(pad, [(a, b, h) for a, b, h in lines]):
+        pad_layer = "F.Cu" if pad.get("front", True) else "B.Cu"
+        off_now = tangent_weld_offset_mm(VIA, DRILL, hole_gap_mm)
+        for (x, y), (ex, ey) in _candidates(pad, [(a, b, h) for a, b, h in lines], hole_gap_mm=hole_gap_mm):
             if got >= want:
                 break
             if field.clear(x, y):
                 placed.append((x, y))
                 field.vias.append((x, y))
+                if off_now >= RADIUS - 0.015:
+                    stubs.append({"net": "GND", "start": [round(ex, 4), round(ey, 4)],
+                                  "end": [round(x, 4), round(y, 4)], "width": STUB, "layer": pad_layer})
                 got += 1
         if got < need:
             # A fine-pitch pin has no room for a welded via. Take a short stub off its end to the nearest via that fits.
