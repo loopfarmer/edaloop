@@ -626,27 +626,70 @@ def write_package(pkg: dict, out_dir: Path | None = None) -> Path:
     return p
 
 
-def compare(built: dict, reference: dict) -> list[str]:
-    """Where two packages disagree on a resolved value, for every tier and class, as sentences."""
+def compare_records(built: dict, reference: dict, *, stand_in_tier: bool = False) -> list[dict]:
+    """Where two packages disagree on a resolved value, for every tier and class, as records.
+
+    Each record has `tier`, `ipc_class`, `process`, `key`, `built`, `reference` and `kind`: `differs`,
+    `absent_in_built`, `absent_in_reference`, or `tier_missing` (a reference tier the built package lacks; `key`
+    is None). With `stand_in_tier`, a missing tier is compared using the built package's first tier instead, and
+    each record says so in `built_tier`: an ingested draft usually has one unnamed tier."""
     a, b = model.Package(built), model.Package(reference)
-    diffs = []
-    for t in [t for t in b.tier_order if t in a.tier_order] or b.tier_order[:1]:
+    out: list[dict] = []
+    for t in b.tier_order:
+        bt = t
+        if t not in a.tier_order:
+            if not stand_in_tier or not a.tier_order:
+                out.append({"tier": t, "ipc_class": None, "process": None, "key": None, "built": None,
+                            "reference": None, "kind": "tier_missing", "built_tier": None})
+                continue
+            bt = a.tier_order[0]
         for c in [c for c in b.ipc_classes if c in a.ipc_classes]:
-            for proc in [None, *(set(reference.get("processes") or {}) & set(built.get("processes") or {}))]:
-                ra = a.resolve(t if t in a.tier_order else a.tier_order[0], c, proc)
+            for proc in [None, *sorted(set(reference.get("processes") or {}) & set(built.get("processes") or {}))]:
+                ra = a.resolve(bt, c, proc)
                 rb = b.resolve(t, c, proc)
                 for key in sorted(set(ra.rules) | set(rb.rules)):
                     x, y = ra.rules.get(key), rb.rules.get(key)
-                    vx, vy = (x.value if x else "absent"), (y.value if y else "absent")
+                    vx, vy = (x.value if x else None), (y.value if y else None)
                     # same number to the precision it was printed in (0.063 in is 1.6002 mm, printed beside it as 1.6 mm)
                     if isinstance(vx, (int, float)) and isinstance(vy, (int, float)) and _close(float(vx), float(vy)):
                         continue
                     if isinstance(vx, tuple) and isinstance(vy, tuple) and all(
                             (p is None and q is None) or (p is not None and q is not None and _close(p, q)) for p, q in zip(vx, vy)):
                         continue
-                    if vx != vy:
-                        diffs.append(f"{t}/class{c}{'@' + proc if proc else ''} {key}: built {vx!r}, reference {vy!r}")
-    return sorted(set(diffs))
+                    if x is not None and y is not None and vx == vy:
+                        continue
+                    kind = "absent_in_built" if x is None else "absent_in_reference" if y is None else "differs"
+                    out.append({"tier": t, "ipc_class": c, "process": proc, "key": key, "built": vx, "reference": vy,
+                                "kind": kind, "built_tier": bt})
+    return out
+
+
+def describe(rec: dict) -> str:
+    """One compare record as a sentence."""
+    if rec["kind"] == "tier_missing":
+        return f"{rec['tier']}: tier missing from built"
+    where = f"{rec['tier']}/class{rec['ipc_class']}{'@' + rec['process'] if rec['process'] else ''}"
+    if rec.get("built_tier") and rec["built_tier"] != rec["tier"]:
+        where += f" (built tier {rec['built_tier']})"
+    vx = "absent" if rec["kind"] == "absent_in_built" else rec["built"]
+    vy = "absent" if rec["kind"] == "absent_in_reference" else rec["reference"]
+    return f"{where} {rec['key']}: built {vx!r}, reference {vy!r}"
+
+
+def drift(new: dict, previous: dict) -> dict:
+    """What a rebuild changed against the package it replaces: rules `lost` (keys the previous build had and
+    this one doesn't) and values `changed`, as sentences. For web sources this is the only sign the page moved."""
+    def keys(pkg):
+        return {path for path, _ in _all_specs(pkg)}
+    lost = sorted(keys(previous) - keys(new))
+    changed = sorted({describe(r).replace("built", "now").replace("reference", "was")
+                      for r in compare_records(new, previous) if r["kind"] == "differs"})
+    return {"lost": lost, "changed": changed}
+
+
+def compare(built: dict, reference: dict) -> list[str]:
+    """`compare_records` as sentences, for people."""
+    return sorted({describe(r) for r in compare_records(built, reference)})
 
 
 # --------------------------------------------------------------------------------------------- deriving a recipe

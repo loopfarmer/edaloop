@@ -85,8 +85,7 @@ def audit_vias(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]
             from .houserules import select
             house = select(house)
         for k, v in house.hdi_config().items():
-            if k != "house_rules":
-                c.setdefault(k, v)
+            c.setdefault(k, v)
         cite = {k: f" [{house.selector}: {house.cite(k)}]" for k in
                 ("drill.laser.aspect_ratio", "via.max_stacked_microvias", "drill.blind_buried.min")}
         if house.number("via.max_stacked_microvias") is None and "max_stacked_microvias" not in (cfg or {}):

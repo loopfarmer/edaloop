@@ -288,3 +288,96 @@ def test_diff_against_a_reference(tmp_path):
     d = ingest.diff(pkg, PKG)
     assert "copper.to_edge" in d["missing_from_draft"]
     assert any("copper.outer.min_width" in s for s in d["differs"])     # .006" against 0.15 mm
+
+
+# ------------------------------------------------------------------ review follow-ups (2026-12-12)
+
+def test_an_unbuilt_package_is_a_finding_not_a_crash(tmp_path, monkeypatch, board):
+    monkeypatch.setenv("EDALOOP_HOUSE_RULES_PATH", str(tmp_path / "empty"))
+    cfg = {"house": "nosuchfab/advanced/class2"}
+    p = types.SimpleNamespace(root=tmp_path, board=board, section=lambda name: cfg if name in ("rules", "hdi") else {})
+    d1 = checks._house_rules_digest(p)                       # bookkeeping carries on
+    assert d1 and checks._house_package_digest("nosuchfab") == checks._house_package_digest("nosuchfab")
+    out = checks.house_rules_check(p)
+    f = next(f for f in out.findings if f.id == "house:package_unavailable")
+    assert f.severity == "error" and "edaloop rules build nosuchfab" in f.message
+    with pytest.raises(FileNotFoundError, match="edaloop rules build nosuchfab"):
+        checks._rule_profile(p)
+
+
+def test_hdi_config_is_plain_data(house):
+    cfg = house.hdi_config()
+    assert json.loads(json.dumps(cfg))["house_selector"] == "examplefab/advanced/class2"
+
+
+def test_compare_reports_a_missing_tier_and_returns_records(house):
+    from edaloop.houserules import recipe as R
+    one_tier = {**PKG, "tier_order": ["standard"],
+                "rules": {k: ({"tiers": {"standard": v["tiers"]["standard"]}} if "tiers" in v else v) for k, v in PKG["rules"].items()}}
+    recs = R.compare_records(one_tier, PKG)
+    assert {"tier": "advanced", "kind": "tier_missing"}.items() <= next(r for r in recs if r["kind"] == "tier_missing").items()
+    assert not any(r["kind"] == "differs" for r in recs)     # no silent stand-in
+    assert "advanced: tier missing from built" in R.compare(one_tier, PKG)
+    stand_in = R.compare_records(one_tier, PKG, stand_in_tier=True)
+    w = next(r for r in stand_in if r["key"] == "copper.outer.min_width")
+    assert w["tier"] == "advanced" and w["built_tier"] == "standard" and w["kind"] == "differs"
+    assert "(built tier standard)" in R.describe(w)
+
+
+def test_board_rules_survive_without_the_marker():
+    old = ('(version 1)\n# House rules from an older edaloop, no marker\n'
+           '(rule "house:copper.outer.min_width" (constraint track_width (min 0.1mm)))\n'
+           '(rule "rf (keepout)" (constraint clearance (min 0.5mm)) (condition "A.NetName == \'RF(1)\'"))\n'
+           '(rule "house:drill.mech.min" (constraint hole_size (min 0.25mm)))\n'
+           '(rule hand_added (constraint clearance (min 0.2mm)))\n')
+    kept = kicad.board_own_rules(old)
+    assert "rf (keepout)" in kept and "hand_added" in kept and "RF(1)" in kept and "house:" not in kept
+
+
+def _cli(argv, capsys):
+    from edaloop.houserules import cli
+    code = cli.main(argv, as_json=True)
+    out = capsys.readouterr().out
+    return code, out
+
+
+def test_cli_dru_write_twice_keeps_the_boards_rules(house, board, capsys):
+    from edaloop.houserules import cli
+    dru = board.with_suffix(".kicad_dru")
+    dru.write_text('(version 1)\n(rule "rf_keepout" (constraint clearance (min 0.5mm)))\n')
+    for _ in range(2):
+        assert cli.main(["dru", "examplefab/advanced/class2", "--board", str(board), "--write"]) == 0
+        text = dru.read_text()
+        assert text.count('(rule "rf_keepout"') == 1 and '(rule "house:copper.outer.min_width"' in text
+    dru.write_text(text.replace("# Board rules\n", "") + '(rule "added_later" (constraint clearance (min 0.3mm)))\n')
+    assert cli.main(["dru", "examplefab/advanced/class2", "--board", str(board), "--write"]) == 0
+    text = dru.read_text()
+    assert "rf_keepout" in text and "added_later" in text and text.count('(rule "house:copper.outer.min_width"') == 1
+    with pytest.raises(SystemExit, match="--write needs --board"):
+        cli.main(["dru", "examplefab/advanced/class2", "--write"])
+
+
+def test_cli_validate_diff_profile_and_selector_errors(house, board, tmp_path, capsys):
+    code, out = _cli(["validate", "examplefab/advanced/class2", str(board)], capsys)
+    assert code == 1 and json.loads(out)["counts"]["error"] >= 3
+    ref = tmp_path / "ref.yaml"
+    ref.write_text(yaml.safe_dump(PKG))
+    doc = tmp_path / "guide.txt"
+    doc.write_text(DOC)
+    draft, _ = ingest.ingest(doc, "examplefab", "Ex")
+    (tmp_path / "draft.yaml").write_text(yaml.safe_dump(draft))
+    code, out = _cli(["diff", str(tmp_path / "draft.yaml"), str(ref)], capsys)
+    d = json.loads(out)
+    assert code == 0 and d["keys_in_both"] >= 1 and all(r["kind"] == "differs" for r in d["records"])
+    code, out = _cli(["profile", "examplefab/advanced/class2"], capsys)
+    assert code == 0 and "engineering_defaults" in yaml.safe_load(out)
+    with pytest.raises(model.RulesError, match="has tier\\(s\\) standard, advanced"):
+        select("examplefab/advanced/standard")
+
+
+def test_doctor_names_poppler_and_the_llm_extra(monkeypatch):
+    from edaloop import toolchain
+    monkeypatch.setattr(toolchain, "run", lambda *a, **k: types.SimpleNamespace(returncode=1, stdout="", stderr=""))
+    names = {p.name: p for p in toolchain.doctor()}
+    assert "poppler" in names and "anthropic" in names
+    assert names["poppler"].fix.startswith("brew install poppler")

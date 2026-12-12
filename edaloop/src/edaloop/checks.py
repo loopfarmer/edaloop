@@ -1008,9 +1008,14 @@ def _rule_profile(p: Project) -> tuple[Path, dict]:
     if cfg.get("house"):
         # The fab house's own rules, built from its document (`edaloop rules build`), in the rule pack's profile shape.
         # The pack, if installed, still supplies its layout, footprint and sheet rule files.
-        from .houserules import kicad_mcp, select
+        from .houserules import RulesError, kicad_mcp, select
         pack = Path(cfg.get("pack") or toolchain.paths().get("rule_pack") or "/nonexistent").expanduser()
-        return pack, kicad_mcp.export_profile(select(cfg["house"], context=cfg.get("house_context")), cfg.get("house_margin"))
+        try:
+            rules = select(cfg["house"], context=cfg.get("house_context"))
+        except RulesError as e:
+            # Reported like a missing install, which is what it is, rather than as a fault in the board.
+            raise toolchain.ToolMissing(_house_unavailable(cfg["house"], e)) from e
+        return pack, kicad_mcp.export_profile(rules, cfg.get("house_margin"))
     pack = Path(cfg.get("pack") or toolchain.paths()["rule_pack"]).expanduser()
     profile = pack / cfg.get("profile", "manufacture/summit_standard.yaml")
     if not profile.exists():
@@ -1914,7 +1919,12 @@ def house_rules_check(p: Project) -> Outcome:
     inputs = {**_files(p, p.board), "house_rules_config": _config(p, "house_rules_config")}
     if not cfg.get("house"):
         return Outcome(inputs, {"configured": False}, [], summary="no rules.house in edaloop.yaml; nothing to check against")
-    rules = select(cfg["house"], context=cfg.get("house_context"))
+    from .houserules import RulesError
+    try:
+        rules = select(cfg["house"], context=cfg.get("house_context"))
+    except RulesError as e:
+        return Outcome(inputs, {"configured": True, "available": False},
+                       [Finding("house:package_unavailable", _house_unavailable(cfg["house"], e), "error")])
     res = validate.validate(p.board, rules)
     findings = [Finding(f"house:{v['key']}",
                         f"{v['message']}: {v['measured']} against {v['limit']}"
@@ -2273,8 +2283,13 @@ def _requirements_digest(p: Project) -> str:
 
 
 def _house_package_digest(selector: str) -> str:
-    from .houserules import select
-    return select(selector).package.digest()
+    from .houserules import RulesError, select
+    try:
+        return select(selector).package.digest()
+    except RulesError as e:
+        # Not built on this machine (CI, a colleague's checkout): a digest of that fact, so bookkeeping carries on
+        # and the check itself reports how to build it. Building it later changes the digest.
+        return _digest(["house package unavailable", str(selector), str(e)])
 
 
 def _house_rules_digest(p: Project) -> str:
@@ -2282,9 +2297,18 @@ def _house_rules_digest(p: Project) -> str:
     cfg = p.section("rules")
     if not cfg.get("house"):
         return _digest(None)
-    from .houserules import select
-    rules = select(cfg["house"], context=cfg.get("house_context"))
+    from .houserules import RulesError, select
+    try:
+        rules = select(cfg["house"], context=cfg.get("house_context"))
+    except RulesError as e:
+        return _digest(["house package unavailable", cfg["house"], cfg.get("house_context"), str(e)])
     return _digest([rules.selector, rules.package.digest(), cfg.get("house_context")])
+
+
+def _house_unavailable(selector, e: Exception) -> str:
+    house = str(selector.get("house") if isinstance(selector, dict) else selector).split("/")[0].split("@")[0]
+    return (f"the house-rules package for {selector!s} isn't available here ({e}). Build it with "
+            f"`edaloop rules build {house}` (`edaloop rules list` shows what is built)")
 
 
 # Every input that isn't a file, and how to work out its digest again now. A check records a key through

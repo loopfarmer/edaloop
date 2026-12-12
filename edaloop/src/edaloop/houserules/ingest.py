@@ -290,7 +290,7 @@ def llm_map(rows: list[dict], *, client=None) -> list[tuple[dict, str]]:
         try:
             import anthropic
         except ImportError as e:
-            raise RuntimeError("--llm needs the Anthropic SDK: pip install anthropic, then `ant auth login` or set ANTHROPIC_API_KEY") from e
+            raise RuntimeError("--llm needs the Anthropic SDK: `uv sync --extra llm` (or pip install anthropic), then set ANTHROPIC_API_KEY") from e
         client = anthropic.Anthropic()
     vocab = [{"key": k.name, "means": k.text, "quantity": k.quantity} for k in K.KEYS.values()]
     numbered = [{"i": i, "label": r["label"], "cells": r["cells"][:4]} for i, r in enumerate(rows)]
@@ -314,11 +314,15 @@ def llm_map(rows: list[dict], *, client=None) -> list[tuple[dict, str]]:
 
 
 def diff(draft: dict, reference: dict) -> dict:
-    """How a draft compares with a reviewed package, resolved tier by tier and class by class."""
-    differ = [d for d in R.compare(draft, reference) if "built 'absent'" not in d and "reference 'absent'" not in d]
+    """How a draft compares with a reviewed package, resolved tier by tier and class by class. A draft read from one
+    table usually has a single tier: it stands in for each reference tier, and each difference says which."""
+    recs = R.compare_records(draft, reference, stand_in_tier=True)
+    differ = [r for r in recs if r["kind"] == "differs"]
     missing = sorted(set(reference.get("rules", {})) - set(draft.get("rules", {})))
     extra = sorted(set(draft.get("rules", {})) - set(reference.get("rules", {})))
     both = sorted(set(draft.get("rules", {})) & set(reference.get("rules", {})))
-    wrong_keys = {d.split()[1].rstrip(':') for d in differ}
+    wrong_keys = {r["key"] for r in differ}
     return {"keys_in_both": len(both), "keys_agreeing": len([k for k in both if k not in wrong_keys]),
-            "differs": [d.replace("built", "draft") for d in differ], "missing_from_draft": missing, "only_in_draft": extra}
+            "differs": sorted({R.describe(r).replace("built", "draft") for r in differ}),
+            "records": differ, "missing_from_draft": missing, "only_in_draft": extra,
+            "tiers_missing": [r["tier"] for r in recs if r["kind"] == "tier_missing"]}

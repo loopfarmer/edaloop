@@ -13,6 +13,7 @@ Values marked anything other than confirmed say their status in the comment.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -126,6 +127,44 @@ def dru_rules(rules: Rules, *, board_thickness_mm: float | None = None) -> tuple
         if r.status == "not_published" and not any(r.key in u for u in unenforced):
             unenforced.append(f"{r.key}: not published by {rules.package.name}. {r.note}".strip())
     return out, unenforced
+
+
+def _top_forms(text: str) -> list[tuple[int, int]]:
+    """Start and end offsets of each top-level s-expression, skipping strings and # comments."""
+    spans, depth, start, i, n = [], 0, 0, 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif ch == "#" and depth == 0:
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        elif ch == "(":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                spans.append((start, i + 1))
+        i += 1
+    return spans
+
+
+def board_own_rules(dru_text: str) -> str:
+    """The rules in a `.kicad_dru` that aren't the house's: every top-level `(rule ...)` not named `house:...`,
+    wherever it sits in the file. Read from the rules themselves rather than a marker comment, so a DRU edited
+    by hand after `rules dru --write`, or written before the marker existed, keeps the board's own rules."""
+    keep = []
+    for a, b in _top_forms(dru_text):
+        form = dru_text[a:b]
+        m = re.match(r'\(\s*rule\s+"?([^"\s)]*)', form)
+        if m and not m.group(1).startswith("house:"):
+            keep.append(form)
+    return "\n\n".join(keep)
 
 
 def emit_dru(rules: Rules, *, board_thickness_mm: float | None = None, extra: str = "") -> str:

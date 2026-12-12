@@ -200,3 +200,17 @@ def test_a_signoff_survives_an_identical_rebuild_and_nothing_else(page):
     assert got["dropped"] == ["rules/drill.mech.min"] and "rules/drill.mech.min" not in got["carried"]
     assert model.Package(new2).resolve("standard", 2).get("drill.mech.min").status == "draft"
     assert model.Package(new2).resolve("standard", 2).get("via.blind").status == "confirmed"
+
+
+def test_a_changed_page_shows_as_drift(page):
+    rec, _ = R.derive_recipe(PACKAGE, {"cap": page})
+    old, _ = R.build(rec, {"cap": page})
+    assert R.drift(old, old) == {"lost": [], "changed": []}
+    page.write_text(page.read_text().replace("0.2 mm", "0.25 mm"))
+    new, _ = R.build(rec, {"cap": page})
+    d = R.drift(new, old)
+    assert d["changed"] and all(": now " in c and ", was " in c for c in d["changed"])
+    gone = copy.deepcopy(new)
+    k = next(iter(gone["rules"]))
+    del gone["rules"][k]
+    assert R.drift(gone, old)["lost"] == [f"rules/{k}"]

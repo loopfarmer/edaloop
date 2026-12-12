@@ -274,8 +274,9 @@ class Rules:
         }
 
     def hdi_config(self) -> dict:
-        """The `edaloop.hdi.audit_vias` settings this selection implies."""
-        cfg: dict = {"house_rules": self}
+        """The `edaloop.hdi.audit_vias` settings this selection implies: plain numbers, safe to serialise. Pass the
+        selection itself to `audit_vias` as `house_rules` for the citations."""
+        cfg: dict = {"house_selector": self.selector}
         if self.number("drill.laser.aspect_ratio") is not None:
             cfg["max_microvia_aspect"] = float(self.number("drill.laser.aspect_ratio"))
         if self.number("via.max_stacked_microvias") is not None:
@@ -488,7 +489,19 @@ def select(selector, context: dict | None = None, extra=()) -> Rules:
         pkg = load_package(sel.get("package") or sel["house"], extra)
         return pkg.resolve(sel.get("tier"), sel.get("ipc_class") or sel.get("class"), sel.get("process"),
                            {**(sel.get("context") or {}), **(context or {})})
-    house, tier, cls, process = parse_selector(selector)
+    try:
+        house, tier, cls, process = parse_selector(selector)
+    except RulesError as e:
+        # Say what would have been valid, when the house itself is known.
+        head = str(selector).strip().split("@")[0].split("/")[0]
+        try:
+            pkg = load_package(head, extra) if head else None
+        except RulesError:
+            pkg = None
+        if pkg is None:
+            raise
+        raise RulesError(f"{e}; {pkg.id} has tier(s) {', '.join(pkg.tier_order)} and IPC class(es) "
+                         f"{', '.join(pkg.ipc_classes)}, as {pkg.id}/<tier>/class<N>[@process]") from e
     return load_package(house, extra).resolve(tier, cls, process, context)
 
 

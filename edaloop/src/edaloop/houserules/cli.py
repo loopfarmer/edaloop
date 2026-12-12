@@ -155,13 +155,23 @@ def main(argv: list[str], as_json: bool = False) -> int:
         pkg, rep = R.build(rec, docs)
         problems = model.check_package(pkg)
         dest = (Path(a.out).expanduser() if a.out else R.USER_DIR) / f"{pkg['id']}.yaml"
-        carried = R.carry_signoff(pkg, yaml.safe_load(dest.read_text())) if dest.is_file() else {"carried": [], "dropped": []}
+        previous = yaml.safe_load(dest.read_text()) if dest.is_file() else None
+        carried = R.carry_signoff(pkg, previous) if previous else {"carried": [], "dropped": []}
+        drift = R.drift(pkg, previous) if previous else {}
         path = R.write_package(pkg, a.out)
         data = {"package": str(path), "missing": rep["missing"], "unparsed": rep["unparsed"],
-                "warnings": rep["warnings"], "sources": rep["sources"], "problems": problems, "signoff": carried}
+                "warnings": rep["warnings"], "sources": rep["sources"], "problems": problems, "signoff": carried,
+                "drift": drift}
         if not carried["carried"]:
             rep["warnings"].append(f"every value is a draft until a person checks it against the document: "
                                    f"edaloop rules signoff {pkg['id']} --by NAME")
+        # Web pages carry no fixed copy to hash against, so a changed page shows up here, as a changed build.
+        if drift.get("lost"):
+            rep["warnings"].append(f"{len(drift['lost'])} rule(s) the previous build had are gone (the source may have changed): "
+                                   + ", ".join(drift["lost"]))
+        if drift.get("changed"):
+            rep["warnings"].append(f"{len(drift['changed'])} value(s) differ from the previous build: " + "; ".join(drift["changed"][:10])
+                                   + (" ..." if len(drift["changed"]) > 10 else ""))
         if carried["dropped"]:
             rep["warnings"].append(f"sign-off no longer holds for {len(carried['dropped'])} rule(s)"
                                    + (f": {carried['reason']}" if carried.get("reason") else ", their values changed"))
@@ -206,9 +216,8 @@ def main(argv: list[str], as_json: bool = False) -> int:
         extra = ""
         own = a.board.with_suffix(".kicad_dru") if a.board else None
         if own and own.exists():
-            extra = own.read_text()
-            if R"house:" in extra:     # a DRU this command wrote before: keep only the board's own rules
-                extra = extra.split("# Board rules", 1)[1] if "# Board rules" in extra else ""
+            # Every rule the board has that isn't one of ours, read rule by rule: no marker needed.
+            extra = kicad.board_own_rules(own.read_text())
         text = kicad.emit_dru(rules, board_thickness_mm=thick, extra=extra)
         if a.write:
             if not a.board:
