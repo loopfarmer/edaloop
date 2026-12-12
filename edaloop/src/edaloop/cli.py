@@ -117,7 +117,12 @@ def main(argv=None):
     fs.add_argument("--out", type=Path, help="write the fixed board here instead of in place")
     fs.add_argument("--check", action="store_true", help="only report the slivers, with their positions")
     fs.add_argument("--drc", type=Path, help="KiCad DRC JSON report, so its unlocated slivers point at candidates on their layer")
+    ru = sub.add_parser("rules", help="fab and assembly house rules: list, build from your own copy of a house's document, show")
+    ru.add_argument("rules_args", nargs=argparse.REMAINDER, help="list | build | derive | show | check; `edaloop rules -h` for each")
     args = ap.parse_args(argv)
+    if args.cmd == "rules":
+        from .houserules import cli as rules_cli
+        return rules_cli.main(args.rules_args, as_json=args.json)
 
     try:
         if args.cmd == "doctor":

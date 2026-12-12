@@ -413,6 +413,16 @@ def doctor() -> list[Probe]:
     except ImportError:
         out.append(Probe("scikit-rf", "network cascades", False, "not installed", "uv sync"))
 
+    # House rules: every PDF build or ingest reads the document through poppler; `rules ingest --llm` needs the SDK.
+    pt, pi = shutil.which("pdftotext"), shutil.which("pdfinfo")
+    out.append(Probe("poppler", "house rules: reading fab PDFs (rules build, rules ingest)", bool(pt and pi),
+                     pt or "pdftotext/pdfinfo not found", "brew install poppler (apt install poppler-utils)"))
+    try:
+        import anthropic
+        out.append(Probe("anthropic", "optional: rules ingest --llm", True, anthropic.__version__))
+    except ImportError:
+        out.append(Probe("anthropic", "optional: rules ingest --llm", False, "not installed", "uv sync --extra llm"))
+
     ng = shutil.which(p["ngspice"])
     out.append(Probe("ngspice", "transient and noise, which circuitRF lacks", bool(ng), ng or "not installed",
                      "brew install ngspice"))

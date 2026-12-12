@@ -1,0 +1,147 @@
+# Recipe for Eurocircuits: where each rule is printed on the house's own pages, with none of its numbers.
+# Build the package from your own saved copy of each page:
+#   edaloop rules build eurocircuits --source drill=PAGE.html --source mask=PAGE.html --source legend=PAGE.html --source classes=PAGE.html
+# (or --fetch to download them from the URLs below).
+schema: edaloop.house-recipe/1
+id: eurocircuits
+name: Eurocircuits
+package_version: 2026.12.09
+kind: fabrication
+url: https://www.eurocircuits.com/
+summary: European prototype and small-series boards, sized by pattern class and drill class.
+tiers:
+  standard:
+    text: Rules that hold for every pattern class (class-specific values are missing)
+tier_order:
+- standard
+ipc_classes:
+- 2
+coverage_note: 'Partial package: no trace/space, annular ring, copper-to-edge, thickness or layer count.'
+sources:
+  drill:
+    title: 'PCB design guidelines: Drilled holes'
+    publisher: Eurocircuits
+    kind: html
+    url: https://www.eurocircuits.com/technical-guidelines/pcb-design-guidelines/drilled-holes/
+    retrieved: '2026-12-09'
+  mask:
+    title: 'PCB design guidelines: Soldermask'
+    publisher: Eurocircuits
+    kind: html
+    url: https://www.eurocircuits.com/technical-guidelines/pcb-design-guidelines/soldermask/
+    retrieved: '2026-12-09'
+  legend:
+    title: 'PCB design guidelines: Legend print'
+    publisher: Eurocircuits
+    kind: html
+    url: https://www.eurocircuits.com/technical-guidelines/pcb-design-guidelines/legend-print/
+    retrieved: '2026-12-09'
+  classes:
+    title: 'PCB design guidelines: Classification'
+    publisher: Eurocircuits
+    kind: html
+    url: https://www.eurocircuits.com/technical-guidelines/pcb-design-guidelines/classification/
+    retrieved: '2026-12-09'
+    note: class table is an image
+review:
+  note: Recipe derived by `edaloop rules derive` from a curated package and the pages it cites, then checked by building from those pages. Locators marked `unplaced`
+    need a person to add one.
+open_items:
+- 'Pattern class table (OTW/OTT/OTP/OPP/ITW/ITT/OAR/IAR per class) and drill class table: published as an image, not transcribed.'
+- Copper to board edge, board thickness options and maximum layer count were not on the pages read.
+rules:
+  drill.hole_to_hole:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: drill
+      label: Minimum drill-to-drill edge distance
+    extract:
+      unplaced: true
+  drill.pth_tolerance:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: drill
+      label: Standard tolerance PTH
+    extract:
+      label: ^\s*Hole
+      occurrence: 2
+      span: 0
+      nth: 1
+  drill.npth_tolerance:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: drill
+      label: Standard tolerance NPTH
+    extract:
+      label: ^\s*NPTH
+      occurrence: 1
+      span: 0
+      nth: 1
+  ring.npth.min:
+    unit: mm
+    cite:
+      source: classes
+      label: Recommended annular ring for connected NPTH
+    extract:
+      label: ^\s*For\s*connected\s*non\-plated\s*\(NPTH\)\s*holes\s*we\s*recommend\s*a\s*minimum
+      occurrence: 1
+      span: 0
+      nth: 0
+  mask.min_clearance:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: mask
+      label: MAR (LDI)
+    extract:
+      find: Green (?P<v>[\d.]+mm) [\d.]+mm [\d.]+mm
+  mask.min_web:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: mask
+      label: MSM (LDI)
+    extract:
+      find: Green [\d.]+mm (?P<v>[\d.]+mm) [\d.]+mm
+  silk.min_line_width:
+    unit: mm
+    cite:
+      source: legend
+      label: Minimum legend line width
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  silk.min_text_height:
+    unit: mm
+    cite:
+      source: legend
+      label: Minimum text height
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  silk.to_edge:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: legend
+      label: Clearance to PCB edge
+    extract:
+      label: '^\s*PCB\s*edge:'
+      occurrence: 1
+      span: 1
+      nth: 0
+  silk.to_pad:
+    unit: mm
+    cite:
+      source: legend
+      label: Clearance to exposed copper
+    extract:
+      label: ^\s*Exposed\s*copper\s*\(or\s*surface\s*finished\s*copper\):\s*0\.100mm
+      occurrence: 1
+      span: 1
+      nth: 0

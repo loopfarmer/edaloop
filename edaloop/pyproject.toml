@@ -20,6 +20,8 @@ edaloop-mcp = "edaloop.mcp_server:main"
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.16"]
 ipc = ["kicad-python>=0.9.1"]
+# `edaloop rules ingest --llm`: maps table rows the ingester can't place
+llm = ["anthropic>=0.69"]
 
 [build-system]
 requires = ["hatchling"]
