@@ -55,6 +55,13 @@ def tool_identity(key: str) -> str:
     A stat, not a version probe, because the gate reads it on every status. It can't tell two builds apart that
     share all three, which a reinstall from a package manager doesn't do.
     """
+    if key == "ocp":
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            return version("cadquery-ocp-novtk")
+        except PackageNotFoundError:
+            return ABSENT
     where = str(toolchain.paths().get(key) or "")
     found = shutil.which(where) or where
     path = Path(found).expanduser() if found else None
@@ -1207,7 +1214,7 @@ def _rot_pad_edge_dist(pad: dict, vx: float, vy: float) -> float:
     return math.hypot(max(abs(u) - pad["w"] / 2.0, 0.0), max(abs(v) - pad["h"] / 2.0, 0.0))
 
 
-@check("rules", "verify", version=3)
+@check("rules", "verify", version=4, tools=("kicad_cli", "ocp"))
 def rules(p: Project) -> Outcome:
     """Fabricator limits, layout/silkscreen/3D/sheet hygiene, and RF routing rules from the rule pack, applied to the board."""
     from . import boardgen
@@ -1591,6 +1598,14 @@ def rules(p: Project) -> Outcome:
 
     for code, message in assembly.audit(board, rules_cfg, edge_box, resolve_model, sha_file):
         findings.append(Finding(f"rules:{code}", message))
+    if "solid_clearance" in rules_cfg:
+        from . import solid_clearance
+
+        try:
+            for code, message in solid_clearance.audit(board, rules_cfg["solid_clearance"], resolve_model):
+                findings.append(Finding(f"rules:{code}", message))
+        except (ImportError, RuntimeError, ValueError, OSError) as exc:
+            findings.append(Finding("rules:solid_unverified", str(exc)))
     for code, message in layout_contracts.audit(board, rules_cfg):
         findings.append(Finding(f"rules:{code}", message))
     return Outcome({**model_inputs, **_files(p, p.board, p.project_file, fp_tbl_path), **_chain_files(p),

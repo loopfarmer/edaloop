@@ -159,6 +159,9 @@ def audit(board, rules, outline, resolve, digest):
             for other, (other_side, bounds, _) in bodies.items():
                 if other == ref or side != other_side:
                     continue
+                exact = rules.get("solid_clearance", {}).get("refs", [])
+                if ref in exact and other in exact:
+                    continue
                 if other < ref and contracts.get(other, {}).get("body_mm"):
                     continue
                 if box(*rect).intersection(box(*bounds)).area > 1e-9:

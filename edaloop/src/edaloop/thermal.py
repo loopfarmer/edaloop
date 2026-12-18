@@ -327,3 +327,61 @@ def heat_svg(png: Path, result: dict, bbox: list[float], board_path: Path, out: 
                 f'Hottest layer at each point. A solver estimate, not a measurement</text>')
     out.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0f}" height="{height:.0f}" font-family="sans-serif">{"".join(body)}</svg>\n')
     return out
+
+
+def qualify_candidate(path, work, power, thermal_cfg, required_nets):
+    """Check the saved, refilled candidate against explicit DC and steady-state limits."""
+    import math
+
+    def positive(value, name):
+        value = float(value)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} requires a positive finite value")
+        return value
+
+    rails = power.get("rails", [])
+    limits = {rail["net"]: rail for rail in rails}
+    if not rails or len(limits) != len(rails) or set(required_nets) - limits.keys():
+        raise ValueError("each reinforced rail requires a unique source and load contract")
+    rise_limit = positive(thermal_cfg["max_rise_c"], "max_rise_c")
+    for rail in rails:
+        positive(rail["max_drop_mv"], "max_drop_mv")
+        if not rail["loads"] or rail["source"] in rail["loads"]:
+            raise ValueError(f"invalid load endpoints on {rail['net']}")
+        for load, current in rail["loads"].items():
+            positive(current, load)
+    board = Board(path)
+    if not board.dielectric_gaps_mm():
+        raise ValueError("thermal qualification requires a declared stackup")
+    settings = {k: thermal_cfg[k] for k in ("dx_mm", "thermal_dx_mm", "sublayers", "h_w_m2k",
+                "k_in_plane", "k_through", "ambient_c", "coupled") if k in thermal_cfg}
+    problem = export_problem(path, rails, thermal_cfg.get("parts"), settings)
+    layers = [layer["name"] for layer in problem["layers"]]
+    if layers != board.copper_layers() or any(t["thickness_um"] <= 0 for t in problem["layers"]):
+        raise ValueError("incomplete thermal stackup")
+    if any(t.kind == "via" and set(t.layers) != {layers[0], layers[-1]} for t in board.tracks):
+        raise ValueError("boardfield requires through vias for this qualification")
+    for rail in rails:
+        for name in [rail["source"], *rail["loads"]]:
+            pads = [p for p in problem["pads"] if p["name"] == name]
+            if len(pads) != 1 or pads[0]["net"] != rail["net"]:
+                raise ValueError(f"ambiguous or disconnected rail endpoint {name}")
+    result = run_field(problem, work)
+    rise = result["hotspot"]["rise_c"]
+    if not result["converged"] or not abs(result["energy_error_pct"]) <= 1:
+        raise ValueError("thermal solve failed convergence or energy balance")
+    if not 0 <= rise <= rise_limit:
+        raise ValueError(f"thermal rise {rise} C exceeds {rise_limit} C or is invalid")
+    if len(result["rails"]) != len(rails) or {r["net"] for r in result["rails"]} != set(limits):
+        raise ValueError("incomplete boardfield rail results")
+    for measured in result["rails"]:
+        net = measured["net"]
+        rail = limits[net]
+        drops = measured["drops_mv"]
+        if measured["unreached"] or set(drops) != set(rail["loads"]) or not abs(measured["balance_error_pct"]) <= 1:
+            raise ValueError(f"{net} failed connectivity or power balance")
+        if any(not 0 <= drop <= float(rail["max_drop_mv"]) for drop in drops.values()):
+            raise ValueError(f"{net} exceeds voltage drop limit {drops}")
+        if "max_a_per_mm" in rail and not 0 <= measured["peak_a_per_mm"] <= positive(rail["max_a_per_mm"], net):
+            raise ValueError(f"{net} exceeds sheet current limit")
+    return {"rise_c": rise, "rails": result["rails"], "grid": result["grid"]}

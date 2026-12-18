@@ -457,13 +457,14 @@ class BoardEditor:
             prio = int(z.get("priority", 1))
             clr = float(z.get("clearance_mm", 0.25))
             thick = float(z.get("min_thickness_mm", 0.2))
+            connection = " yes" if z.get("solid") else ""
             name_tok = f' (name "{z["name"]}")' if z.get("name") else ""
             xy_str = " ".join(f"(xy {float(x):.4f} {float(y):.4f})" for x, y in pts)
             uid = str(uuid.uuid4())
             self._appends.append(
                 f'\t(zone (net {self._net_token(net)}) (net_name "{net}") (layer "{lyr}") '
                 f'(uuid "{uid}"){name_tok} (hatch edge 0.5) (priority {prio}) '
-                f'(connect_pads (clearance {clr:.4f})) (min_thickness {thick:.4f}) '
+                f'(connect_pads{connection} (clearance {clr:.4f})) (min_thickness {thick:.4f}) '
                 f'(fill (thermal_gap {clr:.4f}) (thermal_bridge_width 0.5)) '
                 f'(polygon (pts {xy_str})))'
             )

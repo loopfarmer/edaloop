@@ -97,6 +97,65 @@ def _parallel_loops(tracks, max_gap):
             yield a, b
 
 
+def _junctions(tracks):
+    """Count distinct legs, including a branch ending in the middle of a run."""
+    from shapely import STRtree
+
+    ends = defaultdict(set)
+    lines = []
+    for track in tracks:
+        ends[track.start].add(track.end)
+        ends[track.end].add(track.start)
+        lines.append(LineString([track.start, track.end]))
+    index = STRtree(lines)
+    for point, neighbors in ends.items():
+        for i in index.query(Point(point), predicate="intersects"):
+            track = tracks[i]
+            if point not in (track.start, track.end):
+                neighbors.update((track.start, track.end))
+        if len(neighbors) >= 3:
+            yield point, neighbors
+
+
+def junction_pours(board, rails):
+    """Generate additive local reinforcement only on explicitly enabled power nets."""
+    from shapely.geometry import box
+
+    groups = defaultdict(list)
+    for track in board.tracks:
+        if track.kind == "segment" and rails.get(track.net, {}).get("auto_pour"):
+            groups[track.net, track.layer].append(track)
+    existing = defaultdict(list)
+    for zone in zone_fills(board):
+        for layer, pts in zone["fills"]:
+            if len(pts) >= 3:
+                existing[zone["net"], layer].append(Polygon(pts).buffer(0))
+    for (net, layer), tracks in groups.items():
+        spec = rails[net]
+        settings = spec["auto_pour"]
+        radius = float(spec["junction_radius_mm"])
+        margin = float(settings["margin_mm"])
+        clearance = float(settings["clearance_mm"])
+        if not all(math.isfinite(v) and v > 0 for v in (radius, margin, clearance)):
+            raise ValueError(f"invalid pour dimensions on {net}")
+        plane = unary_union(existing[net, layer])
+        regions = []
+        for point, _ in _junctions(tracks):
+            if list(point) in spec.get("thermal_relief_mm", []) or plane.covers(Point(point).buffer(radius)):
+                continue
+            x, y = point
+            half = radius + margin
+            regions.append(box(x-half, y-half, x+half, y+half))
+        if not regions:
+            continue
+        merged = unary_union(regions)
+        for polygon in getattr(merged, "geoms", [merged]):
+            if polygon.interiors:
+                raise ValueError(f"{net} reinforcement would surround an undeclared void")
+            yield {"net": net, "layer": layer, "pts": list(polygon.exterior.coords)[:-1],
+                   "solid": True, "clearance_mm": clearance, "priority": int(settings["priority"])}
+
+
 def _power(board, groups, rails):
     for net in sorted(set(rails) - {net for net, _ in groups}):
         yield "power_unverified", f"{net} has no routed tracks for a junction audit"
@@ -114,21 +173,18 @@ def _power(board, groups, rails):
         if "parallel_gap_mm" in spec:
             for a, b in _parallel_loops(tracks, spec["parallel_gap_mm"]):
                 yield "parallel_redundant_trace", f"{net} on {layer} has a parallel loop at {a.start} and {b.start}"
-        junctions = defaultdict(list)
         edges = set()
         for t in tracks:
             key = tuple(sorted((t.start, t.end)))
             if key in edges:
                 yield "redundant_trace", f"{net} duplicates copper on {layer} from {t.start} to {t.end}"
             edges.add(key)
-            for point in (t.start, t.end):
-                junctions[point].append(t)
             if t.width < spec["min_width_mm"] and not plane.covers(
                 LineString(key).buffer(spec["min_width_mm"]/2, cap_style=2)
             ):
                 yield "power_width", f"{net} on {layer} at {t.start} has only {t.width:g} mm trace width"
-        for point, legs in junctions.items():
-            if len(legs) < 3 or list(point) in spec.get("thermal_relief_mm", []):
+        for point, legs in _junctions(tracks):
+            if list(point) in spec.get("thermal_relief_mm", []):
                 continue
             if not plane.covers(Point(point).buffer(spec["junction_radius_mm"])):
                 yield "multi_spoke_fanout", f"{net} on {layer} lacks solid fill at {point} across {len(legs)} legs"
@@ -242,8 +298,33 @@ def _rf_corridors(board, pads, corridors):
                 yield "fence_gap", f"{name} side {side} has a {gap:g} mm gap starting at {at:g} mm"
 
 
+def _inductor_pairs(pads, specs):
+    """Use the two terminal centres as the axis of a declared unshielded winding."""
+    for spec in specs:
+        axes = []
+        for ref in spec["refs"]:
+            a, b = (pads.get(f"{ref}.{pin}") for pin in (1, 2))
+            if not a or not b or (a["x"], a["y"]) == (b["x"], b["y"]):
+                yield "inductor_unverified", f"{ref} needs distinct terminals 1 and 2"
+                continue
+            line = LineString([(a["x"], a["y"]), (b["x"], b["y"])])
+            angle = math.degrees(math.atan2(b["y"]-a["y"], b["x"]-a["x"]))
+            axes.append((ref, line, angle, set(a["layers"]) & set(b["layers"])))
+        for (a, first, theta, top), (b, second, phi, bottom) in combinations(axes, 2):
+            if not top.intersection(bottom) or abs(math.remainder(theta-phi-90, 180)) > spec.get("tolerance_deg", 5):
+                continue
+            for source, target in ((first, second), (second, first)):
+                centre = target.centroid
+                start, end = source.coords
+                dx, dy = end[0]-start[0], end[1]-start[1]
+                offset = abs(dx*(centre.y-start[1]) - dy*(centre.x-start[0])) / source.length
+                if offset <= spec["axis_offset_mm"] and source.distance(centre) <= spec["reach_mm"]:
+                    yield "inductor_t_coupling", f"{a} and {b} have perpendicular winding axes near a body midpoint"
+                    break
+
+
 def audit(board, rules):
-    if not any(rules.get(k) for k in ("route_geometry", "power_copper", "ground_pads", "port_protection", "rf_corridors")):
+    if not any(rules.get(k) for k in ("route_geometry", "power_copper", "ground_pads", "port_protection", "rf_corridors", "unshielded_inductors")):
         return
     pads = {}
     repeated = set()
@@ -257,6 +338,8 @@ def audit(board, rules):
         referenced.update((name, port["signal_pad"], port["return_pad"]))
     for corridor in rules.get("rf_corridors", {}).values():
         referenced.update(corridor.get("shunts", []))
+    for group in rules.get("unshielded_inductors", []):
+        referenced.update(f"{ref}.{pin}" for ref in group["refs"] for pin in (1, 2))
     for name in sorted(repeated & referenced):
         yield "ambiguous_pad", f"{name} names multiple physical lands. Its location cannot be verified."
     groups = defaultdict(list)
@@ -270,3 +353,4 @@ def audit(board, rules):
     yield from _ground(board, pads, rules.get("ground_pads", {}))
     yield from _protection(board, pads, groups, rules.get("port_protection", {}))
     yield from _rf_corridors(board, pads, rules.get("rf_corridors", {}))
+    yield from _inductor_pairs(pads, rules.get("unshielded_inductors", []))

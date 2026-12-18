@@ -124,7 +124,7 @@ rules:
 Model verification compares an approved file digest and the footprint-local transform. Terminal
 targets are local pad centres. Pin counts use distinct numbered pads. Body checks use a centred
 rectangular envelope and a same-side planar overlap test against other bodies, courtyards or pad
-bounds. These checks cannot infer lead geometry or vertical separation from STEP solids. Paste
+bounds. Use the solid check below to resolve vertical separation. Paste
 coverage assumes axis-aligned rectangular pads and separate unnumbered rectangular apertures.
 
 Connector angles are counterclockwise from local +X in the as-placed footprint frame. Clearance
@@ -139,3 +139,67 @@ clamp footprint's MPN property, declared ratings and direct straight copper betw
 Power checks use the last saved fill, track widths, endpoint junctions and directly tied parallel
 runs. Thermal relief coordinates exempt only the solid junction test. These geometric measurements
 do not establish allowable current or component temperature.
+
+
+### Placed STEP solids and RF orientation
+
+Install the optional solver with `uv sync --extra dev --extra solids`. The `rules` check
+accepts these additional project declarations.
+
+```yaml
+rules:
+  solid_clearance:
+    refs: [J1, U1, L2]
+    tolerance_mm3: 0.000001
+  unshielded_inductors:
+    - refs: [L1, L2]
+      reach_mm: 3
+      axis_offset_mm: 0.25
+      tolerance_deg: 5
+```
+
+For each named reference, KiCad exports the placed component alone. OpenCascade checks
+the common volume for each pair whose 3D bounds overlap. Touching surfaces have zero
+common volume. The volume tolerance controls intersection noise. Each selected footprint
+requires one resolvable STEP model. Ambiguous references, missing geometry and unavailable
+tools block verification. Pairs covered by this check use the solid result in place of the
+planar body overlap test. The component identity and connector access checks still apply.
+Inductor checks compare the pin 1–2 axes of selected same-layer parts and measure the
+reach and perpendicular offset to the other winding's midpoint.
+
+### Verified power candidates
+
+The following example enables additive reinforcement during edaroute verified export.
+Replace the example loads, cooling conditions, zone priority and limits with project data.
+
+```yaml
+rules:
+  power_copper:
+    VCC:
+      min_width_mm: 0.3
+      junction_radius_mm: 0.5
+      thermal_relief_mm: [[10, 5]]
+      auto_pour: {margin_mm: 0.25, clearance_mm: 0.2, priority: 3}
+power:
+  rails:
+    - net: VCC
+      source: J1.1
+      loads: {U1.1: 0.2, U2.1: 0.2}
+      max_drop_mv: 20
+      max_a_per_mm: 5
+thermal:
+  max_rise_c: 30
+  dx_mm: 0.1
+  ambient_c: 25
+  h_w_m2k: 10
+```
+
+The planner merges overlapping square patches around uncovered junctions and skips
+declared thermal relief points. It preserves the original tracks. Native KiCad refill
+and DRC precede the final geometry audit and boardfield DC and steady-state solve.
+The solve requires a declared copper stack, through vias, unique source and load pads,
+positive loads in amperes, explicit temperature-rise and voltage-drop limits, and
+optionally a peak sheet-current limit. It checks convergence, energy balance, power
+balance and every declared load. Include explicit boardfield `thermal.parts` entries
+for part dissipation. Without those entries the rise covers copper heating alone.
+The results depend on grid spacing, stackup, losses and boundary conditions.

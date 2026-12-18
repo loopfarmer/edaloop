@@ -18,6 +18,7 @@ edaloop = "edaloop.cli:main"
 edaloop-mcp = "edaloop.mcp_server:main"
 
 [project.optional-dependencies]
+solids = ["cadquery-ocp-novtk>=7.8,<9"]
 dev = ["pytest>=8", "ruff>=0.16"]
 ipc = ["kicad-python>=0.9.1"]
 

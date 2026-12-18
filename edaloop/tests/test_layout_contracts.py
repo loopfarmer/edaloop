@@ -133,3 +133,59 @@ def test_repeated_pad_number_cannot_silently_select_last_land(tmp_path):
     cfg = {"ground_pads": {"U1.2": dict(net="GND", reference_layer="B.Cu", count=1, max_mm=1)}}
     extra = '(pad "2" smd rect (at 2 0) (size 1 .5) (layers "F.Cu") (net 2))'
     assert "rules:ambiguous_pad" in ids(project(tmp_path, cfg, model=extra))
+
+
+def test_solid_missing_model(tmp_path):
+    p = project(tmp_path, {"solid_clearance": {"refs": ["U1", "J1"]}})
+    assert "rules:solid_unverified" in ids(p)
+
+
+def test_native_solid_intersection(tmp_path):
+    import shutil
+
+    pytest.importorskip("OCP")
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+    from edaloop import toolchain
+
+    if not shutil.which(toolchain.paths()["kicad_cli"]):
+        pytest.skip("needs KiCad")
+    writer = STEPControl_Writer()
+    writer.Transfer(BRepPrimAPI_MakeBox(4., 2., 1.).Shape(), STEPControl_AsIs)
+    writer.Write(str(tmp_path / "body.step"))
+    model = '(model "${KIPRJMOD}/body.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))'
+    p = project(tmp_path, {"solid_clearance": {"refs": ["U1", "J1"]}}, model=model)
+    text = p.board.read_text().replace('(property "Reference" "J1")', '(property "Reference" "J1")' + model)
+    text = text.replace('(2 "In1.Cu" power)', '').replace('(layer "Edge.Cuts")', '(stroke (width 0.05) (type solid)) (layer "Edge.Cuts")')
+    text = text.replace('(net 1)', '(net 1 "SIG")').replace('(net 2)', '(net 2 "GND")')
+    p.board.write_text(text)
+    results = checks.rules(p).findings
+    assert "rules:solid_collision" in {f.id for f in results}, results
+    p.board.write_text(text.replace(model, model.replace("xyz 0 0 0", "xyz 0 0 2", 1), 1))
+    assert not {"rules:solid_collision", "rules:solid_unverified"} & ids(p)
+
+
+def test_perpendicular_inductors(tmp_path):
+    cfg = {"unshielded_inductors": [{"refs": ["U1", "L2"], "reach_mm": 3, "axis_offset_mm": .25}]}
+    part = """(footprint "Lib:L" (layer "F.Cu") (at 7 10)
+        (property "Reference" "L2")
+        (pad "1" smd rect (at 0 -1) (size 1 .5) (layers "F.Cu") (net 1))
+        (pad "2" smd rect (at 0 1) (size 1 .5) (layers "F.Cu") (net 2)))"""
+    assert "rules:inductor_t_coupling" in ids(project(tmp_path, cfg, part))
+    assert "rules:inductor_t_coupling" not in ids(project(tmp_path, cfg, part.replace("7 10", "12 10")))
+
+
+def test_branch_in_middle_of_track_and_thermal_exemption(tmp_path):
+    from edaloop.layout_contracts import junction_pours
+    from edaloop.pcbfile import Board
+
+    spec = {"min_width_mm": .2, "junction_radius_mm": .4,
+            "auto_pour": {"margin_mm": .1, "priority": 2, "clearance_mm": .2}}
+    cfg = {"power_copper": {"SIG": spec}}
+    copper = traces([(1, 10), (3, 10)]) + traces([(2, 10), (2, 11)])
+    p = project(tmp_path, cfg, copper)
+    assert "rules:multi_spoke_fanout" in ids(p)
+    assert len(list(junction_pours(Board(p.board), cfg["power_copper"]))) == 1
+    spec["thermal_relief_mm"] = [[2, 10]]
+    assert not list(junction_pours(Board(p.board), cfg["power_copper"]))
