@@ -62,3 +62,80 @@ Refill and save the PCB before running `hsi_integrity`. The audit reads stored f
 checks signal centerlines against reference copper and checks nearby ground vias for span and
 copper contact. At signal via landings, `antipad_clearance_mm` adds the declared clearance
 to the pad radius excluded from the centerline check. Its default is zero.
+
+## Physical and routing contracts
+
+The `rules` check reads the following optional entries in `edaloop.yaml`. Use project-specific
+values derived from approved packages, assembly instructions and electrical limits. The example
+shows independent declarations. Coordinates and lengths are millimetres.
+
+```yaml
+rules:
+  components:
+    U1:
+      footprint: Lib:Chip
+      mount: smd
+      pin_count: 9
+      terminals_mm: {"1": [-1, 0], "9": [0, 0]}
+      tolerance_mm: 0.05
+      body_mm: [3, 3]
+      model:
+        file: chip.step
+        sha256: "<approved model SHA-256>"
+        rotate: [0, 0, 0]
+        offset: [0, 0, 0]
+        scale: [1, 1, 1]
+      paste_window: {pin: 9, min_fraction: 0.4, max_fraction: 0.6}
+  connectors:
+    J1: {angle_deg: 180, width_mm: 6, depth_mm: 12}
+  route_geometry:
+    grid_mm: 0.025
+    origin_mm: [0, 0]
+    nets: [CLK]
+    pad_exits: {"U1.1": [-1, 0]}
+    tuned_nets: []
+  ground_pads:
+    C1.2: {net: GND, count: 2, max_mm: 1, tangent_mm: 0.05, reference_layer: In1.Cu}
+  rf_corridors:
+    input:
+      start_mm: [2, 6]
+      end_mm: [14, 6]
+      layer: F.Cu
+      ground_net: GND
+      reference_layer: In1.Cu
+      band_mm: 2
+      max_gap_mm: 2
+      shunts: [C1.1]
+      max_stub_mm: 0.3
+  port_protection:
+    J1.1:
+      signal_pad: D1.1
+      return_pad: D1.2
+      ground_net: GND
+      max_mm: 2
+      max_pf: 0.5
+      bias_v: 5
+      ratings:
+        ExampleClamp: {capacitance_pf: 0.3, vrwm_v: 8, iec_61000_4_2: true}
+  power_copper:
+    VCC: {min_width_mm: 0.5, junction_radius_mm: 0.6, parallel_gap_mm: 1, thermal_relief_mm: [[10, 5]]}
+```
+
+Model verification compares an approved file digest and the footprint-local transform. Terminal
+targets are local pad centres. Pin counts use distinct numbered pads. Body checks use a centred
+rectangular envelope and a same-side planar overlap test against other bodies, courtyards or pad
+bounds. These checks cannot infer lead geometry or vertical separation from STEP solids. Paste
+coverage assumes axis-aligned rectangular pads and separate unnumbered rectangular apertures.
+
+Connector angles are counterclockwise from local +X in the as-placed footprint frame. Clearance
+starts at the body bounding box. The nearest edge comes from the board bounding rectangle.
+For an internal connector set `outward: false` and supply a mounting `reason`. Insertion clearance
+still applies. Check cutouts and enclosure hardware separately.
+
+Pad exits use board-space axial unit vectors. Tuned nets retain angle and grid checks. Ground pad
+checks require stored reference fill by default. Set `require_fill: false` for a placement-only
+count. RF corridors count spanning vias on each side of a straight axis. Port checks use the
+clamp footprint's MPN property, declared ratings and direct straight copper between pad centres.
+Power checks use the last saved fill, track widths, endpoint junctions and directly tied parallel
+runs. Thermal relief coordinates exempt only the solid junction test. These geometric measurements
+do not establish allowable current or component temperature.

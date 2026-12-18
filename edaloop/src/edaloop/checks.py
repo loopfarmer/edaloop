@@ -1207,7 +1207,7 @@ def _rot_pad_edge_dist(pad: dict, vx: float, vy: float) -> float:
     return math.hypot(max(abs(u) - pad["w"] / 2.0, 0.0), max(abs(v) - pad["h"] / 2.0, 0.0))
 
 
-@check("rules", "verify", version=2)
+@check("rules", "verify", version=3)
 def rules(p: Project) -> Outcome:
     """Fabricator limits, layout/silkscreen/3D/sheet hygiene, and RF routing rules from the rule pack, applied to the board."""
     from . import boardgen
@@ -1579,7 +1579,21 @@ def rules(p: Project) -> Outcome:
         "profile": std["manufacturer"]["name"],
         "hdi_profile": hdi_mode,
     }
-    return Outcome({**_files(p, p.board, p.project_file, fp_tbl_path), **_chain_files(p),
+    from . import assembly, layout_contracts
+
+    model_inputs = {}
+
+    def resolve_model(raw):
+        path = _resolve_model_path(raw, p.board.parent, _kicad_3d_dirs())
+        if path:
+            model_inputs[str(path.resolve())] = sha_file(path)
+        return path
+
+    for code, message in assembly.audit(board, rules_cfg, edge_box, resolve_model, sha_file):
+        findings.append(Finding(f"rules:{code}", message))
+    for code, message in layout_contracts.audit(board, rules_cfg):
+        findings.append(Finding(f"rules:{code}", message))
+    return Outcome({**model_inputs, **_files(p, p.board, p.project_file, fp_tbl_path), **_chain_files(p),
                     "rule_profile": _config(p, "rule_profile"),
                     "rf_config": _config(p, "rf_config"), "hdi_config": _config(p, "hdi_config")},
                    metrics, findings, {"rule pack": str(pack.name)})
