@@ -1996,7 +1996,7 @@ def spice_benches(p: Project) -> Outcome:
                    metrics, findings, {}, artifacts)
 
 
-@check("hdi", "verify", needs_board=True, version=3)
+@check("hdi", "verify", needs_board=True, version=4)
 def hdi_audit(p: Project) -> Outcome:
     """Audit HDI microvia/buried-via rules, differential-pair length/skew, and zone priority collisions."""
     from . import hdi
@@ -2010,7 +2010,7 @@ def hdi_audit(p: Project) -> Outcome:
     return Outcome({**_files(p, p.board, pairs_file), "hdi_config": _config(p, "hdi_config")}, metrics, findings)
 
 
-@check("hsi_integrity", "verify", needs_board=True, version=2)
+@check("hsi_integrity", "verify", needs_board=True, version=3)
 def hsi_integrity_check(p: Project) -> Outcome:
     """Audit HSI diff pairs and clocks for split-plane crossings, return vias at layer changes, and 3W/5W crosstalk."""
     from . import hdi

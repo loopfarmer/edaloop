@@ -156,6 +156,74 @@ def _discover_pairs(nets: set[str]) -> list[dict]:
     return found
 
 
+def _pair_path(tracks, idx, endpoints=None):
+    """Trace one unbranched leg in electrical order, independent of file order."""
+    from collections import defaultdict
+
+    graph = defaultdict(list)
+    contacts = defaultdict(set)
+
+    def link(a, b, label):
+        graph[a].append((b, label))
+        graph[b].append((a, label))
+
+    for t in tracks:
+        if t.kind != "via":
+            contacts[t.start].add(t.layer)
+            contacts[t.end].add(t.layer)
+            link((*t.start, t.layer), (*t.end, t.layer), ("trace", t.layer))
+        elif len(t.layers) != 2 or any(layer not in idx for layer in t.layers):
+            return None
+        elif t.via_type != "through":
+            contacts[t.start].update(t.layers)
+    for t in tracks:
+        if t.kind != "via":
+            continue
+        lo, hi = sorted(idx[layer] for layer in t.layers)
+        touched = [layer for layer in contacts[t.start] if layer in idx and lo <= idx[layer] <= hi]
+        if len(touched) != 2 or (t.via_type == "micro" and hi - lo != 1):
+            return None
+        link((*t.start, touched[0]), (*t.start, touched[1]), ("via", t.via_type, lo, hi))
+
+    ends = [pt for pt in graph if len(graph[pt]) == 1]
+    if len(ends) != 2 or any(len(edges) > 2 for edges in graph.values()):
+        return None
+    if endpoints is not None:
+        ends = [tuple(pt) for pt in endpoints]
+        if len(ends) != 2 or any(len(graph.get(pt, ())) != 1 for pt in ends):
+            return None
+    current = ends[0]
+    seen = set()
+    path = []
+    while current != ends[1]:
+        seen.add(current)
+        onward = [(pt, label) for pt, label in graph[current] if pt not in seen]
+        if len(onward) != 1:
+            return None
+        current, label = onward[0]
+        if label[0] == "via" or not path or path[-1] != label:
+            path.append(label)
+    if len(seen) + 1 != len(graph):
+        return None
+    return tuple(path) if endpoints is not None else min(tuple(path), tuple(reversed(path)))
+
+
+def _path_delay_ps(tracks, rates, via_ps):
+    """Estimate delay from supplied layer propagation and per-via delays."""
+    total = 0.0
+    for track in tracks:
+        if track.kind == "via":
+            delay = via_ps.get(track.via_type)
+        elif track.kind == "segment" and track.layer in rates:
+            delay = math.dist(track.start, track.end) * float(rates[track.layer])
+        else:
+            return None
+        if delay is None or not math.isfinite(float(delay)) or float(delay) <= 0:
+            return None
+        total += float(delay)
+    return total
+
+
 def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]]:
     """Measure routed length, intra-pair skew, via-count balance, and inter-pair group skew."""
     c = dict(cfg or {})
@@ -177,11 +245,13 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
 
     idx = _layer_index_map(board)
     gaps = board.dielectric_gaps_mm()
+    by_net: dict[str, list[Track]] = {}
     net_len: dict[str, float] = {}
     net_vias: dict[str, int] = {}
     for t in board.tracks:
         if not t.net:
             continue
+        by_net.setdefault(t.net, []).append(t)
         if t.kind == "via":
             net_vias[t.net] = net_vias.get(t.net, 0) + 1
             if include_barrel and len(t.layers) >= 2:
@@ -230,6 +300,28 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
             findings.append((f"hdi:diff_pair:{name}:unrouted",
                              f"diff pair {name} ({pos}/{neg}) has zero routed length ({l_pos}/{l_neg} mm)", skew_sev))
             continue
+        pos_path = _pair_path(by_net[pos], idx, row.get("pos_endpoints"))
+        neg_path = _pair_path(by_net[neg], idx, row.get("neg_endpoints"))
+        incomplete_endpoints = ("pos_endpoints" in row) != ("neg_endpoints" in row)
+        if incomplete_endpoints or pos_path is None or neg_path is None or pos_path != neg_path:
+            findings.append((f"hdi:diff_pair:{name}:topology",
+                             f"{name} requires connected, matched layer and via paths. "
+                             f"{pos}={pos_path}, {neg}={neg_path}", skew_sev))
+        delay_limit = row.get("max_skew_ps", c.get("max_skew_ps"))
+        if delay_limit is not None:
+            rates = row.get("layer_ps_per_mm", c.get("layer_ps_per_mm", {}))
+            via_ps = row.get("via_delay_ps", c.get("via_delay_ps", {}))
+            delays = [_path_delay_ps(by_net[net], rates, via_ps) for net in (pos, neg)]
+            if None in delays or pos_path is None or neg_path is None:
+                findings.append((f"hdi:diff_pair:{name}:delay_unverified",
+                                 f"{name} requires connected straight segments and delay data for every layer and via type",
+                                 skew_sev))
+            else:
+                skew_ps = abs(delays[0] - delays[1])
+                rows[name].update(pos_ps=delays[0], neg_ps=delays[1], skew_ps=skew_ps)
+                if skew_ps > float(delay_limit):
+                    findings.append((f"hdi:diff_pair:{name}:delay",
+                                     f"{name} estimated skew {skew_ps:.3f} ps exceeds {delay_limit} ps", skew_sev))
         limit = float(row.get("max_skew_mm", default_max_skew))
         if skew > limit + 1e-6:
             findings.append((f"hdi:diff_pair:{name}:skew",
@@ -522,25 +614,26 @@ def audit_hsi_integrity(
 
     segs = [t for t in board.tracks if t.kind != "via"]
     vias = [t for t in board.tracks if t.kind == "via"]
-    gnd_vias = [(v.start[0], v.start[1]) for v in vias if v.net in ground_nets]
-    gnd_vias_by_net: dict[str, list[tuple[float, float]]] = {}
-    for v in vias:
-        if v.net in ground_nets:
-            gnd_vias_by_net.setdefault(v.net, []).append((v.start[0], v.start[1]))
+    from shapely.ops import unary_union
+
+    from .thermal import _zones
+
+    gnd_vias = [v for v in vias if v.net in ground_nets]
     refs_map = _ref_planes_by_layer(board, rc)
     layers_list = board.copper_layers() or ["F.Cu", "B.Cu"]
 
     keepouts_by_layer: dict[str, list[Polygon]] = {}
-    ref_polys_by_net: dict[str, list[Polygon]] = {}
+    layer_idx = {layer: i for i, layer in enumerate(layers_list)}
+    fills = {}
+    for fill in _zones(board, layer_idx) if watched_nets else ():
+        if fill["net"] in ground_nets:
+            key = (fill["net"], layers_list[fill["layer"]])
+            fills.setdefault(key, []).append(Polygon(fill["pts"]).buffer(0))
+    planes = {key: unary_union(polys) for key, polys in fills.items()}
+    transitions = {(v.net, v.start): v.width / 2 for v in vias}
     for z in board.zones():
         if len(z["outline"]) < 3:
             continue
-        if not z["is_keepout"] and z.get("net") in ground_nets:
-            rpoly = Polygon(z["outline"])
-            if not rpoly.is_valid:
-                rpoly = rpoly.buffer(0)
-            if not rpoly.is_empty:
-                ref_polys_by_net.setdefault(str(z["net"]), []).append(rpoly)
         if not z["is_keepout"]:
             continue
         poly = Polygon(z["outline"])
@@ -579,7 +672,23 @@ def audit_hsi_integrity(
             continue
         ref_layers = refs_map.get(t.layer, [])
         t_line = LineString([t.start, t.end])
+        # A signal via necessarily clears its reference plane. Limit the
+        # exemption to the via landing and its declared antipad clearance.
+        reference_line = t_line
+        for point in (t.start, t.end):
+            radius = transitions.get((t.net, point))
+            if radius:
+                clearance = float(c.get("antipad_clearance_mm", 0.0))
+                reference_line = reference_line.difference(Point(point).buffer(radius + clearance))
         for rl in ref_layers:
+            copper = [poly for (net, layer), poly in planes.items() if layer == rl]
+            if not copper:
+                add_finding(f"hsi:unverified_reference:{t.net}:{rl}",
+                            f"{t.net} has no stored reference fill on {rl}. Refill and verify the board.", "error")
+            elif not any(poly.covers(reference_line) for poly in copper):
+                split_crossings += 1
+                add_finding(f"hsi:split_plane:{t.net}",
+                            f"{t.net} lacks continuous filled reference on {rl} from {t.start} to {t.end}", "error")
             for intr in segs_by_layer.get(rl, []):
                 if intr.net in ground_nets or intr.net == t.net:
                     continue
@@ -611,13 +720,18 @@ def audit_hsi_integrity(
         needs_ret = len(layers_list) > 2 or not (end_refs[0] & end_refs[1])
         if not needs_ret:
             continue
-        if ref_polys_by_net:
-            v_pt = Point(v.start)
-            local_refs = [gn for gn, polys in ref_polys_by_net.items() if any(p.buffer(0.6).contains(v_pt) for p in polys)]
-            cand_gnd_vias = [pt for gn in (local_refs or list(ground_nets)) for pt in gnd_vias_by_net.get(gn, ())]
-        else:
-            cand_gnd_vias = gnd_vias
-        nearest = min((math.dist(v.start, g) for g in cand_gnd_vias), default=math.inf)
+        nearest = math.inf
+        for g in gnd_vias:
+            if len(g.layers) != 2 or any(layer not in layer_idx for layer in g.layers):
+                continue
+            lo, hi = sorted(layer_idx[layer] for layer in g.layers)
+            contacted = set()
+            for layer in layers_list[lo:hi + 1]:
+                plane = planes.get((g.net, layer))
+                if plane is not None and plane.distance(Point(g.start)) < g.width / 2:
+                    contacted.add(layer)
+            if all(refs & contacted for refs in end_refs):
+                nearest = min(nearest, math.dist(v.start, g.start))
         if nearest > max_ret_mm + 1e-3:
             missing_return_vias += 1
             add_finding(
@@ -1035,50 +1149,10 @@ def balance_pair_vias(
     via_drill: float = 0.1,
     breakout_hops: int = 3,
 ) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
-    """Equalize via counts on a differential pair by walking past up to `breakout_hops` short (<1 mm) stubs."""
-    p_segs = [dict(s) for s in pos_segs]
-    n_segs = [dict(s) for s in neg_segs]
-    p_vias = [dict(v) for v in pos_vias]
-    n_vias = [dict(v) for v in neg_vias]
-    diff = len(p_vias) - len(n_vias)
-    if diff == 0:
-        return p_segs, n_segs, p_vias, n_vias
-
-    segs, vias = (n_segs, n_vias) if diff > 0 else (p_segs, p_vias)
-    needed = abs(diff)
-    # Walk segments skipping up to `breakout_hops` short BGA breakout stubs (< 1.0 mm) to find an inner landing segment.
-    chosen_idx = None
-    skipped = 0
-    for idx, s in enumerate(segs):
-        slen = math.dist(s["start"], s["end"])
-        if slen < 1.0 and skipped < breakout_hops and idx + 1 < len(segs):
-            skipped += 1
-            continue
-        if slen >= 0.6:
-            chosen_idx = idx
-            break
-    if chosen_idx is None and segs:
-        chosen_idx = max(range(len(segs)), key=lambda i: math.dist(segs[i]["start"], segs[i]["end"]))
-    if chosen_idx is not None and needed >= 1:
-        s = segs[chosen_idx]
-        ax, ay = s["start"]
-        bx, by = s["end"]
-        slen = math.dist((ax, ay), (bx, by))
-        if slen >= 0.4:
-            # Add a matched hop (or pairs of vias) inside the open segment.
-            p1 = (round(ax + 0.35 * (bx - ax), 4), round(ay + 0.35 * (by - ay), 4))
-            p2 = (round(ax + 0.65 * (bx - ax), 4), round(ay + 0.65 * (by - ay), 4))
-            net, w, lyr = s["net"], float(s["width"]), s["layer"]
-            segs[chosen_idx:chosen_idx + 1] = [
-                {"net": net, "start": [ax, ay], "end": list(p1), "width": w, "layer": lyr},
-                {"net": net, "start": list(p1), "end": list(p2), "width": w, "layer": alt_layer},
-                {"net": net, "start": list(p2), "end": [bx, by], "width": w, "layer": lyr},
-            ]
-            # Even diff adds 2 vias; if odd diff remains, first via transitions once and pairs balance cleanly.
-            vias.append({"x": p1[0], "y": p1[1], "size": via_size, "drill": via_drill, "net": net, "type": "micro", "layers": [lyr, alt_layer]})
-            if needed >= 2:
-                vias.append({"x": p2[0], "y": p2[1], "size": via_size, "drill": via_drill, "net": net, "type": "micro", "layers": [alt_layer, lyr]})
-    return p_segs, n_segs, p_vias, n_vias
+    """Keep balanced legs intact. A count alone cannot specify a legal paired transition."""
+    if len(pos_vias) != len(neg_vias):
+        raise ValueError("via imbalance requires paired rerouting with a defined layer stack")
+    return tuple([dict(item) for item in items] for items in (pos_segs, neg_segs, pos_vias, neg_vias))
 
 
 def route_hsi_pairs(

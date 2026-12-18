@@ -260,7 +260,7 @@ def test_hdi_obstacle_aware_pair_corridor_skew_and_via_balance(tmp_path):
     for s in tuned["segments"]:
         assert geometry.seg_seg(tuple(s["start"]), tuple(s["end"]), (0.0, 0.3), (12.0, 0.3)) >= 0.14 + 0.1 - 1e-4
 
-    # Via balancing walks past short (<1 mm) fanout stub onto open inner segment
+    # An odd via imbalance cannot be repaired with a round trip.
     p_segs = [
         {"net": "DP_P", "start": [0.0, 0.0], "end": [0.5, 0.0], "width": 0.14, "layer": "F.Cu"},
         {"net": "DP_P", "start": [0.5, 0.0], "end": [6.0, 0.0], "width": 0.14, "layer": "In2.Cu"},
@@ -269,11 +269,8 @@ def test_hdi_obstacle_aware_pair_corridor_skew_and_via_balance(tmp_path):
         {"net": "DP_N", "start": [0.0, 0.3], "end": [0.5, 0.3], "width": 0.14, "layer": "F.Cu"},
         {"net": "DP_N", "start": [0.5, 0.3], "end": [6.0, 0.3], "width": 0.14, "layer": "In2.Cu"},
     ]
-    _, _, pv, nv = hdi.balance_pair_vias(
-        p_segs, n_segs,
-        [{"net": "DP_P"}, {"net": "DP_P"}], [{"net": "DP_N"}],
-    )
-    assert len(pv) == len(nv) == 2
+    with pytest.raises(ValueError, match="paired"):
+        hdi.balance_pair_vias(p_segs, n_segs, [{"net": "DP_P"}] * 2, [{"net": "DP_N"}])
 
 
 def test_boardgen_kicad_pro_hsi_power_sync_and_cli_multi_run(tmp_path, monkeypatch):
@@ -765,7 +762,7 @@ def test_rules_hdi_meanders_rf_isolation_and_hsi_fixes(tmp_path):
     )
     assert not any(fid.startswith("rf_layout:plane:ETH_P") for fid, _, _ in rf_f)
 
-    # 4. `hsi_integrity`: self-net on ref plane is not a split crossing, 1.2004mm return via within tolerance passes, isolation_nets exempt.
+    # 4. `hsi_integrity`: self-net on ref plane is not a split crossing, a nearby via without filled planes remains unverified, isolation_nets exempt.
     hsi_pcb = tmp_path / "hsi_self.kicad_pcb"
     hsi_pcb.write_text(
         '(kicad_pcb\n'
@@ -787,7 +784,8 @@ def test_rules_hdi_meanders_rf_isolation_and_hsi_fixes(tmp_path):
         route_cfg={"reference_layers": ["In2.Cu"], "hsi_clocks": ["SPI_CLK"]},
         rf_nets={"PRI_ETH_AP"},
     )
-    assert hsi_metrics["split_crossings"] == 0 and hsi_metrics["missing_return_vias"] == 0, hsi_f
+    assert hsi_metrics["split_crossings"] == 0 and hsi_metrics["missing_return_vias"] == 1, hsi_f
+    assert any("unverified_reference" in fid for fid, _, _ in hsi_f)
 
 
 def test_kicad_mcp_rules_v2_pack_enforcement_and_45deg_meanders(tmp_path):

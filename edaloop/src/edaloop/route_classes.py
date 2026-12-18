@@ -451,12 +451,12 @@ def board_clearance(project_file: Path) -> float:
         return 0.2
 
 
-def drc_summary(board_path: Path, nets_of_interest: set | None = None) -> dict:
+def drc_summary(board_path: Path, nets_of_interest: set | None = None, *, save_refill: bool = False) -> dict:
     """Errors, opens, and which errors touch the named nets."""
     out = board_path.with_suffix(".drc.json")
     # Refill first: the board's stored fill predates the copper just added, so it would read as false shorts.
     r = toolchain.run([toolchain.paths()["kicad_cli"], "pcb", "drc", "--format", "json", "--severity-error",
-                       "--refill-zones", "-o", out, board_path], timeout=900)
+                       "--refill-zones", *(["--save-board"] if save_refill else []), "-o", out, board_path], timeout=900)
     if r.returncode != 0 or not out.exists():
         raise RuntimeError(f"DRC failed with exit {r.returncode}: {r.stderr.strip()[-200:]}")
     d = json.loads(out.read_text())

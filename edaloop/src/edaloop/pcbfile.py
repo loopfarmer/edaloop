@@ -419,7 +419,7 @@ class BoardEditor:
             lock_tok = " (locked yes)" if is_locked else ""
             uid = str(uuid.uuid4())
             self._appends.append(
-                f'\t(segment (start {x1:.4f} {y1:.4f}) (end {x2:.4f} {y2:.4f}) (width {w:.4f}) '
+                f'\t(segment (start {x1:.6f} {y1:.6f}) (end {x2:.6f} {y2:.6f}) (width {w:.4f}) '
                 f'(layer "{lyr}"){lock_tok} (net {self._net_token(net)}) (uuid "{uid}"))'
             )
         return len(segments)
@@ -439,7 +439,7 @@ class BoardEditor:
             lock_tok = " (locked yes)" if is_locked else ""
             uid = str(uuid.uuid4())
             self._appends.append(
-                f'\t(via{type_tok} (at {x:.4f} {y:.4f}) (size {sz:.4f}) (drill {dr:.4f}) '
+                f'\t(via{type_tok} (at {x:.6f} {y:.6f}) (size {sz:.4f}) (drill {dr:.4f}) '
                 f'(layers "{lyrs[0]}" "{lyrs[-1]}"){lock_tok} (net {self._net_token(net)}) (uuid "{uid}"))'
             )
         return len(vias)

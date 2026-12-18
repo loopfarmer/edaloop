@@ -45,3 +45,20 @@ Each question has one authority. Each entry records the evidence behind the choi
 - **Actuators** change the design: KiCad MCP, `.ato` source, routers, skills.
 
 The KiCad MCP has about 124 tools here and circuitRF's MCP has 15. An agent starts from `next_action`, which names the one check or fix in play, so it does not have to choose among all of them.
+
+
+## Differential routing evidence
+
+The HDI audit compares each leg's connected trace layers and ordered via types and spans.
+It treats reversed walks as equivalent unless both `pos_endpoints` and `neg_endpoints`
+specify ordered pairs of `[x_mm, y_mm, layer]` coordinates on the differential pair row.
+Branched paths and ambiguous transitions require review. Unequal via counts require paired rerouting.
+
+For a delay budget, set `max_skew_ps`, `layer_ps_per_mm` keyed by copper layer, and
+`via_delay_ps` keyed by via type under `hdi` or on the pair row. The estimate sums straight
+trace propagation and a fixed delay per via. Missing rates and arcs leave that estimate unverified.
+
+Refill and save the PCB before running `hsi_integrity`. The audit reads stored filled polygons,
+checks signal centerlines against reference copper and checks nearby ground vias for span and
+copper contact. At signal via landings, `antipad_clearance_mm` adds the declared clearance
+to the pad radius excluded from the centerline check. Its default is zero.
