@@ -800,7 +800,7 @@ def power_rails(p: Project) -> Outcome:
     return Outcome({**_files(p, p.board), "power_config": _config(p, "power_config")}, metrics, findings)
 
 
-@check("thermal_field", "verify", version=2, tools=("kicad_python", "kicad_cli", "ipc_python", "boardfield"))
+@check("thermal_field", "verify", version=3, tools=("kicad_python", "kicad_cli", "ipc_python", "boardfield"))
 def thermal_field(p: Project) -> Outcome:
     """Current and temperature solved on the real copper, pours included, for each rail in `power`. A failed solve can't pass."""
     cfg = p.section("thermal")
@@ -810,7 +810,7 @@ def thermal_field(p: Project) -> Outcome:
         return Outcome({**_files(p, p.board), "power_config": _config(p, "power_config")}, {"rails": []},
                        [Finding("thermal_field:no_rails", "no rails are described, so there's no current to solve. Add them under power.rails")])
     filled = thermal.fill_copy(p.board, p.work / "thermal_filled.kicad_pcb")
-    settings = {k: cfg[k] for k in ("dx_mm", "thermal_dx_mm", "sublayers", "h_w_m2k", "k_in_plane", "k_through", "ambient_c", "coupled") if k in cfg}
+    settings = {k: cfg[k] for k in ("dx_mm", "thermal_dx_mm", "sublayers", "h_w_m2k", "k_in_plane", "k_through", "ambient_c", "coupled", "via_construction") if k in cfg}
     problem = thermal.export_problem(filled, rails, cfg.get("parts"), settings)
     png = p.work / "thermal_field.png"
     o = thermal.run_field(problem, p.work / "thermal", cfg.get("backend", "cpu"), png)
@@ -837,7 +837,7 @@ def thermal_field(p: Project) -> Outcome:
     for rail in p.section("power").get("rails", []):
         if rail.get("max_drop_mv") is not None and drops.get(rail["net"], 0) > float(rail["max_drop_mv"]):
             findings.append(Finding(f"thermal_field:{rail['net']}:drop", f"{rail['net']}: {drops[rail['net']]} mV drop exceeds {rail['max_drop_mv']} mV"))
-    metrics = {"rise_c": round(hot["rise_c"], 3), "hotspot": hot, "drops_mv": drops, "backend": o["backend"], "device": o["device"],
+    metrics = {"via_counts": thermal.via_counts(problem), "rise_c": round(hot["rise_c"], 3), "hotspot": hot, "drops_mv": drops, "backend": o["backend"], "device": o["device"],
                "grid": o["grid"], "seconds": round(o["timing"]["total_s"], 2), "energy_error_pct": round(o["energy_error_pct"], 4)}
     # The solve above is the copper's own heat, and the limit above is for traces. Parts get their own solve, and their own limit.
     supply = cfg.get("supply_v")

@@ -6,6 +6,7 @@ neighbouring copper. This rasterises every layer of the board and solves the fie
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from pathlib import Path
 
@@ -216,6 +217,53 @@ def heated_parts(pads: list[dict], heat: dict[str, dict]) -> list[dict]:
     return parts
 
 
+def _via_geometry(board, index, gaps, construction):
+    """Translate KiCad endpoints into inclusive, stack-ordered copper indices."""
+    unknown = set(construction) - {"through", "blind", "buried", "micro"}
+    if unknown:
+        raise ValueError(f"unknown via construction types {sorted(unknown)}")
+    for kind, spec in construction.items():
+        if not isinstance(spec, dict) or set(spec) - {"plating_um", "copper_filled"}:
+            raise ValueError(f"invalid {kind} via construction")
+    vias = []
+    stack_matches = list(index) == board.copper_layers() and bool(board.dielectric_gaps_mm())
+    full = [0, len(index) - 1]
+    for track in board.tracks:
+        if track.kind != "via":
+            continue
+        endpoints = track.layers
+        if not endpoints and track.via_type == "through":
+            endpoints = ("F.Cu", "B.Cu")
+        if len(endpoints) != 2 or any(layer not in index for layer in endpoints):
+            raise ValueError(f"unknown via span {endpoints} at {track.start}")
+        span = sorted(index[layer] for layer in endpoints)
+        first, last = span
+        if first == last or (track.via_type == "micro" and last != first + 1):
+            raise ValueError(f"invalid {track.via_type} via span {endpoints} at {track.start}")
+        kind = track.via_type
+        if kind != "micro":
+            if span == full:
+                kind = "through"
+            elif first > 0 and last < full[1]:
+                kind = "buried"
+            else:
+                kind = "blind"
+        if kind != "through" and not stack_matches:
+            raise ValueError("HDI thermal modelling requires a declared copper stackup")
+        if any(not math.isfinite(d) or d <= 0 for d in gaps[first:last]):
+            raise ValueError(f"missing dielectric thickness for {endpoints}")
+        spec = construction.get(kind, {})
+        plating = float(spec.get("plating_um", 25))
+        filled = spec.get("copper_filled", False)
+        if not isinstance(filled, bool) or not math.isfinite(plating) or plating <= 0:
+            raise ValueError(f"invalid {kind} via construction")
+        if not 0 < track.drill <= track.width:
+            raise ValueError(f"invalid via drill at {track.start}")
+        vias.append({"net": track.net, "x": track.start[0], "y": track.start[1], "size": track.width,
+                     "drill": track.drill, "span": span, "kind": kind, "plating_um": plating, "copper_filled": filled})
+    return vias
+
+
 def export_problem(board_path: Path, rails: list[dict], parts: list[dict] | None = None, settings: dict | None = None) -> dict:
     """The boardfield problem for a board file, as it stands. Pass a filled copy to include pours."""
     board = Board(board_path)
@@ -223,8 +271,9 @@ def export_problem(board_path: Path, rails: list[dict], parts: list[dict] | None
     index = {x["name"]: i for i, x in enumerate(layers)}
     tracks = [{"layer": index[t.layer], "net": t.net, "a": list(t.start), "b": list(t.end), "w": t.width}
               for t in board.tracks if t.kind != "via" and t.layer in index]
-    vias = [{"net": t.net, "x": t.start[0], "y": t.start[1], "size": t.width, "drill": t.drill or 0.2}
-            for t in board.tracks if t.kind == "via"]
+    settings = dict(settings or {})
+    construction = settings.pop("via_construction", {})
+    vias = _via_geometry(board, index, gaps, construction)
     drills = _drills(board)
     pads = []
     for p in board.all_pads():
@@ -263,7 +312,10 @@ def run_field(problem: dict, work: Path, backend: str = "cpu", png: Path | None 
     r = toolchain.run(cmd, timeout=timeout)
     if r.returncode not in (0, 1) or not out.exists():
         raise RuntimeError(f"boardfield failed with exit {r.returncode}: {r.stderr.strip()[-300:]}")
-    return json.loads(out.read_text())[-1]
+    result = json.loads(out.read_text())[-1]
+    if any("span" in via for via in problem.get("vias", [])) and result.get("via_model_version") != 1:
+        raise RuntimeError("rebuild boardfield with HDI span support before using via results")
+    return result
 
 
 def _ramp(t: float) -> str:
@@ -331,8 +383,6 @@ def heat_svg(png: Path, result: dict, bbox: list[float], board_path: Path, out: 
 
 def qualify_candidate(path, work, power, thermal_cfg, required_nets):
     """Check the saved, refilled candidate against explicit DC and steady-state limits."""
-    import math
-
     def positive(value, name):
         value = float(value)
         if not math.isfinite(value) or value <= 0:
@@ -354,13 +404,11 @@ def qualify_candidate(path, work, power, thermal_cfg, required_nets):
     if not board.dielectric_gaps_mm():
         raise ValueError("thermal qualification requires a declared stackup")
     settings = {k: thermal_cfg[k] for k in ("dx_mm", "thermal_dx_mm", "sublayers", "h_w_m2k",
-                "k_in_plane", "k_through", "ambient_c", "coupled") if k in thermal_cfg}
+                "k_in_plane", "k_through", "ambient_c", "coupled", "via_construction") if k in thermal_cfg}
     problem = export_problem(path, rails, thermal_cfg.get("parts"), settings)
     layers = [layer["name"] for layer in problem["layers"]]
     if layers != board.copper_layers() or any(t["thickness_um"] <= 0 for t in problem["layers"]):
         raise ValueError("incomplete thermal stackup")
-    if any(t.kind == "via" and set(t.layers) != {layers[0], layers[-1]} for t in board.tracks):
-        raise ValueError("boardfield requires through vias for this qualification")
     for rail in rails:
         for name in [rail["source"], *rail["loads"]]:
             pads = [p for p in problem["pads"] if p["name"] == name]
@@ -384,4 +432,10 @@ def qualify_candidate(path, work, power, thermal_cfg, required_nets):
             raise ValueError(f"{net} exceeds voltage drop limit {drops}")
         if "max_a_per_mm" in rail and not 0 <= measured["peak_a_per_mm"] <= positive(rail["max_a_per_mm"], net):
             raise ValueError(f"{net} exceeds sheet current limit")
-    return {"rise_c": rise, "rails": result["rails"], "grid": result["grid"]}
+    return {"rise_c": rise, "rails": result["rails"], "grid": result["grid"], "via_counts": via_counts(problem)}
+
+
+def via_counts(problem):
+    from collections import Counter
+
+    return dict(Counter(v["kind"] for v in problem.get("vias", [])))

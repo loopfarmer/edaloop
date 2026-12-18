@@ -32,6 +32,27 @@ pub struct Via {
     pub y: f64,
     pub size: f64,
     pub drill: f64,
+    /// Inclusive copper layer indices. Legacy problems omit this for through vias.
+    pub span: Option<[usize; 2]>,
+    pub plating_um: Option<f64>,
+    #[serde(default)]
+    pub copper_filled: bool,
+}
+
+impl Via {
+    fn endpoints(&self, layers: usize) -> [usize; 2] {
+        self.span.unwrap_or([0, layers - 1])
+    }
+
+    fn plating_m(&self) -> f64 {
+        self.plating_um.map_or(PLATING_M, |um| um * 1e-6)
+    }
+
+    fn area_m2(&self) -> f64 {
+        let inner = self.drill * 0.5e-3;
+        let outer = inner + self.plating_m();
+        std::f64::consts::PI * (outer.powi(2) - if self.copper_filled { 0.0 } else { inner.powi(2) })
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -207,8 +228,8 @@ impl Mask {
     }
 
     /// Cells a via's plated wall passes through, on one layer's plan.
-    pub fn barrel_cells(&self, x: f64, y: f64, drill_mm: f64) -> Vec<(usize, usize)> {
-        let r = drill_mm / 2.0 + PLATING_M * 1e3;
+    pub fn barrel_cells(&self, x: f64, y: f64, drill_mm: f64, plating_m: f64) -> Vec<(usize, usize)> {
+        let r = drill_mm / 2.0 + plating_m * 1e3;
         let mut out = Vec::new();
         let (i0, i1) = self.range(x - r, x + r, self.x0, self.nx);
         let (j0, j1) = self.range(y - r, y + r, self.y0, self.ny);
@@ -319,7 +340,8 @@ fn raster(p: &Problem, net: Option<&str>, dx: f64) -> Mask {
         m.add_capsule(t.layer, t.a, t.b, t.w);
     }
     for v in p.vias.iter().filter(|v| want(&v.net)) {
-        for k in 0..p.layers.len() {
+        let [first, last] = v.endpoints(p.layers.len());
+        for k in first..=last {
             m.add_capsule(k, [v.x, v.y], [v.x, v.y], v.size);
         }
     }
@@ -391,6 +413,7 @@ pub struct Timing {
 
 #[derive(Serialize, Clone)]
 pub struct Outcome {
+    pub via_model_version: u32,
     pub backend: String,
     pub device: String,
     pub grid: [usize; 3],
@@ -545,10 +568,10 @@ fn rail_grid(p: &Problem, rail: &Rail, m: &Mask, temp: Option<&[f32]>) -> Result
         }
     }
     // Barrels join the layers. A via's drop is its plated wall, shared by the cells that wall passes through.
-    let mut barrel = |x: f64, y: f64, drill: f64| {
-        let cells = m.barrel_cells(x, y, drill);
-        for k in 0..nz.saturating_sub(1) {
-            let g = annulus_m2(drill) / (COPPER_RHO_OHM_M * gap_m(p, k)) / cells.len() as f64;
+    let mut barrel = |x: f64, y: f64, drill: f64, [first, last]: [usize; 2], area_m2: f64, plating_m: f64| {
+        let cells = m.barrel_cells(x, y, drill, plating_m);
+        for k in first..last {
+            let g = area_m2 / (COPPER_RHO_OHM_M * gap_m(p, k)) / cells.len() as f64;
             for &(i, j) in &cells {
                 let c = m.idx(i, j, k);
                 s.g_u[c] += g as f32;
@@ -556,10 +579,10 @@ fn rail_grid(p: &Problem, rail: &Rail, m: &Mask, temp: Option<&[f32]>) -> Result
         }
     };
     for v in p.vias.iter().filter(|v| v.net == rail.net) {
-        barrel(v.x, v.y, v.drill);
+        barrel(v.x, v.y, v.drill, v.endpoints(p.layers.len()), v.area_m2(), v.plating_m());
     }
     for q in p.pads.iter().filter(|q| q.net == rail.net && q.drill > 0.0) {
-        barrel(q.x, q.y, q.drill);
+        barrel(q.x, q.y, q.drill, [0, p.layers.len() - 1], annulus_m2(q.drill), PLATING_M);
     }
 
     let find = |name: &str| p.pads.iter().find(|q| q.net == rail.net && q.name == name);
@@ -835,20 +858,20 @@ fn thermal_stencil(p: &Problem, m: &Mask, q: &[f64]) -> Stencil {
             }
         }
     }
-    let mut barrel = |x: f64, y: f64, drill: f64| {
-        let cells = m.barrel_cells(x, y, drill);
-        for t in 0..nz.saturating_sub(1) {
-            let g = COPPER_K * annulus_m2(drill) / step(t) / cells.len() as f64;
+    let mut barrel = |x: f64, y: f64, drill: f64, [first, last]: [usize; 2], area_m2: f64, plating_m: f64| {
+        let cells = m.barrel_cells(x, y, drill, plating_m);
+        for t in first * per..last * per {
+            let g = COPPER_K * area_m2 / step(t) / cells.len() as f64;
             for &(i, j) in &cells {
                 s.g_u[t * nx * ny + j * nx + i] += g as f32;
             }
         }
     };
     for v in &p.vias {
-        barrel(v.x, v.y, v.drill);
+        barrel(v.x, v.y, v.drill, v.endpoints(p.layers.len()), v.area_m2(), v.plating_m());
     }
     for q2 in p.pads.iter().filter(|q2| q2.drill > 0.0) {
-        barrel(q2.x, q2.y, q2.drill);
+        barrel(q2.x, q2.y, q2.drill, [0, p.layers.len() - 1], annulus_m2(q2.drill), PLATING_M);
     }
     let h = p.settings.h_w_m2k * area;
     let plane = nx * ny;
@@ -958,6 +981,18 @@ fn solve_thermal(
 
 /// Current on every rail, then temperature, repeated so that hot copper's higher resistance feeds back.
 pub fn run(p: &Problem, backend: Backend, gpu: Option<&Gpu>) -> Result<Outcome, String> {
+    if p.layers.is_empty() {
+        return Err("missing copper stack".into());
+    }
+    for v in &p.vias {
+        let [first, last] = v.endpoints(p.layers.len());
+        if first >= last || last >= p.layers.len() || v.drill <= 0.0 || v.size < v.drill || v.plating_um.is_some_and(|um| um <= 0.0) {
+            return Err(format!("invalid via span or dimensions on {} at ({}, {})", v.net, v.x, v.y));
+        }
+        if v.span.is_some() && (first..last).any(|k| p.dielectrics_mm.get(k).is_none_or(|d| *d <= 0.0)) {
+            return Err(format!("missing dielectric thickness for via on {}", v.net));
+        }
+    }
     let t0 = std::time::Instant::now();
     let dxs = level_dxs(p.settings.dx_mm, p.settings.levels, p.bbox);
     let thermal_dxs = level_dxs(p.settings.thermal_dx(), p.settings.levels, p.bbox);
@@ -1035,6 +1070,7 @@ pub fn run(p: &Problem, backend: Backend, gpu: Option<&Gpu>) -> Result<Outcome, 
     let converged =
         thermal_levels.last().is_some_and(|l| l.info.converged) && rails.iter().all(|r| r.levels.last().is_some_and(|l| l.info.converged));
     Ok(Outcome {
+        via_model_version: 1,
         backend: match backend {
             Backend::Cpu => "cpu".into(),
             Backend::Gpu => gpu.map_or("gpu".into(), |g| g.backend.clone()),
@@ -1072,4 +1108,42 @@ pub fn run(p: &Problem, backend: Backend, gpu: Option<&Gpu>) -> Result<Outcome, 
         png_rise_range_c: None,
         temperature: (0..p.layers.len()).flat_map(|k| x_t[k * per * plane..(k * per + 1) * plane].iter().copied()).collect(),
     })
+}
+
+#[cfg(test)]
+mod hdi_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn buried_via_conducts_only_between_its_landing_layers() {
+        let mut p: Problem = serde_json::from_value(json!({
+            "bbox": [0,0,2,2],
+            "layers": (["F","I1","I2","B"].map(|name| json!({"name":name, "thickness_um":35}))),
+            "dielectrics_mm": [0.1,0.8,0.1],
+            "settings": {"dx_mm":0.1, "sublayers":2}
+        }))
+        .unwrap();
+        let bare = raster(&p, None, 0.1);
+        let heat = vec![0.; bare.nx * bare.ny * bare.nz];
+        let baseline = thermal_stencil(&p, &bare, &heat);
+        p.vias.push(
+            serde_json::from_value(json!({
+                "net":"V","x":1,"y":1,"size":0.4,"drill":0.2,"span":[1,2],"plating_um":15
+            }))
+            .unwrap(),
+        );
+        let mask = raster(&p, None, 0.1);
+        let with = thermal_stencil(&p, &mask, &heat);
+        let plane = mask.nx * mask.ny;
+        for k in 0..4 {
+            assert_eq!(mask.bits[k * plane..(k + 1) * plane].iter().any(|b| *b != 0), k == 1 || k == 2);
+        }
+        let expected = COPPER_K * std::f64::consts::PI * (115e-6_f64.powi(2) - 100e-6_f64.powi(2)) / (0.8e-3 / 3.0);
+        for t in 0..9 {
+            let added: f64 = (t * plane..(t + 1) * plane).map(|c| (with.g_u[c] - baseline.g_u[c]) as f64).sum();
+            let want = if (3..6).contains(&t) { expected } else { 0.0 };
+            assert!((added - want).abs() < 1e-7, "sheet {t}: {added} versus {want}");
+        }
+    }
 }

@@ -197,9 +197,42 @@ thermal:
 The planner merges overlapping square patches around uncovered junctions and skips
 declared thermal relief points. It preserves the original tracks. Native KiCad refill
 and DRC precede the final geometry audit and boardfield DC and steady-state solve.
-The solve requires a declared copper stack, through vias, unique source and load pads,
+The solve requires a declared copper stack, valid via spans, unique source and load pads,
 positive loads in amperes, explicit temperature-rise and voltage-drop limits, and
 optionally a peak sheet-current limit. It checks convergence, energy balance, power
 balance and every declared load. Include explicit boardfield `thermal.parts` entries
 for part dissipation. Without those entries the rise covers copper heating alone.
 The results depend on grid spacing, stackup, losses and boundary conditions.
+
+
+### HDI electrical and thermal fields
+
+Build boardfield with `cargo build --release --locked` from its crate directory. Rebuild
+older binaries before solving boards with vias. The exporter checks the solver's via model
+version to prevent older executables from treating blind vias as full-depth conductors.
+
+The solver uses the board's ordered copper layers and dielectric thicknesses. It rasterizes
+each via on its inclusive copper span, connects adjacent layers electrically and adds
+thermal conductance through the intervening dielectric sublayers. Stacked microvias must
+share copper at every transition. A missing stage can leave a load unreachable.
+
+```yaml
+thermal:
+  qualify_export: true
+  max_rise_c: 20
+  dx_mm: 0.05
+  thermal_dx_mm: 0.1
+  via_construction:
+    micro: {plating_um: 15, copper_filled: true}
+    blind: {plating_um: 20}
+    buried: {plating_um: 20}
+    through: {plating_um: 25}
+```
+
+Use fabricator data for the construction values. The default is a 25 µm copper wall and
+a hollow core. Enable copper fill only for solid copper. Resin fill retains the wall-only
+approximation. KiCad drill diameter is treated as the inner diameter of a cylindrical
+barrel. The model uses nominal copper properties and omits taper, interface resistance
+and separate cap plating. It approximates landing copper as a disk on each spanned layer.
+Check grid sensitivity for fine HDI features. The reported peak sheet current describes
+in-plane copper. It cannot establish barrel current limits.

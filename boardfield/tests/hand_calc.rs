@@ -120,3 +120,32 @@ fn gpu_agrees_with_cpu() {
     assert!((d_gpu - d_cpu).abs() < 0.01 * d_cpu, "drop: cpu {d_cpu} mV, gpu {d_gpu} mV");
     assert!((r_gpu - r_cpu).abs() < 0.01 * r_cpu.max(0.1), "rise: cpu {r_cpu} C, gpu {r_gpu} C");
 }
+
+#[test]
+fn stacked_vias_obey_their_spans_and_barrel_resistance() {
+    let mut p = strip(1.0, 1.0, 1.0);
+    p["layers"] = json!(["F", "In1", "In2", "B"].map(|name| json!({"name":name,"thickness_um":35.0})));
+    p["dielectrics_mm"] = json!([0.1, 1.2, 0.2]);
+    p["tracks"] = json!([]);
+    p["pads"][1]["x"] = json!(0.0);
+    p["pads"][1]["layers"] = json!([3]);
+    // Contact only the four barrel cells so the reference excludes pad spreading resistance.
+    for pad in p["pads"].as_array_mut().unwrap() {
+        pad["hw"] = json!(0.09);
+        pad["hh"] = json!(0.09);
+    }
+    let via = |a, b| json!({"net":"V","x":0.0,"y":0.0,"size":0.4,"drill":0.2,"span":[a,b]});
+    p["vias"] = json!([via(0, 1), via(2, 3)]);
+    assert_eq!(run(&p)["rails"][0]["unreached"], json!(["L"]));
+    p["vias"] = json!([via(0, 1), via(1, 2), via(2, 3)]);
+    let result = run(&p);
+    let drop = result["rails"][0]["drops_mv"]["L"].as_f64().unwrap();
+    let area = std::f64::consts::PI * (125e-6_f64.powi(2) - 100e-6_f64.powi(2));
+    let expected = RHO * 1.5e-3 / area * 1e3;
+    assert!((drop / expected - 1.0).abs() < 0.02, "{drop} versus {expected}");
+    for v in p["vias"].as_array_mut().unwrap() {
+        v["copper_filled"] = json!(true);
+    }
+    let filled = run(&p)["rails"][0]["drops_mv"]["L"].as_f64().unwrap();
+    assert!((filled / drop - 0.36).abs() < 0.01);
+}

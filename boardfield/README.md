@@ -49,3 +49,15 @@ Reading results back isn't the cause, since the sweep-only rate is the same. Sha
 - The board is treated as its bounding rectangle.
 - Part dissipation only counts where you state it.
 - No result here has been compared with a measurement on a real board.
+
+
+### Via geometry
+
+Each via accepts `span` as an inclusive pair of zero-based copper indices in increasing
+stack order. Omitting it preserves the legacy through-via behaviour. For example,
+`{"net":"V","x":1,"y":2,"size":0.25,"drill":0.1,"span":[0,1],"plating_um":15,"copper_filled":true}`
+joins only the first two copper layers. Dimensions are millimetres except plating in
+micrometres. Explicit spans require positive dielectric thicknesses. Each stacked stage
+is a separate via. Both DC and heat flow use the copper cross-section of the plated
+wall plus the bore area for copper-filled vias. Defaults are 25 µm and a hollow bore.
+The result includes `via_model_version: 1` for clients checking solver compatibility.
