@@ -35,6 +35,8 @@ LAND_PATTERNS = [
 # board, so they get as many vias as fit. General RF practice, not a maker's drawing: no connector here has one
 # that counts vias, which is why this isn't a LAND_PATTERNS entry.
 RF_CONNECTOR = re.compile(r"Connector_Coaxial|\b[UWH]\.?FL\b|\bIPEX\b|\bMHF|\bSMA\b|\bSMB\b|\bSMP\b|\bMMCX\b|\bMCX\b|\bBNC\b", re.I)
+HS_CONNECTOR = re.compile(r"QSFP|FMC|ASP-134486|SFP|PCIe|Mezzanine|Samtec", re.I)
+EP_MIN_AREA_MM2 = 1.0
 LIMITER = re.compile(r"^(RLM|VLM)-|limiter", re.I)
 FILTER = re.compile(r"^FL\d|(high|low|band)pass|^(HFCN|LFCN|BFCN)-", re.I)
 SERIES_L_NH = {"0201": 0.25, "0402": 0.35, "0603": 0.45, "0805": 0.6}      # a chip capacitor's own inductance, typical
@@ -55,9 +57,20 @@ DEFAULTS = {"fence_band_mm": 1.5, "fence_line_mm": 0.58, "fence_min_seg_mm": 0.2
             "via_mask_dam_warn_mm": 0.15,
             "small_pad_minor_max_mm": 1.25,
             "small_pad_area_max_mm2": 0.65,
+            "ep_min_area_mm2": EP_MIN_AREA_MM2,
             "shunt_twin_weld_vias": True,
+            "shunt_min_gnd_vias": 2,
+            "via_tangent_max_mm": 0.05,
+            "hs_connector_gnd_via_max_mm": 0.60,
             "paddle_paste_min_ratio": 0.40,
             "paddle_paste_max_ratio": 0.60,
+            "paddle_paste_drill_clearance_mm": 0.10,
+            "bias_shunt_stub_max_mm": 0.30,
+            "inductor_reach_mm": 3.0,
+            "inductor_axis_offset_mm": 0.25,
+            "inductor_angle_tol_deg": 5.0,
+            "port_esd_max_pf": 0.5,
+            "bias_t_vrwm_margin_ratio": 1.0,
             # A number puts a shunt tap's RF pad beside the line, this far from the line's edge to the pad's edge, on a stub of the line.
             # {REF: mm} does it for the taps named only, as `describe` writes for a board with some taps beside the line and some on it.
             # 0.1 mm is a common fabricator's minimum solder-mask web, which keeps the land's opening off the line: an assumption, so check
@@ -487,7 +500,621 @@ def audit(tracks: list, facts: dict, chains: list, rails: list, parts: dict, ban
                          + (f"; and {len(thin) - 8} more" if len(thin) > 8 else "") + ". The cable's return current reaches the plane through them", "warning"))
     if short:
         findings.append(("rf_layout:ground_pattern", "Short of the maker's ground-via pattern: " + "; ".join(short[:8]) + (f"; and {len(short) - 8} more" if len(short) > 8 else ""), "warning"))
+
+    # Optional EL-19 / EL-20 / EL-23 extended RF checks (enabled via rf_layout config keys).
+    if c.get("check_bias_shunt_stub"):
+        bs_metrics, bs_find = audit_bias_shunt_stubs(pads, chains, max_stub_mm=float(c["bias_shunt_stub_max_mm"]))
+        metrics["bias_shunt_stubs"] = bs_metrics
+        findings.extend(bs_find)
+    if c.get("check_continuous_fence"):
+        cf_metrics, cf_find = continuous_cpwg_fence_gaps(
+            tracks, pads, chains, pitch_mm=pitch, band_mm=float(c.get("fence_band_mm", 2.0)),
+            max_gap_mm=float(c["fence_max_gap_mm"]) if c.get("fence_max_gap_mm") is not None else None,
+        )
+        metrics["continuous_fence"] = cf_metrics
+        findings.extend(cf_find)
+    if c.get("check_shunt_gnd_vias"):
+        sv_metrics, sv_find = audit_shunt_gnd_vias(
+            tracks, pads, rf_nets, min_vias=int(c["shunt_min_gnd_vias"]),
+            max_tangent_mm=float(c["via_tangent_max_mm"]),
+        )
+        metrics["shunt_gnd_vias"] = sv_metrics
+        findings.extend(sv_find)
+    if c.get("hs_connectors") or c.get("check_hs_connector_gnd_vias"):
+        hc_metrics, hc_find = audit_hs_connector_gnd_vias(
+            tracks, pads, parts, connector_refs=c.get("hs_connectors"),
+            max_mm=float(c["hs_connector_gnd_via_max_mm"]),
+        )
+        metrics["hs_connector_gnd_vias"] = hc_metrics
+        findings.extend(hc_find)
+    if c.get("unshielded_inductors") or c.get("check_orthogonal_inductors"):
+        ind_refs = c.get("unshielded_inductors") if isinstance(c.get("unshielded_inductors"), (list, tuple, set)) else None
+        in_metrics, in_find = audit_orthogonal_inductors(
+            pads, inductor_refs=ind_refs,
+            reach_mm=float(c["inductor_reach_mm"]),
+            axis_offset_mm=float(c["inductor_axis_offset_mm"]),
+            tolerance_deg=float(c["inductor_angle_tol_deg"]),
+        )
+        metrics["orthogonal_inductors"] = in_metrics
+        findings.extend(in_find)
+    if c.get("port_esd") or c.get("ports"):
+        esd_metrics, esd_find = audit_port_esd_protection(
+            pads, parts, c.get("port_esd") or c.get("ports"),
+            max_pf=float(c["port_esd_max_pf"]),
+            vrwm_margin_ratio=float(c["bias_t_vrwm_margin_ratio"]),
+        )
+        metrics["port_esd"] = esd_metrics
+        findings.extend(esd_find)
     return metrics, findings
+
+
+def is_exposed_thermal_paddle(
+    pad: dict,
+    *,
+    min_area_mm2: float = EP_MIN_AREA_MM2,
+    ground_nets: tuple[str, ...] | set[str] = ("GND",),
+) -> bool:
+    """Separate `>= 1.0 mm²` ground exposed thermal paddles from `< 1.0 mm²` non-EP SMD pads."""
+    if pad.get("net") not in ground_nets:
+        return False
+    w = float(pad.get("w", 2.0 * float(pad.get("hw", 0.0))))
+    h = float(pad.get("h", 2.0 * float(pad.get("hh", 0.0))))
+    return (w * h) >= float(min_area_mm2) - 1e-6
+
+
+def _via_tenting_sides(via_node: list) -> set[str]:
+    """Return the set of tented sides (`{'front', 'back'}`) declared on a KiCad `(via ...)` S-expression."""
+    from .pcbfile import _child
+    tent = _child(via_node, "tenting")
+    if not tent:
+        return set()
+    sides: set[str] = set()
+    for item in tent[1:]:
+        if isinstance(item, str) and item in ("front", "back"):
+            sides.add(item)
+        elif isinstance(item, list) and len(item) >= 2 and item[0] in ("front", "back"):
+            if str(item[1]).lower() not in ("no", "none", "false", "0"):
+                sides.add(str(item[0]))
+    return sides
+
+
+def audit_exposed_paddle_paste_and_tenting(
+    board,
+    *,
+    min_area_mm2: float = EP_MIN_AREA_MM2,
+    paste_min_ratio: float = 0.40,
+    paste_max_ratio: float = 0.60,
+    min_paste_drill_mm: float = 0.10,
+    require_back_tenting: bool = False,
+    ground_nets: tuple[str, ...] | set[str] = ("GND",),
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Audit `>= 1.0 mm²` exposed thermal paddles with internal vias for windowed paste, drill clearance, and tenting."""
+    from shapely.geometry import Point
+    from shapely.ops import unary_union
+
+    from .pcbfile import _child, _children, _val, footprint_pose
+
+    numbered = {x[1]: x[2] for x in board.tree if isinstance(x, list) and x and x[0] == "net" and len(x) > 2}
+    # Index raw via nodes with tenting flags alongside coordinates/drill.
+    vias_raw: list[dict] = []
+    for node in board.tree:
+        if not (isinstance(node, list) and node and node[0] == "via"):
+            continue
+        net = _val(node, "net", "")
+        net = numbered.get(net, net)
+        at = _child(node, "at")
+        if not at or len(at) < 3:
+            continue
+        lyrs = _child(node, "layers")
+        layer_pair = tuple(str(x) for x in (lyrs[1:] if lyrs else ()))
+        vias_raw.append({
+            "net": net,
+            "x": float(at[1]),
+            "y": float(at[2]),
+            "size": float(_val(node, "size", 0) or 0),
+            "drill": float(_val(node, "drill", 0) or 0),
+            "layers": layer_pair,
+            "tented": _via_tenting_sides(node),
+        })
+
+    def _to_board(fx: float, fy: float, frot: float, lx: float, ly: float) -> tuple[float, float]:
+        th = math.radians(frot)
+        return (fx + lx * math.cos(th) + ly * math.sin(th), fy - lx * math.sin(th) + ly * math.cos(th))
+
+    def _rect_poly(cx: float, cy: float, w: float, h: float, rot_deg: float) -> Polygon:
+        t = math.radians(-rot_deg)
+        hw, hh = w / 2.0, h / 2.0
+        return Polygon([
+            (cx + u * math.cos(t) - v * math.sin(t), cy + u * math.sin(t) + v * math.cos(t))
+            for u, v in ((hw, hh), (-hw, hh), (-hw, -hh), (hw, -hh))
+        ])
+
+    findings: list[tuple[str, str, str]] = []
+    paddles_checked = 0
+    paste_ratio_issues: list[str] = []
+    drill_clr_issues: list[str] = []
+    tenting_issues: list[str] = []
+
+    for fp in board.tree:
+        if not (isinstance(fp, list) and fp and fp[0] == "footprint"):
+            continue
+        fx, fy, frot = footprint_pose(fp)
+        props = {str(p[1]): str(p[2]) for p in _children(fp, "property") if len(p) >= 3}
+        ref = props.get("Reference") or str(_val(fp, "fp_text") or "?")
+
+        # Collect paste polygons on F.Paste and B.Paste from both paste pads and custom fp_poly / fp_rect graphics.
+        paste_polys: dict[str, list[Polygon]] = {"F": [], "B": []}
+        ep_pads: list[dict] = []
+        for pad in _children(fp, "pad"):
+            lyrs_nd = _child(pad, "layers")
+            lyrs = [str(l) for l in (lyrs_nd[1:] if lyrs_nd else ())]
+            at = _child(pad, "at")
+            sz = _child(pad, "size")
+            if not (at and sz and len(at) >= 3 and len(sz) >= 3):
+                continue
+            bx, by = _to_board(fx, fy, frot, float(at[1]), float(at[2]))
+            prot = float(at[3]) if len(at) > 3 else frot
+            w, h = float(sz[1]), float(sz[2])
+            poly = _rect_poly(bx, by, w, h, prot)
+            cu = [l for l in lyrs if l.endswith(".Cu")]
+            if not cu:
+                if "F.Paste" in lyrs:
+                    paste_polys["F"].append(poly)
+                if "B.Paste" in lyrs:
+                    paste_polys["B"].append(poly)
+                continue
+            if ("F.Cu" in cu) == ("B.Cu" in cu):
+                continue
+            net_nd = _child(pad, "net")
+            net_name = numbered.get(net_nd[-1], net_nd[-1]) if net_nd else ""
+            side = "F" if "F.Cu" in cu else "B"
+            if f"{side}.Paste" in lyrs:
+                paste_polys[side].append(poly)
+            pinfo = {
+                "ref": ref, "name": f"{ref}.{pad[1]}", "net": net_name,
+                "x": bx, "y": by, "w": w, "h": h, "rot": prot, "side": side,
+                "poly": poly, "has_own_paste": f"{side}.Paste" in lyrs,
+            }
+            if is_exposed_thermal_paddle(pinfo, min_area_mm2=min_area_mm2, ground_nets=ground_nets):
+                ep_pads.append(pinfo)
+
+        for shape in fp:
+            if not (isinstance(shape, list) and shape and shape[0] in ("fp_poly", "fp_rect")):
+                continue
+            lyr = str(_val(shape, "layer", ""))
+            if lyr not in ("F.Paste", "B.Paste"):
+                continue
+            side = "F" if lyr == "F.Paste" else "B"
+            if shape[0] == "fp_poly":
+                pts_nd = _child(shape, "pts")
+                pts = [_to_board(fx, fy, frot, float(q[1]), float(q[2]))
+                       for q in (pts_nd[1:] if pts_nd else ()) if isinstance(q, list) and q[0] == "xy"]
+                if len(pts) >= 3:
+                    poly = Polygon(pts).buffer(0)
+                    if not poly.is_empty:
+                        paste_polys[side].append(poly)
+            elif shape[0] == "fp_rect":
+                st, en = _child(shape, "start"), _child(shape, "end")
+                if st and en and len(st) >= 3 and len(en) >= 3:
+                    x0, y0 = float(st[1]), float(st[2])
+                    x1, y1 = float(en[1]), float(en[2])
+                    pts = [_to_board(fx, fy, frot, cx, cy) for cx, cy in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+                    poly = Polygon(pts).buffer(0)
+                    if not poly.is_empty:
+                        paste_polys[side].append(poly)
+
+        for ep in ep_pads:
+            cu_layer = f"{ep['side']}.Cu"
+            inside_vias = [
+                v for v in vias_raw
+                if v["net"] in ground_nets
+                and (not v["layers"] or cu_layer in v["layers"])
+                and ep["poly"].buffer(1e-4).contains(Point(v["x"], v["y"]))
+            ]
+            if not inside_vias:
+                continue
+            paddles_checked += 1
+            clipped = [p.intersection(ep["poly"]) for p in paste_polys[ep["side"]] if p.intersects(ep["poly"])]
+            union_paste = unary_union(clipped) if clipped else Polygon()
+            ratio = (union_paste.area / ep["poly"].area) if ep["poly"].area > 1e-9 else 0.0
+            if ratio < paste_min_ratio - 1e-4 or ratio > paste_max_ratio + 1e-4:
+                paste_ratio_issues.append(f"{ep['name']}({ratio:.1%})")
+            if not union_paste.is_empty:
+                for v in inside_vias:
+                    gap = union_paste.distance(Point(v["x"], v["y"])) - v["drill"] / 2.0
+                    if gap < min_paste_drill_mm - 1e-4:
+                        drill_clr_issues.append(f"{ep['name']}@({v['x']:.2f},{v['y']:.2f})={gap:.3f}mm")
+            if require_back_tenting:
+                opp_side = "back" if ep["side"] == "F" else "front"
+                untented = [v for v in inside_vias if opp_side not in v["tented"]]
+                if untented:
+                    tenting_issues.append(f"{ep['name']}({len(untented)}/{len(inside_vias)} missing {opp_side} tent)")
+
+    if paste_ratio_issues:
+        findings.append((
+            "rules:paddle_paste_window",
+            f"{len(paste_ratio_issues)} exposed thermal paddle(s) outside {paste_min_ratio:.0%}-{paste_max_ratio:.0%} paste window: "
+            + ", ".join(paste_ratio_issues[:8]),
+            "warning",
+        ))
+    if drill_clr_issues:
+        findings.append((
+            "rules:paddle_paste_drill_clearance",
+            f"{len(drill_clr_issues)} exposed thermal paddle paste aperture(s) below {min_paste_drill_mm:.2f} mm paste-to-drill clearance: "
+            + ", ".join(drill_clr_issues[:8]),
+            "error",
+        ))
+    if tenting_issues:
+        findings.append((
+            "rules:paddle_back_tenting",
+            f"{len(tenting_issues)} exposed thermal paddle(s) lack opposite-side via tenting: "
+            + ", ".join(tenting_issues[:8]),
+            "error",
+        ))
+    return {
+        "paddles_checked": paddles_checked,
+        "paste_ratio_issues": paste_ratio_issues,
+        "drill_clearance_issues": drill_clr_issues,
+        "tenting_issues": tenting_issues,
+    }, findings
+
+
+def audit_shunt_gnd_vias(
+    tracks: list,
+    pads: list[dict],
+    rf_nets: set[str],
+    *,
+    min_vias: int = 2,
+    max_tangent_mm: float = 0.05,
+    reach_mm: float = 0.80,
+    ground_net: str = "GND",
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Check 2-pad shunt components on `rf_nets` for `>= min_vias` GND vias and pad-edge tangency."""
+    by_ref: dict[str, list[dict]] = {}
+    for p in pads:
+        by_ref.setdefault(p["ref"], []).append(p)
+    gnd_vias = [(t.start[0], t.start[1], t.width / 2.0) for t in tracks if t.kind == "via" and t.net == ground_net]
+    under_count: list[str] = []
+    off_tangent: list[str] = []
+    checked = 0
+    for ref, own in sorted(by_ref.items()):
+        if len(own) != 2:
+            continue
+        nets = {p["net"] for p in own}
+        if ground_net not in nets or not (nets & rf_nets):
+            continue
+        gpad = next(p for p in own if p["net"] == ground_net)
+        checked += 1
+        near = [(vx, vy, vr, _pad_edge_distance(gpad, vx, vy)) for vx, vy, vr in gnd_vias]
+        close = [item for item in near if item[3] <= reach_mm + 1e-6]
+        if len(close) < min_vias:
+            under_count.append(f"{ref}.{gpad['pad']}({len(close)}/{min_vias})")
+        tangent = [item for item in close if max(0.0, item[3] - item[2]) <= max_tangent_mm + 1e-6]
+        if close and not tangent:
+            best_gap = min(max(0.0, item[3] - item[2]) for item in close)
+            off_tangent.append(f"{ref}.{gpad['pad']}(gap={best_gap:.3f}mm)")
+    findings: list[tuple[str, str, str]] = []
+    if under_count:
+        findings.append((
+            "rf_layout:shunt_gnd_vias",
+            f"{len(under_count)} RF shunt pad(s) have fewer than {min_vias} GND vias: {', '.join(under_count[:8])}",
+            "error",
+        ))
+    if off_tangent:
+        findings.append((
+            "rf_layout:via_tangency",
+            f"{len(off_tangent)} RF shunt pad(s) exceed {max_tangent_mm:.2f} mm pad-edge via tangency (inductive stub): {', '.join(off_tangent[:8])}",
+            "warning",
+        ))
+    return {"checked": checked, "under_count": under_count, "off_tangent": off_tangent}, findings
+
+
+def audit_hs_connector_gnd_vias(
+    tracks: list,
+    pads: list[dict],
+    parts: dict | None = None,
+    *,
+    connector_refs: list[str] | set[str] | None = None,
+    max_mm: float = 0.60,
+    ground_net: str = "GND",
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Verify every GND pin on high-speed connectors has a GND return via within `<= max_mm` (default 0.60 mm)."""
+    parts = parts or {}
+    explicit = set(connector_refs or ())
+    by_ref: dict[str, list[dict]] = {}
+    for p in pads:
+        by_ref.setdefault(p["ref"], []).append(p)
+    gnd_vias = [(t.start[0], t.start[1]) for t in tracks if t.kind == "via" and t.net == ground_net]
+    gnd_vias += [(p["x"], p["y"]) for p in pads if p["net"] == ground_net and (p.get("drill") or 0) > 0]
+    far_pins: list[str] = []
+    checked = 0
+    for ref, own in sorted(by_ref.items()):
+        meta = parts.get(ref) or {}
+        ident = " ".join(str(meta.get(k) or "") for k in ("footprint", "mpn", "value"))
+        if explicit:
+            if ref not in explicit:
+                continue
+        elif not HS_CONNECTOR.search(ident):
+            continue
+        for p in own:
+            if p["net"] != ground_net:
+                continue
+            checked += 1
+            nearest = min((_pad_edge_distance(p, vx, vy) for vx, vy in gnd_vias), default=math.inf)
+            if nearest > max_mm + 1e-6:
+                far_pins.append(f"{ref}.{p['pad']}({nearest:.2f}mm)")
+    findings: list[tuple[str, str, str]] = []
+    if far_pins:
+        findings.append((
+            "rf_layout:hs_connector_gnd_via",
+            f"{len(far_pins)} high-speed connector GND pin(s) lack a return via within {max_mm:.2f} mm: {', '.join(far_pins[:8])}",
+            "error",
+        ))
+    return {"checked": checked, "far_pins": far_pins, "max_mm": max_mm}, findings
+
+
+def audit_bias_shunt_stubs(
+    pads: list[dict],
+    chains: list,
+    *,
+    max_stub_mm: float = 0.30,
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Audit bias chokes and shunt passives for perpendicular stub offset `<= max_stub_mm` (0.30 mm) off the RF spine."""
+    by_name = {f"{p['ref']}.{p['pad']}": p for p in pads}
+    by_ref: dict[str, list[dict]] = {}
+    for p in pads:
+        by_ref.setdefault(p["ref"], []).append(p)
+    stubs: dict[str, float] = {}
+    findings: list[tuple[str, str, str]] = []
+    for row in chains:
+        net, entry, leave = row[0], str(row[1]), str(row[2])
+        if entry not in by_name or leave not in by_name:
+            continue
+        a, b = by_name[entry], by_name[leave]
+        for p in pads:
+            name = f"{p['ref']}.{p['pad']}"
+            if p["net"] != net or name in (entry, leave):
+                continue
+            own = by_ref.get(p["ref"], [])
+            if len(own) != 2 or all(q["net"] == net for q in own):
+                continue
+            dist = _seg_distance((p["x"], p["y"]), (a["x"], a["y"]), (b["x"], b["y"]))
+            stubs[name] = round(dist, 4)
+            if dist > max_stub_mm + 1e-6:
+                findings.append((
+                    "rf:bias_shunt_stub",
+                    f"{name} sits {dist:.3f} mm off {net} RF spine (max {max_stub_mm:.2f} mm)",
+                    "error",
+                ))
+    return {"stubs_mm": stubs, "max_stub_mm": max_stub_mm, "violations": len(findings)}, findings
+
+
+def continuous_cpwg_fence_gaps(
+    tracks: list,
+    pads: list[dict],
+    chains: list,
+    *,
+    pitch_mm: float = FENCE_PITCH_MM,
+    band_mm: float = 2.0,
+    max_gap_mm: float | None = None,
+    ground_net: str = "GND",
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Audit CPWG ground-via fence continuity across chained RF corridors including passive component bays."""
+    by_name = {f"{p['ref']}.{p['pad']}": p for p in pads}
+    limit = float(max_gap_mm) if max_gap_mm is not None else (2.0 * float(pitch_mm))
+    gnd_pts = [(t.start[0], t.start[1], t.width / 2.0) for t in tracks if t.kind == "via" and t.net == ground_net]
+    gnd_pts += [(p["x"], p["y"], min(p["w"], p["h"]) / 2.0) for p in pads if p["net"] == ground_net and p.get("front", True)]
+
+    # Group contiguous chain hops into straight collinear corridors spanning component bays.
+    corridors: list[list[tuple[str, tuple[float, float], tuple[float, float]]]] = []
+    for row in chains:
+        net, entry, leave = row[0], str(row[1]), str(row[2])
+        if entry not in by_name or leave not in by_name:
+            continue
+        a = (by_name[entry]["x"], by_name[entry]["y"])
+        b = (by_name[leave]["x"], by_name[leave]["y"])
+        if math.dist(a, b) < 1e-4:
+            continue
+        ux, uy = (b[0] - a[0]) / math.dist(a, b), (b[1] - a[1]) / math.dist(a, b)
+        merged = False
+        if corridors:
+            prev_net, pa, pb = corridors[-1][-1]
+            p_len = math.dist(pa, pb)
+            pux, puy = (pb[0] - pa[0]) / p_len, (pb[1] - pa[1]) / p_len
+            # Same axis and small component bay gap (<= 6 mm) -> stitch into one continuous corridor.
+            same_dir = (ux * pux + uy * puy) >= 0.985
+            lateral = abs((a[0] - pa[0]) * (-puy) + (a[1] - pa[1]) * pux)
+            if same_dir and lateral <= 0.5 and math.dist(pb, a) <= 6.0:
+                corridors[-1].append((net, a, b))
+                merged = True
+        if not merged:
+            corridors.append([(net, a, b)])
+
+    gaps: list[dict] = []
+    findings: list[tuple[str, str, str]] = []
+    for idx, grp in enumerate(corridors):
+        start, end = grp[0][1], grp[-1][2]
+        length = math.dist(start, end)
+        if length <= limit:
+            continue
+        ux, uy = (end[0] - start[0]) / length, (end[1] - start[1]) / length
+        nets_lbl = "->".join(dict.fromkeys(r[0] for r in grp))
+        for side in (1, -1):
+            stops = [0.0, length]
+            for vx, vy, vr in gnd_pts:
+                along = (vx - start[0]) * ux + (vy - start[1]) * uy
+                lat = ((vx - start[0]) * (-uy) + (vy - start[1]) * ux) * side
+                if -0.5 <= along <= length + 0.5 and 0 < lat - vr <= band_mm + 1e-6:
+                    stops.append(min(max(along, 0.0), length))
+            stops.sort()
+            for s0, s1 in zip(stops, stops[1:]):
+                span = s1 - s0
+                if span > limit + 1e-6:
+                    mid = (s0 + s1) / 2.0
+                    at = (round(start[0] + ux * mid, 3), round(start[1] + uy * mid, 3))
+                    gaps.append({"corridor": idx, "nets": nets_lbl, "side": side, "gap_mm": round(span, 3), "at": at})
+                    findings.append((
+                        "rf:cpwg_fence_gap",
+                        f"CPWG corridor {nets_lbl} side {side} has {span:.2f} mm continuous fence gap (max {limit:.2f} mm) near {at}",
+                        "warning",
+                    ))
+    return {"corridors": len(corridors), "max_gap_mm": limit, "gaps": gaps}, findings
+
+
+def audit_orthogonal_inductors(
+    pads: list[dict],
+    *,
+    inductor_refs: list[str] | set[str] | None = None,
+    reach_mm: float = 3.0,
+    axis_offset_mm: float = 0.25,
+    tolerance_deg: float = 5.0,
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Detect unshielded 2-pin inductors whose perpendicular winding axes aim end-to-midpoint (T-coupling)."""
+    by_ref: dict[str, list[dict]] = {}
+    for p in pads:
+        by_ref.setdefault(p["ref"], []).append(p)
+    explicit = set(inductor_refs) if inductor_refs is not None else None
+    axes: list[tuple[str, LineString, float, bool]] = []
+    for ref, own in sorted(by_ref.items()):
+        if explicit is not None:
+            if ref not in explicit:
+                continue
+        elif not re.match(r"^L\d", ref, re.I):
+            continue
+        if len(own) != 2:
+            continue
+        a, b = own[0], own[1]
+        if math.dist((a["x"], a["y"]), (b["x"], b["y"])) < 1e-5:
+            continue
+        line = LineString([(a["x"], a["y"]), (b["x"], b["y"])])
+        angle = math.degrees(math.atan2(b["y"] - a["y"], b["x"] - a["x"]))
+        axes.append((ref, line, angle, bool(a.get("front", True))))
+
+    pairs: list[dict] = []
+    findings: list[tuple[str, str, str]] = []
+    for i, (ra, la, ta, fa) in enumerate(axes):
+        for rb, lb, tb, fb in axes[i + 1:]:
+            if fa != fb or abs(math.remainder(ta - tb - 90.0, 180.0)) > tolerance_deg + 1e-6:
+                continue
+            for src, tgt in ((la, lb), (lb, la)):
+                centre = tgt.centroid
+                s0, s1 = src.coords[0], src.coords[1]
+                dx, dy = s1[0] - s0[0], s1[1] - s0[1]
+                offset = abs(dx * (centre.y - s0[1]) - dy * (centre.x - s0[0])) / src.length
+                dist = src.distance(centre)
+                if offset <= axis_offset_mm + 1e-6 and dist <= reach_mm + 1e-6:
+                    pairs.append({"a": ra, "b": rb, "distance_mm": round(dist, 3), "axis_offset_mm": round(offset, 3)})
+                    findings.append((
+                        "rf:inductor_t_coupling",
+                        f"unshielded inductors {ra} and {rb} are orthogonal ({dist:.2f} mm apart, axis offset {offset:.2f} mm); avoid end-to-midpoint T-coupling",
+                        "warning",
+                    ))
+                    break
+    return {"checked": len(axes), "coupled_pairs": pairs}, findings
+
+
+def audit_port_esd_protection(
+    pads: list[dict],
+    parts: dict | None,
+    ports_cfg: dict | list | None,
+    *,
+    max_pf: float = 0.5,
+    vrwm_margin_ratio: float = 1.0,
+    ground_net: str = "GND",
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Check external/RF ports for low-C (`<= 0.5 pF`) ESD diode presence and Bias-T `V_RWM > V_DC_BIAS_MAX` margin."""
+    parts = parts or {}
+    by_name = {f"{p['ref']}.{p['pad']}": p for p in pads}
+    by_ref: dict[str, list[dict]] = {}
+    for p in pads:
+        by_ref.setdefault(p["ref"], []).append(p)
+
+    entries: list[tuple[str, dict]] = []
+    if isinstance(ports_cfg, dict):
+        entries = list(ports_cfg.items())
+    elif isinstance(ports_cfg, list):
+        entries = [(str(row.get("name") or row.get("port_pad") or row.get("net") or f"port_{i}"), row) for i, row in enumerate(ports_cfg)]
+
+    findings: list[tuple[str, str, str]] = []
+    checked: dict[str, dict] = {}
+    esd_ref_re = re.compile(r"^(?:D|TVS|ESD|U_ESD)\w*\d", re.I)
+
+    for port_name, spec in entries:
+        gnd = str(spec.get("ground_net") or ground_net)
+        port_pad = by_name.get(str(spec.get("port_pad") or port_name))
+        port_net = str(spec.get("net") or (port_pad["net"] if port_pad else ""))
+        p_max_pf = float(spec.get("max_pf", max_pf))
+        bias_v = float(spec.get("v_dc_bias_max_v", spec.get("dc_bias_v", spec.get("bias_v", 0.0))) or 0.0)
+        ratio = float(spec.get("vrwm_margin_ratio", vrwm_margin_ratio))
+        max_dist = spec.get("max_distance_mm")
+
+        if not port_net:
+            findings.append(("rf:port_esd_protection", f"{port_name}: unable to resolve port net for ESD protection audit", "error"))
+            checked[port_name] = {"ok": False, "reason": "no_net"}
+            continue
+
+        # Locate declared or auto-discovered shunt ESD clamp between `port_net` and `gnd`.
+        cand_refs = [str(spec["esd_ref"])] if spec.get("esd_ref") else [
+            ref for ref, own in sorted(by_ref.items())
+            if esd_ref_re.match(ref) and any(p["net"] == port_net for p in own) and any(p["net"] == gnd for p in own)
+        ]
+        matched_ref = None
+        matched_pad = None
+        for ref in cand_refs:
+            own = by_ref.get(ref) or []
+            sig_p = next((p for p in own if p["net"] == port_net), None)
+            gnd_p = next((p for p in own if p["net"] == gnd), None)
+            if sig_p is not None and gnd_p is not None:
+                matched_ref, matched_pad = ref, sig_p
+                break
+
+        if not matched_ref:
+            findings.append((
+                "rf:port_esd_protection",
+                f"{port_name} ({port_net}): missing shunt low-C (<= {p_max_pf:g} pF) ESD protection diode to {gnd}",
+                "error",
+            ))
+            checked[port_name] = {"ok": False, "net": port_net, "esd_ref": None}
+            continue
+
+        meta = parts.get(matched_ref) or {}
+        mpn = str(spec.get("mpn") or meta.get("mpn") or meta.get("value") or "")
+        ratings = spec.get("ratings") or {}
+        rating = ratings.get(mpn) or ratings.get(matched_ref) or {}
+        cap_pf = spec.get("capacitance_pf", rating.get("capacitance_pf", meta.get("capacitance_pf")))
+        vrwm_v = spec.get("vrwm_v", rating.get("vrwm_v", meta.get("vrwm_v")))
+        ok = True
+
+        if cap_pf is None or not (0 < float(cap_pf) <= p_max_pf + 1e-9):
+            ok = False
+            findings.append((
+                "rf:port_esd_protection",
+                f"{port_name} ({matched_ref}): ESD capacitance {cap_pf} pF missing or exceeds {p_max_pf:g} pF limit",
+                "error",
+            ))
+        if max_dist is not None and port_pad is not None and matched_pad is not None:
+            d = math.dist((port_pad["x"], port_pad["y"]), (matched_pad["x"], matched_pad["y"]))
+            if d > float(max_dist) + 1e-6:
+                ok = False
+                findings.append((
+                    "rf:port_esd_protection",
+                    f"{port_name} ({matched_ref}): ESD diode sits {d:.2f} mm from port pad (max {float(max_dist):.2f} mm)",
+                    "error",
+                ))
+        if bias_v > 0.0:
+            need_v = bias_v * ratio
+            if vrwm_v is None or float(vrwm_v) <= bias_v + 1e-9 or float(vrwm_v) < need_v - 1e-9:
+                ok = False
+                findings.append((
+                    "rf:bias_t_vrwm_margin",
+                    f"{port_name} ({matched_ref}): Bias-T ESD V_RWM={vrwm_v} V does not exceed V_DC_BIAS_MAX={bias_v:g} V (need > {need_v:g} V)",
+                    "error",
+                ))
+        checked[port_name] = {
+            "ok": ok, "net": port_net, "esd_ref": matched_ref,
+            "capacitance_pf": cap_pf, "vrwm_v": vrwm_v, "v_dc_bias_max_v": bias_v,
+        }
+    return {"ports": checked, "violations": len(findings)}, findings
 
 
 def _esl(parts: dict, ref: str) -> float:

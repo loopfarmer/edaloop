@@ -17,7 +17,10 @@ import math
 import os
 import re
 
-from scripts.kicad_pcb import kid, kids, sexp
+try:
+    from .scripts.kicad_pcb import kid, kids, sexp
+except ImportError:
+    from scripts.kicad_pcb import kid, kids, sexp
 from shapely import affinity
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 from shapely.ops import polygonize, unary_union
@@ -492,7 +495,10 @@ def board_footprint(fp, nets, uuid_of, path, sheetname, sheetfile, mpn, dnp):
     """The footprint's library text as KiCad writes it on a board: named library:name, at its pose, its pads on their
     nets and their angles and its texts' turned with it (KiCad keeps both on the board's axes), its own zones moved
     into the board's frame, and the fields pcbnew's build_board adds. Everything else is the library's, unchanged."""
-    from scripts.kicad_pcb import spans
+    try:
+        from .scripts.kicad_pcb import spans
+    except ImportError:
+        from scripts.kicad_pcb import spans
     text = fp.text
     root, _ = spans(text)
     rot = fp.rot
@@ -568,3 +574,301 @@ def pour_text(net, layer, x1, y1, x2, y2, clearance, uuid):
     return ('\t(zone (net %s) (layer %s) (uuid "%s") (hatch edge 0.5) (connect_pads yes (clearance %s)) (min_thickness 0.15) '
             '(fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5) (island_removal_mode 0)) (polygon (pts %s)))'
             % (_quote(net), _quote(layer), uuid, _mm(clearance * 1e6), pts))
+
+
+# ---------------------------------------------------------------- 3D model orientation, mount parity & VRML units
+
+MM_PER_VRML_UNIT = 2.54
+VRML_UNITS_PER_MM = 1.0 / MM_PER_VRML_UNIT
+_VRML_POINT_BLOCK = re.compile(r"point\s*\[([^\]]*)\]", re.DOTALL | re.IGNORECASE)
+_VRML_SCALE_RE = re.compile(
+    r"\bscale\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)",
+    re.IGNORECASE,
+)
+_FLOAT_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def vrml_mm_to_units(pt: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Convert a 3D millimetre coordinate into KiCad's native VRML unit system (1 unit = 2.54 mm)."""
+    return (
+        round(float(pt[0]) * VRML_UNITS_PER_MM, 6),
+        round(float(pt[1]) * VRML_UNITS_PER_MM, 6),
+        round(float(pt[2]) * VRML_UNITS_PER_MM, 6),
+    )
+
+
+def vrml_model_transform(
+    offset_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rotate_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    *,
+    native_vrml_units: bool = True,
+) -> dict[str, list[float]]:
+    """Build a KiCad `(model ...)` transform dict without outer `0.3937` double-scaling.
+
+    When VRML vertices are natively authored/converted in KiCad units (`1/2.54`), the outer
+    KiCad `(scale (xyz ...))` MUST stay `[1, 1, 1]`. Only set `native_vrml_units=False` for
+    raw millimetre VRML meshes that have not yet been scaled by `1/2.54`.
+    """
+    scale = [1.0, 1.0, 1.0] if native_vrml_units else [round(VRML_UNITS_PER_MM, 6)] * 3
+    return {
+        "offset": [round(float(v), 6) for v in offset_mm],
+        "rotate": [round(float(v), 6) for v in rotate_deg],
+        "scale": scale,
+    }
+
+
+def format_vrml_model_sexpr(
+    model_path: str,
+    offset_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rotate_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    *,
+    native_vrml_units: bool = True,
+) -> str:
+    """Format a KiCad `(model ...)` S-expression using native `1/2.54` VRML transform rules."""
+    xf = vrml_model_transform(offset_mm, rotate_deg, native_vrml_units=native_vrml_units)
+    ox, oy, oz = xf["offset"]
+    sx, sy, sz = xf["scale"]
+    rx, ry, rz = xf["rotate"]
+    return (
+        f'(model {_quote(model_path)} '
+        f'(offset (xyz {ox:g} {oy:g} {oz:g})) '
+        f'(scale (xyz {sx:g} {sy:g} {sz:g})) '
+        f'(rotate (xyz {rx:g} {ry:g} {rz:g})))'
+    )
+
+
+def _vrml_inner_scales(text: str) -> list[tuple[float, float, float]]:
+    out = []
+    for m in _VRML_SCALE_RE.finditer(text):
+        out.append((float(m.group(1)), float(m.group(2)), float(m.group(3))))
+    return out
+
+
+def wrl_bbox_mm(wrl_path) -> tuple[float, float, float] | None:
+    """Extract `(dx, dy, dz)` bounding dimensions in mm from an ASCII VRML 2.0 (`.wrl`) file.
+
+    Applies any uniform `Transform { scale sx sy sz }` declared inside the VRML file and converts
+    KiCad VRML units (`1 unit = 2.54 mm`) into millimetres.
+    """
+    from pathlib import Path
+
+    p = Path(wrl_path)
+    if not p.is_file():
+        return None
+    text = p.read_text(errors="replace")
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    for block in _VRML_POINT_BLOCK.findall(text):
+        nums = [float(v) for v in _FLOAT_RE.findall(block)]
+        for i in range(0, len(nums) - 2, 3):
+            xs.append(nums[i])
+            ys.append(nums[i + 1])
+            zs.append(nums[i + 2])
+    if not xs:
+        return None
+    sx = sy = sz = 1.0
+    scales = _vrml_inner_scales(text)
+    if scales:
+        # Combine unique uniform/top-level scales (e.g. a single 1/2.54 conversion wrapper).
+        sx, sy, sz = scales[0]
+    dx = (max(xs) - min(xs)) * abs(sx) * MM_PER_VRML_UNIT
+    dy = (max(ys) - min(ys)) * abs(sy) * MM_PER_VRML_UNIT
+    dz = (max(zs) - min(zs)) * abs(sz) * MM_PER_VRML_UNIT
+    return (round(dx, 4), round(dy, 4), round(dz, 4))
+
+
+def detect_vrml_double_scale(
+    wrl_path,
+    scale_xyz: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    pad_span_xy: tuple[float, float] | None = None,
+) -> bool:
+    """Detect outer `~0.3937` (`1/2.54`) double-scaling on a VRML model already in KiCad units."""
+    from pathlib import Path
+
+    p = Path(wrl_path)
+    if p.suffix.lower() not in (".wrl", ".vrml") or not p.is_file():
+        return False
+    outer = tuple(abs(float(v)) for v in scale_xyz)
+    if not all(0.35 <= s <= 0.45 for s in outer):
+        return False
+    text = p.read_text(errors="replace")
+    # Explicit inner ~0.3937 scale transform combined with outer ~0.3937 is always double-scaled.
+    for isx, isy, isz in _vrml_inner_scales(text):
+        if all(0.35 <= abs(s) <= 0.45 for s in (isx, isy, isz)):
+            return True
+    # Otherwise, compare unscaled VRML bbox against pad span when available.
+    if pad_span_xy is not None:
+        bb = wrl_bbox_mm(p)
+        if bb is not None:
+            pad_major = max(float(pad_span_xy[0]), float(pad_span_xy[1]))
+            mod_major = max(bb[0], bb[1])
+            if pad_major > 0.2 and 0.55 * pad_major <= mod_major <= 1.8 * pad_major:
+                if mod_major * max(outer[:2]) < 0.55 * pad_major:
+                    return True
+    return False
+
+
+def model_bbox_mm(model_path) -> tuple[float, float, float] | None:
+    """Return `(dx, dy, dz)` bounding dimensions in mm for a `.step`/`.stp` or `.wrl`/`.vrml` model."""
+    from pathlib import Path
+
+    p = Path(model_path)
+    if not p.is_file():
+        return None
+    ext = p.suffix.lower()
+    if ext in (".step", ".stp"):
+        from .mechanical import step_bbox_mm
+        return step_bbox_mm(p)
+    if ext in (".wrl", ".vrml"):
+        return wrl_bbox_mm(p)
+    return None
+
+
+def rotated_bbox_xy_mm(
+    bbox_mm: tuple[float, float, float],
+    rotate_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> tuple[float, float]:
+    """Projected footprint-local `(dx, dy)` in mm after applying `(scale)` and Euler `(rx, ry, rz)`."""
+    dx = abs(float(bbox_mm[0]) * float(scale[0]))
+    dy = abs(float(bbox_mm[1]) * float(scale[1]))
+    dz = abs(float(bbox_mm[2]) * float(scale[2]))
+    rx, ry, rz = (math.radians(float(a)) for a in rotate_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    xs, ys = [], []
+    for x0 in (-dx / 2.0, dx / 2.0):
+        for y0 in (-dy / 2.0, dy / 2.0):
+            for z0 in (-dz / 2.0, dz / 2.0):
+                # Rx -> Ry -> Rz
+                y1, z1 = y0 * cx - z0 * sx, y0 * sx + z0 * cx
+                x2 = x0 * cy + z1 * sy
+                x3, y3 = x2 * cz - y1 * sz, x2 * sz + y1 * cz
+                xs.append(x3)
+                ys.append(y3)
+    return (round(max(xs) - min(xs), 4), round(max(ys) - min(ys), 4))
+
+
+def pad_span_and_mount(fp_node: list) -> dict:
+    """Compute footprint-local pad span `(span_x, span_y)`, distinct pin count, and mount style."""
+    from .pcbfile import _child, _children, footprint_pose
+
+    _fx, _fy, frot = footprint_pose(fp_node)
+    xs: list[float] = []
+    ys: list[float] = []
+    pins: set[str] = set()
+    elec_types: set[str] = set()
+    for pad in _children(fp_node, "pad"):
+        if len(pad) < 4:
+            continue
+        pnum = str(pad[1])
+        ptype = str(pad[2])
+        if ptype == "np_thru_hole":
+            continue
+        layers_nd = _child(pad, "layers")
+        layers = [str(l) for l in (layers_nd[1:] if layers_nd else [])]
+        if layers and not any(l.endswith(".Cu") for l in layers):
+            continue
+        if pnum:
+            pins.add(pnum)
+        elec_types.add(ptype)
+        at = _child(pad, "at")
+        sz = _child(pad, "size")
+        if not (at and sz and len(at) >= 3 and len(sz) >= 3):
+            continue
+        px, py = float(at[1]), float(at[2])
+        prot = (float(at[3]) - frot) if len(at) > 3 else 0.0
+        w, h = float(sz[1]), float(sz[2])
+        c, s = abs(math.cos(math.radians(prot))), abs(math.sin(math.radians(prot)))
+        hx = (w * c + h * s) / 2.0
+        hy = (w * s + h * c) / 2.0
+        xs.extend((px - hx, px + hx))
+        ys.extend((py - hy, py + hy))
+    attrs = set()
+    for attr in _children(fp_node, "attr"):
+        attrs.update(str(tok) for tok in attr[1:] if isinstance(tok, str))
+    span_x = round(max(xs) - min(xs), 4) if xs else 0.0
+    span_y = round(max(ys) - min(ys), 4) if ys else 0.0
+    if elec_types == {"smd"}:
+        mount = "smd"
+    elif elec_types <= {"thru_hole", "connect"} and elec_types:
+        mount = "thru_hole"
+    elif "smd" in elec_types and "thru_hole" in elec_types:
+        mount = "mixed"
+    else:
+        mount = "unknown"
+    return {
+        "span_x": span_x,
+        "span_y": span_y,
+        "pin_count": len(pins),
+        "mount_types": elec_types,
+        "mount": mount,
+        "attrs": attrs,
+    }
+
+
+def _model_xyz(model_node: list | None, field: str, default: tuple[float, float, float]) -> tuple[float, float, float]:
+    if not model_node:
+        return default
+    from .pcbfile import _child
+    sub = _child(model_node, field)
+    xyz = _child(sub, "xyz") if sub else None
+    if xyz and len(xyz) >= 4:
+        return (float(xyz[1]), float(xyz[2]), float(xyz[3]))
+    return default
+
+
+def check_model_orientation_parity(
+    fp_node: list,
+    model_path,
+    model_node: list | None = None,
+    *,
+    min_aspect: float = 1.35,
+) -> dict | None:
+    """Compare projected 3D model XY aspect against pad-span aspect to catch 90-degree mismatches."""
+    bbox = model_bbox_mm(model_path)
+    if bbox is None:
+        return None
+    info = pad_span_and_mount(fp_node)
+    px, py = info["span_x"], info["span_y"]
+    if min(px, py) <= 1e-4:
+        return None
+    rot = _model_xyz(model_node, "rotate", (0.0, 0.0, 0.0))
+    scale = _model_xyz(model_node, "scale", (1.0, 1.0, 1.0))
+    mx, my = rotated_bbox_xy_mm(bbox, rot, scale)
+    if min(mx, my) <= 1e-4:
+        return None
+    pad_aspect = max(px, py) / min(px, py)
+    mod_aspect = max(mx, my) / min(mx, my)
+    if pad_aspect >= min_aspect and mod_aspect >= min_aspect and (px > py) != (mx > my):
+        return {
+            "pad_xy": (px, py),
+            "model_xy": (mx, my),
+            "pad_aspect": round(pad_aspect, 2),
+            "model_aspect": round(mod_aspect, 2),
+            "rotate_deg": rot,
+        }
+    return None
+
+
+def check_mount_style_parity(fp_node: list) -> str | None:
+    """Verify footprint mount-style declarations (`attr` / FPID) match actual electrical pad types."""
+    info = pad_span_and_mount(fp_node)
+    types = info["mount_types"]
+    if not types:
+        return None
+    attrs = info["attrs"]
+    fpid = str(fp_node[1]) if len(fp_node) > 1 else ""
+    has_smd = "smd" in types
+    has_tht = "thru_hole" in types
+    if "smd" in attrs and not has_smd and has_tht:
+        return f"attr=smd contradicts thru_hole-only pads ({fpid})"
+    if "through_hole" in attrs and not has_tht and has_smd:
+        return f"attr=through_hole contradicts smd-only pads ({fpid})"
+    if re.search(r"(?:^|[_:\-])THT(?:$|[_:\-])", fpid) and has_smd and not has_tht:
+        return f"FPID '{fpid}' declares THT but footprint has only SMD pads"
+    if re.search(r"(?:^|[_:\-])SMD(?:$|[_:\-])", fpid) and has_tht and not has_smd:
+        return f"FPID '{fpid}' declares SMD but footprint has only thru_hole pads"
+    return None

@@ -156,7 +156,7 @@ def add_part(sheet: Sheet, ref: str, part: dict, footprint: str, at: tuple, pins
         f'(property "Value" {_q(shown_value(ref, part))} (at {fx} {fy + 2.54} 0) (effects (font (size 1.27 1.27)) (justify left))) '
         f'(property "Footprint" {_q(footprint)} (at {at[0]} {at[1]} 0) {HIDE}) (property "Datasheet" {_q(part.get("datasheet", ""))} (at {at[0]} {at[1]} 0) {HIDE}) '
         + (f'(pin_map {" ".join(f"(pin {_q(sp)} (pad {_q(pd)}))" for sp, pd in sorted(part["pin_map"].items()))}) ' if isinstance(part.get("pin_map"), dict) and part["pin_map"] else "")
-        + f'(property "MPN" {_q(part.get("mpn", ""))} (at {fx} {fy + 5.08} 0) {(HIDE if not part.get("mpn") or ref[0] in "RCL" else LEFT)}) {numbers} '
+        + f'(property "MPN" {_q(part.get("mpn", ""))} (at {fx} {fy + 5.08} 0) {(HIDE if not part.get("mpn") else LEFT)}) {numbers} '
         f'(instances (project {_q(sheet.project)} (path {_q(sheet.path)} (reference {_q(ref)}) (unit 1)))))')
 
 
@@ -324,7 +324,7 @@ def draw(bench: dict, name: str, sheet: Sheet | None = None) -> Sheet:
         stops, reach = [], _snap(start + 7.62)
         for ref in hanging:
             stops.append(reach)
-            reach = _snap(reach + max(12.7, 3.81 + 1.0 * len(str(parts[ref].get("value", "")))))
+            reach = _snap(reach + max(12.7, 3.81 + 1.27 * max(len(str(parts[ref].get(k) or "")) for k in ("value", "mpn"))))
         points = [start, *stops]
         for a, b in zip(points, points[1:]):
             sheet.wire((a, y), (b, y))
@@ -344,7 +344,7 @@ def draw(bench: dict, name: str, sheet: Sheet | None = None) -> Sheet:
                 gnd(bottom)
             else:
                 sheet.label(pins[ref][far], bottom, 270)
-        rail_x = _snap(stops[-1] + 25.4)
+        rail_x = _snap(max(reach, stops[-1] + 25.4))
     width = max(width, rail_x + 20)
 
     # Everything else, such as regulators and headers, as a box with its nets named on its pins.
@@ -373,8 +373,9 @@ def draw(bench: dict, name: str, sheet: Sheet | None = None) -> Sheet:
                 sheet.label(net, point, 180 if dx < 0 else 0)
         placed.add(ref)
         tallest = max(tallest, height)
+        width = max(width, box_x + 38.1)
         box_x = _snap(box_x + 76.2)
-        if box_x > max(width, 500):
+        if box_x + 38.1 >= max(width, 400):
             box_x = _snap(38.1)
             y = _snap(y + tallest + 25.4)
             tallest = 0.0
@@ -572,3 +573,85 @@ def format_field_text_box(text: str, x: float, y: float, *, width_mm: float = 60
         f'(effects (font (size 1.27 1.27)) (justify left top)) '
         f'(uuid {_q(_uid(name, "textbox", f"{x:.2f}:{y:.2f}"))}))'
     )
+
+
+_SHEET_SIZES_MM = {
+    "A5": (210.0, 148.0),
+    "A4": (297.0, 210.0),
+    "A3": (420.0, 297.0),
+    "A2": (594.0, 420.0),
+    "A1": (841.0, 594.0),
+    "A0": (1189.0, 841.0),
+    "A": (279.4, 215.9),
+    "B": (431.8, 279.4),
+    "C": (558.8, 431.8),
+    "D": (863.6, 558.8),
+}
+
+
+def sheet_utilization(page_tree: list) -> dict | None:
+    """Measure occupied symbol/wire/sheet bounding box vs declared `(paper ...)` area on a `.kicad_sch` tree.
+
+    Returns `None` when the schematic declares no recognized `(paper ...)` or has no positioned elements.
+    """
+    from .pcbfile import _child
+
+    pnode = _child(page_tree, "paper")
+    if not pnode or len(pnode) < 2:
+        return None
+    kind = str(pnode[1])
+    portrait = "portrait" in [str(x).lower() for x in pnode[2:]]
+    if kind == "User" and len(pnode) >= 4:
+        pw, ph = float(pnode[2]), float(pnode[3])
+    elif kind in _SHEET_SIZES_MM:
+        pw, ph = _SHEET_SIZES_MM[kind]
+        if portrait:
+            pw, ph = ph, pw
+    else:
+        return None
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for node in page_tree[1:]:
+        if not (isinstance(node, list) and node):
+            continue
+        tag = node[0]
+        if tag in ("symbol", "label", "global_label", "hierarchical_label", "text", "text_box", "junction", "no_connect"):
+            at = _child(node, "at")
+            if at and len(at) >= 3:
+                xs.append(float(at[1]))
+                ys.append(float(at[2]))
+        elif tag == "sheet":
+            at = _child(node, "at")
+            sz = _child(node, "size")
+            if at and len(at) >= 3:
+                x0, y0 = float(at[1]), float(at[2])
+                xs.append(x0)
+                ys.append(y0)
+                if sz and len(sz) >= 3:
+                    xs.append(x0 + float(sz[1]))
+                    ys.append(y0 + float(sz[2]))
+        elif tag in ("wire", "bus"):
+            pts = _child(node, "pts")
+            for xy in (pts[1:] if pts else ()):
+                if isinstance(xy, list) and len(xy) >= 3 and xy[0] == "xy":
+                    xs.append(float(xy[1]))
+                    ys.append(float(xy[2]))
+    if not xs:
+        return None
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+    # Include a minimal 10 mm footprint padding around point anchors so single-row sheets measure fairly.
+    occ_w = max(xmax - xmin, 0.0) + 10.0
+    occ_h = max(ymax - ymin, 0.0) + 10.0
+    usable_w = max(pw - 20.0, 1.0)
+    usable_h = max(ph - 20.0, 1.0)
+    ratio = min(1.0, (occ_w * occ_h) / (usable_w * usable_h))
+    out_of_bounds = xmin < 0.0 - 1e-3 or ymin < 0.0 - 1e-3 or xmax > pw + 1e-3 or ymax > ph + 1e-3
+    return {
+        "paper": kind,
+        "paper_mm": [round(pw, 2), round(ph, 2)],
+        "bbox_mm": [round(xmin, 2), round(ymin, 2), round(xmax, 2), round(ymax, 2)],
+        "utilization": round(ratio, 4),
+        "out_of_bounds": out_of_bounds,
+    }

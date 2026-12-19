@@ -49,10 +49,22 @@ class CourtyardOverrideRule:
 
 
 @dataclass
+class DiffPairGapRule:
+    name: str
+    netclass: str
+    min_mm: float | None = None
+    opt_mm: float | None = None
+    max_mm: float | None = None
+    layer: str | None = None
+    severity: str = "error"
+
+
+@dataclass
 class CustomRuleSet:
     version: int = 1
     class_clearances: list[ClassClearanceRule] = field(default_factory=list)
     courtyard_overrides: list[CourtyardOverrideRule] = field(default_factory=list)
+    diff_pair_gaps: list[DiffPairGapRule] = field(default_factory=list)
     edge_clearance_mm: float | None = None
     hole_clearance_mm: float | None = None
     via_policy: str | None = None
@@ -129,12 +141,27 @@ def parse_dru(source: str | Path) -> CustomRuleSet:
         for c in constraints:
             ctype = str(c[1])
             min_mm: float | None = None
+            opt_mm: float | None = None
+            max_mm: float | None = None
             for sub in c[2:]:
-                if isinstance(sub, list) and len(sub) >= 2 and sub[0] == "min":
+                if isinstance(sub, list) and len(sub) >= 2 and sub[0] in ("min", "opt", "max"):
                     try:
-                        min_mm = _parse_mm(str(sub[1]))
+                        val = _parse_mm(str(sub[1]))
                     except ValueError:
-                        min_mm = None
+                        val = None
+                    if sub[0] == "min":
+                        min_mm = val
+                    elif sub[0] == "opt":
+                        opt_mm = val
+                    elif sub[0] == "max":
+                        max_mm = val
+            if ctype in ("diff_pair_gap", "diff_pair_uncoupled"):
+                singles = _SINGLE_NETCLASS.findall(cond)
+                nc = singles[0] if singles else "*"
+                ruleset.diff_pair_gaps.append(
+                    DiffPairGapRule(name, nc, min_mm=min_mm, opt_mm=opt_mm, max_mm=max_mm, layer=layer, severity=sev)
+                )
+                continue
             if ctype == "edge_clearance" and min_mm is not None and not _SINGLE_NETCLASS.search(cond):
                 ruleset.edge_clearance_mm = max(ruleset.edge_clearance_mm or 0.0, min_mm)
             elif ctype == "hole_clearance" and min_mm is not None and not _SINGLE_NETCLASS.search(cond):
@@ -206,6 +233,23 @@ def generate_dru(
                 f'  (severity {cr.severity}))',
                 "",
             ]
+        for dp in rules.diff_pair_gaps:
+            parts = []
+            if dp.min_mm is not None:
+                parts.append(f"(min {dp.min_mm:.4f}mm)")
+            if dp.opt_mm is not None:
+                parts.append(f"(opt {dp.opt_mm:.4f}mm)")
+            if dp.max_mm is not None:
+                parts.append(f"(max {dp.max_mm:.4f}mm)")
+            if parts:
+                lines += [
+                    f'(rule "{dp.name}"',
+                    f'  (constraint diff_pair_gap {" ".join(parts)})',
+                    *(["  (condition \"A.NetClass == '" + dp.netclass + "'\")"] if dp.netclass and dp.netclass != "*" else []),
+                    *(["  (layer \"" + dp.layer + "\")"] if dp.layer else []),
+                    f'  (severity {dp.severity}))',
+                    "",
+                ]
         if rules.edge_clearance_mm is not None:
             lines += [
                 '(rule "Board_edge_clearance"',
@@ -321,6 +365,27 @@ def generate_dru(
             "  (severity error))",
             "",
         ]
+    for idx, dp in enumerate(cfg.get("diff_pair_gaps") or []):
+        rname = str(dp.get("name") or f"DiffPair_gap_{idx}")
+        nc = str(dp.get("netclass") or "*")
+        lyr = dp.get("layer")
+        sev = str(dp.get("severity") or "error")
+        parts = []
+        if dp.get("min_mm") is not None:
+            parts.append(f"(min {float(dp['min_mm']):.4f}mm)")
+        if dp.get("opt_mm") is not None:
+            parts.append(f"(opt {float(dp['opt_mm']):.4f}mm)")
+        if dp.get("max_mm") is not None:
+            parts.append(f"(max {float(dp['max_mm']):.4f}mm)")
+        if parts:
+            lines += [
+                f'(rule "{rname}"',
+                f'  (constraint diff_pair_gap {" ".join(parts)})',
+                *(["  (condition \"A.NetClass == '" + nc + "'\")"] if nc != "*" else []),
+                *(["  (layer \"" + str(lyr) + "\")"] if lyr else []),
+                f'  (severity {sev}))',
+                "",
+            ]
     via_policy = str(cfg.get("via_policy") or "")
     if via_policy in ("option1_hybrid", "no_vippo"):
         dam_mm = float(cfg.get("via_weld_hole_gap_mm", 0.18))
@@ -350,3 +415,47 @@ def clearance_between(ruleset: CustomRuleSet | None, class_a: str | None, class_
         ):
             best = max(best, float(rule.clearance_mm))
     return best
+
+
+def validate_diff_pair_gap_rules(ruleset: CustomRuleSet | None, *, require_max: bool = True) -> list[tuple[str, str, str]]:
+    """Validate `.kicad_dru` `(constraint diff_pair_gap ... (max ...))` bounds.
+
+    Returns a list of `(code, message, severity)` tuples for missing `(max ...)` bounds or
+    inconsistent `min <= opt <= max` intervals.
+    """
+    issues: list[tuple[str, str, str]] = []
+    if ruleset is None:
+        return issues
+    for rule in ruleset.diff_pair_gaps:
+        if require_max and rule.max_mm is None:
+            issues.append((
+                "dru_diff_pair_gap",
+                f".kicad_dru rule '{rule.name}' ({rule.netclass}) defines diff_pair_gap without a (max ...) upper bound",
+                "error",
+            ))
+        if rule.max_mm is not None and rule.max_mm <= 0:
+            issues.append((
+                "dru_diff_pair_gap",
+                f".kicad_dru rule '{rule.name}' has non-positive diff_pair_gap max={rule.max_mm} mm",
+                "error",
+            ))
+        if rule.min_mm is not None and rule.max_mm is not None and rule.min_mm > rule.max_mm + 1e-6:
+            issues.append((
+                "dru_diff_pair_gap",
+                f".kicad_dru rule '{rule.name}' has diff_pair_gap min={rule.min_mm} mm > max={rule.max_mm} mm",
+                "error",
+            ))
+        if rule.opt_mm is not None:
+            if rule.min_mm is not None and rule.opt_mm < rule.min_mm - 1e-6:
+                issues.append((
+                    "dru_diff_pair_gap",
+                    f".kicad_dru rule '{rule.name}' has diff_pair_gap opt={rule.opt_mm} mm < min={rule.min_mm} mm",
+                    "error",
+                ))
+            if rule.max_mm is not None and rule.opt_mm > rule.max_mm + 1e-6:
+                issues.append((
+                    "dru_diff_pair_gap",
+                    f".kicad_dru rule '{rule.name}' has diff_pair_gap opt={rule.opt_mm} mm > max={rule.max_mm} mm",
+                    "error",
+                ))
+    return issues

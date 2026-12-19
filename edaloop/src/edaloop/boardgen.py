@@ -311,7 +311,7 @@ def project_yaml(bench: dict, name: str, chains: str) -> dict:
     reference = "In1.Cu" if len(bench["stackup"]["copper_um"]) > 2 else "B.Cu"
     pack = Path(toolchain.paths()["rule_pack"]).expanduser()
     has_rules = (pack / "manufacture/summit_standard.yaml").exists()
-    gate = ["project_files", "erc", "drc", *(["rules"] if has_rules else []), "rf_path", "rf_preserved", "rf_reference", "rf_layout",
+    gate = ["project_files", "schematic_readability", "erc", "drc", *(["rules"] if has_rules else []), "rf_path", "rf_preserved", "rf_reference", "rf_layout",
             "impedance", "power", "thermal_field", "em_hops", "cascade", "spice", "em_crosscheck", "requirements"]
     low, high = bench["band_mhz"]
     cascade = {"freq_mhz": [], "stages": []}
@@ -336,6 +336,8 @@ def project_yaml(bench: dict, name: str, chains: str) -> dict:
         for p in (bench.get("parts") or {}).values()
     ))
     return {"name": name, "board": f"{name}.kicad_pcb", "schematic": f"{name}.kicad_sch",
+            "schematic_readability": {"parts": {ref: {k: part[k] for k in ("value", "mpn") if part.get(k)}
+                                                 for ref, part in bench["parts"].items() if not part.get("dnp")}},
             "rf": {"chains": chains, "max_over_pct": 5,
                    "impedance": {"target": 50, "tol": 10, "max_freq_ghz": high / 1000 * 1.05, "min_section_rl_db": 20,
                                  "eps_eff": cfg.get("eps_eff", 3.25)}},

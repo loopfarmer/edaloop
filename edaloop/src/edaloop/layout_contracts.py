@@ -354,3 +354,95 @@ def audit(board, rules):
     yield from _protection(board, pads, groups, rules.get("port_protection", {}))
     yield from _rf_corridors(board, pads, rules.get("rf_corridors", {}))
     yield from _inductor_pairs(pads, rules.get("unshielded_inductors", []))
+
+
+def audit_route_geometry(board, cfg: dict | None = None) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Audit routed tracks for octilinear angles, sawtooth bursts, `0.025 mm` grid alignment, and axial pad exits.
+
+    Returns `(metrics, findings)` with finding IDs `route:non_octilinear_angle`, `route:sawtooth_burst`,
+    `route:off_grid`, and `route:angled_pad_exit`.
+    """
+    c = dict(cfg or {})
+    grid_mm = float(c.get("grid_mm", 0.025))
+    origin_mm = list(c.get("origin_mm", [0.0, 0.0]))
+    short_mm = float(c.get("short_mm", 0.635))
+    angle_tol = float(c.get("angle_tolerance_deg", 1.0))
+    ground_nets = set(c.get("ground_nets") or ("GND",))
+    tuned_nets = list(c.get("tuned_nets") or ())
+    sev = str(c.get("severity", "error"))
+
+    pads: dict[str, dict] = {}
+    by_ref: dict[str, list[dict]] = defaultdict(list)
+    for pad in board.all_pads():
+        pads[pad["name"]] = pad
+        by_ref[pad["name"].rsplit(".", 1)[0]].append(pad)
+
+    groups: dict[tuple[str, str], list] = defaultdict(list)
+    routed_nets: set[str] = set()
+    for track in board.tracks:
+        if track.kind == "segment" and track.net:
+            groups[track.net, track.layer].append(track)
+            routed_nets.add(track.net)
+
+    nets = list(c["nets"]) if c.get("nets") is not None else sorted(routed_nets - ground_nets)
+    explicit_exits = dict(c.get("pad_exits") or {})
+
+    spec = {
+        "grid_mm": grid_mm,
+        "origin_mm": origin_mm,
+        "short_mm": short_mm,
+        "angle_tolerance_deg": angle_tol,
+        "nets": nets,
+        "tuned_nets": tuned_nets,
+        "pad_exits": explicit_exits,
+    }
+    findings: list[tuple[str, str, str]] = []
+    counts = defaultdict(int)
+    for code, msg in _routes(groups, pads, spec):
+        counts[code] += 1
+        findings.append((f"route:{code}", msg, sev))
+
+    if bool(c.get("auto_pad_exits", False)):
+        min_aspect = float(c.get("pad_exit_min_aspect", 1.25))
+        net_set = set(nets)
+        for _ref, ref_pads in sorted(by_ref.items()):
+            if len(ref_pads) < 2:
+                continue
+            cx = sum(p["x"] for p in ref_pads) / len(ref_pads)
+            cy = sum(p["y"] for p in ref_pads) / len(ref_pads)
+            for pad in ref_pads:
+                name = pad["name"]
+                if name in explicit_exits or pad["net"] not in net_set:
+                    continue
+                hw, hh = float(pad["hw"]), float(pad["hh"])
+                if max(hw, hh) / max(min(hw, hh), 1e-6) < min_aspect:
+                    continue
+                vx, vy = pad["x"] - cx, pad["y"] - cy
+                ux, uy = (1 if vx >= 0 else -1, 0) if hw >= hh else (0, 1 if vy >= 0 else -1)
+                origin = (pad["x"], pad["y"])
+                for (net, layer), tracks in groups.items():
+                    if net != pad["net"] or layer not in pad["layers"]:
+                        continue
+                    for t in tracks:
+                        if origin not in (t.start, t.end):
+                            continue
+                        end = t.end if origin == t.start else t.start
+                        dx, dy = end[0] - origin[0], end[1] - origin[1]
+                        reach = abs(ux) * hw + abs(uy) * hh + t.width / 2.0
+                        if abs(dx * uy - dy * ux) > 1e-6 or dx * ux + dy * uy < reach - 1e-6:
+                            counts["angled_pad_exit"] += 1
+                            findings.append((
+                                "route:angled_pad_exit",
+                                f"{name} on {layer} exits off-axis or short of {reach:.3f} mm toward {(ux, uy)}",
+                                sev,
+                            ))
+    metrics = {
+        "nets_checked": len(nets),
+        "grid_mm": grid_mm,
+        "short_mm": short_mm,
+        "non_octilinear_angle": counts["non_octilinear_angle"],
+        "sawtooth_burst": counts["sawtooth_burst"],
+        "off_grid": counts["off_grid"],
+        "angled_pad_exit": counts["angled_pad_exit"],
+    }
+    return metrics, findings

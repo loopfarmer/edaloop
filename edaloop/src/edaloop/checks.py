@@ -89,12 +89,16 @@ class Outcome:
 ABSENT = "absent"
 
 
-def _files(p: Project, *paths) -> dict[str, str]:
+def _files(p: Project, *paths, _seen=None) -> dict[str, str]:
     out = {}
+    seen = set() if _seen is None else _seen
     for path in paths:
         if not path:
             continue
         path = Path(path)
+        if path.resolve() in seen:
+            continue
+        seen.add(path.resolve())
         key = str(path.relative_to(p.root))
         if not path.exists():
             out[key] = ABSENT
@@ -102,8 +106,8 @@ def _files(p: Project, *paths) -> dict[str, str]:
         out[key] = sha_file(path)
         # A change on a channel's page is a change to the schematic, though the root's bytes stay the same.
         if str(path).endswith(".kicad_sch"):
-            for child in re.findall(r'\(property "Sheetfile" "([^"]+)"', path.read_text(errors="replace")):
-                out.update(_files(p, path.parent / child))
+            for child in re.findall(r'(?i)\(property\s+"Sheet\s*file"\s+"([^"]+)"', path.read_text(errors="replace")):
+                out.update(_files(p, path.parent / child, _seen=seen))
     return out
 
 
@@ -178,6 +182,119 @@ def capture(p: Project) -> Outcome:
 
 
 # ---------------------------------------------------------------- verify
+
+@check("schematic_readability", "verify", version=2)
+def schematic_readability(p: Project) -> Outcome:
+    """Check populated symbols against declared identities, flag coincident field anchors, and audit sheet utilization."""
+    from . import schematic as sch_mod
+    from .pcbfile import _child, _children, _val, parse_sexpr
+
+    inputs = _files(p, p.cfg_path, p.board, p.schematic)
+    cfg = p.section("schematic_readability")
+    expected = cfg.get("parts", {})
+    min_util = cfg.get("min_utilization")
+    findings, seen = [], set()
+    count = 0
+    value_ok = 0
+    mpn_checked = 0
+    mpn_ok = 0
+    sheet_utils: dict[str, dict] = {}
+
+    def properties(node):
+        return {field[1]: field for field in _children(node, "property")}
+
+    board = {}
+    for fp in _children(parse_sexpr(p.board.read_text()), "footprint"):
+        props = properties(fp)
+        if "Reference" in props:
+            board[props["Reference"][2]] = {key: field[2] for key, field in props.items()}
+    for name, digest in inputs.items():
+        if not name.endswith(".kicad_sch") or digest == ABSENT:
+            continue
+        page = parse_sexpr((p.root / name).read_text())
+        util = sch_mod.sheet_utilization(page)
+        if util is not None:
+            sheet_utils[name] = util
+            if util["out_of_bounds"]:
+                findings.append(Finding(
+                    f"sheet:out_of_bounds:{name}",
+                    f"{name}: schematic elements extend outside declared {util['paper']} sheet bounds {util['paper_mm']}",
+                    "warning",
+                ))
+            if min_util is not None and util["utilization"] < float(min_util) - 1e-6:
+                findings.append(Finding(
+                    f"sheet:utilization_low:{name}",
+                    f"{name}: sheet utilization {util['utilization']:.1%} on {util['paper']} is below {float(min_util):.0%}",
+                    "warning",
+                ))
+            elif min_util is None and util["paper"] in ("A2", "A1", "A0") and util["utilization"] < 0.05:
+                findings.append(Finding(
+                    f"sheet:utilization_low:{name}",
+                    f"{name}: oversized {util['paper']} sheet has only {util['utilization']:.1%} utilization; use a smaller sheet",
+                    "warning",
+                ))
+        anchors = {}
+
+        def anchor(node, label, anchors=anchors, name=name):
+            at = _child(node, "at")
+            if at:
+                point = tuple(float(v) for v in at[1:3])
+                if point in anchors:
+                    findings.append(Finding(f"sheet:collision:{name}:{label}",
+                                            f"{name}: {label} shares {point} with {anchors[point]}", "warning"))
+                anchors[point] = label
+
+        for kind in ("label", "global_label", "hierarchical_label"):
+            for label in _children(page, kind):
+                anchor(label, label[1])
+        for symbol in _children(page, "symbol"):
+            fields = properties(symbol)
+            ref = fields.get("Reference", ["", "", ""])[2]
+            if not ref or ref.startswith("#") or _val(symbol, "in_bom") == "no" or _val(symbol, "dnp") == "yes":
+                continue
+            seen.add(ref)
+            count += 1
+            for key in ("Reference", "Value", "MPN", "Footprint"):
+                field = fields.get(key, [])
+                value = field[2].strip() if field else ""
+                want = expected.get(ref, {}).get(key.lower())
+                pcb = board.get(ref, {}).get(key)
+                if key == "Footprint" and not want:
+                    continue
+                if key == "MPN" and not (want or pcb or value or re.match(r"^(U|J|Q|D|FL|Y|X|K|T)\d", ref)):
+                    continue
+                tag = f"sheet:{ref}:{key}"
+                bad_val = value.upper() in ("", "?", "-", "TBD", "TBC", "UNKNOWN", "N/A") or "${" in value or (key != "Reference" and value == ref)
+                if bad_val:
+                    findings.append(Finding(tag + ":missing", f"{ref} needs a resolved {key}"))
+                if any(v and str(v).strip() != value for v in (want, pcb)):
+                    findings.append(Finding(tag + ":mismatch", f"{ref} {key} {value!r} disagrees with design or board"))
+                hidden_field = False
+                if field and key != "Footprint":
+                    effects = _child(field, "effects") or []
+                    if "hide" in effects or _val(effects, "hide") == "yes" or _val(field, "hide") == "yes":
+                        hidden_field = True
+                        findings.append(Finding(tag + ":hidden", f"{ref} {key} is hidden"))
+                    else:
+                        anchor(field, f"{ref}.{key}")
+                if key == "Value" and not bad_val and not hidden_field:
+                    value_ok += 1
+                if key == "MPN":
+                    mpn_checked += 1
+                    if not bad_val and not hidden_field:
+                        mpn_ok += 1
+    for ref in sorted(set(expected) - seen):
+        findings.append(Finding(f"sheet:absent:{ref}", f"{ref} missing from populated symbols"))
+    if not count or any(k.endswith(".kicad_sch") and v == ABSENT for k, v in inputs.items()):
+        findings.append(Finding("sheet:incomplete", "Missing schematic sheet or no populated symbols"))
+    metrics = {
+        "symbols": count,
+        "value_coverage": round(value_ok / count, 4) if count else 0.0,
+        "mpn_coverage": round(mpn_ok / mpn_checked, 4) if mpn_checked else 1.0,
+        "sheets": sheet_utils,
+    }
+    return Outcome(inputs, metrics, findings)
+
 
 @check("project_files", "verify")
 def project_files(p: Project) -> Outcome:
@@ -692,7 +809,7 @@ def impedance(p: Project) -> Outcome:
 SHORT_NECK_MM = 5.0
 
 
-@check("power", "verify", version=5)
+@check("power", "verify", version=6)
 def power_rails(p: Project) -> Outcome:
     """Each rail's drop, via ampacity, and heating on its real copper, from stated or derived load currents with headroom margin."""
     from . import pdn_loads
@@ -784,6 +901,14 @@ def power_rails(p: Project) -> Outcome:
                 f"power:{net}:via_ampacity",
                 f"{net}: worst via barrel carries {r.worst_via_a:.2f} A nominal ({r.worst_via_a * margin:.2f} A at {margin:g}x margin), "
                 f"exceeding {limit} C single-via ampacity; add parallel stitching vias",
+                "error",
+            ))
+        bn_a = float(rail.get("single_via_bottleneck_a", cfg.get("single_via_bottleneck_a", 2.0)))
+        min_vias = int(rail.get("min_vias", 2))
+        if r.vias > 0 and (r.total_a >= bn_a or "min_vias" in rail) and r.vias < min_vias:
+            findings.append(Finding(
+                f"power:{net}:single_via_bottleneck",
+                f"{net}: high-current rail ({r.total_a:.2f} A) transitions layers through only {r.vias} via(s) (need >= {min_vias})",
                 "error",
             ))
         max_drop = rail.get("max_drop_mv")
@@ -1214,7 +1339,63 @@ def _rot_pad_edge_dist(pad: dict, vx: float, vy: float) -> float:
     return math.hypot(max(abs(u) - pad["w"] / 2.0, 0.0), max(abs(v) - pad["h"] / 2.0, 0.0))
 
 
-@check("rules", "verify", version=4, tools=("kicad_cli", "ocp"))
+def audit_high_current_via_bottlenecks(
+    board: Board,
+    nets_cfg: dict[str, dict | float] | list[dict],
+    *,
+    min_current_a: float = 2.0,
+    min_vias: int = 2,
+    max_a_per_via: float = 1.5,
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Audit high-current nets transitioning layers for single-via or under-paralleled via bottlenecks."""
+    by_net_vias: dict[str, list] = {}
+    by_net_layers: dict[str, set[str]] = {}
+    for t in board.tracks:
+        if not t.net:
+            continue
+        if t.kind == "via":
+            by_net_vias.setdefault(t.net, []).append(t)
+        elif t.layer:
+            by_net_layers.setdefault(t.net, set()).add(t.layer)
+    for z in board.zones():
+        if not z["is_keepout"] and z["net"]:
+            by_net_layers.setdefault(z["net"], set()).update(z["layers"])
+
+    entries: list[tuple[str, dict]] = []
+    if isinstance(nets_cfg, dict):
+        for net, spec in nets_cfg.items():
+            entries.append((str(net), spec if isinstance(spec, dict) else {"current_a": float(spec)}))
+    else:
+        for row in nets_cfg or ():
+            if isinstance(row, dict) and row.get("net"):
+                entries.append((str(row["net"]), row))
+
+    findings: list[tuple[str, str, str]] = []
+    summary: dict[str, dict] = {}
+    for net, spec in entries:
+        amps = float(spec.get("current_a", spec.get("amps", 0.0)) or 0.0)
+        req_vias = max(int(spec.get("min_vias", min_vias)), math.ceil(amps / float(spec.get("max_a_per_via", max_a_per_via))) if amps > 0 else 0)
+        vcount = len(by_net_vias.get(net, ()))
+        layers_used = sorted(by_net_layers.get(net, set()))
+        needs_check = vcount > 0 or len(layers_used) > 1 or bool(spec.get("require_vias", False))
+        summary[net] = {"current_a": amps, "vias": vcount, "required_vias": req_vias, "layers": layers_used}
+        if needs_check and (amps >= float(spec.get("min_current_a", min_current_a)) or "min_vias" in spec) and vcount < req_vias:
+            findings.append((
+                "rules:single_via_bottleneck",
+                f"{net}: {amps:g} A rail has {vcount} via(s), below required {req_vias} parallel vias",
+                "error",
+            ))
+    return summary, findings
+
+
+def _rule_digest(p):
+    pack, std = _rule_profile(p)
+    files = [pack / "manufacture" / (name + "_rules.yaml") for name in
+             ("pcb_layout", "drc", "drawing_sheet", "footprint_library", "model_3d")]
+    return _digest([std, p.section("rules"), [sha_file(f) if f.is_file() else ABSENT for f in files]])
+
+
+@check("rules", "verify", version=6, tools=("kicad_cli", "ocp"))
 def rules(p: Project) -> Outcome:
     """Fabricator limits, layout/silkscreen/3D/sheet hygiene, and RF routing rules from the rule pack, applied to the board."""
     from . import boardgen
@@ -1278,25 +1459,24 @@ def rules(p: Project) -> Outcome:
 
     rf_layout_cfg = p.section("rf_layout")
     via_policy = str(rules_cfg.get("via_policy") or rf_layout_cfg.get("via_policy") or ("type_vii_vippo" if vippo_mode else "option1_hybrid"))
-    small_minor_max = float(rf_layout_cfg.get("small_pad_minor_max_mm", 1.25))
-    small_area_max = float(rf_layout_cfg.get("small_pad_area_max_mm2", 0.65))
+    ep_min_area = float(rules_cfg.get("ep_min_area_mm2", rf_layout_cfg.get("ep_min_area_mm2", 1.0)))
     dam_err_mm = float(rf_layout_cfg.get("via_mask_dam_error_mm", 0.10))
     dam_warn_mm = float(rf_layout_cfg.get("via_mask_dam_warn_mm", 0.15))
 
-    # 2. Option-1 Via-Welding & Non-VIPPO Via-in-Pad Policy (exact rotated pad + drill-wall intrusion check)
+    # 2. Option-1 Via-Welding & Non-VIPPO Via-in-Pad Policy (< 1.0 mm^2 non-EP SMD vs >= 1.0 mm^2 thermal EP)
     via_in_pad_hits: list[str] = []
     via_mask_dam_hits: list[str] = []
     via_mask_dam_errs: list[str] = []
     exposed_paddle_via_count = 0
     if has_layout_pack and vias:
+        from . import rf_rules as _rf_rules
         smd_rot_pads, paste_area_by_ref = _smd_pads_with_rot(board)
         paddle_paste_over: list[str] = []
         for pad in smd_rot_pads:
             area = pad["w"] * pad["h"]
-            minor = min(pad["w"], pad["h"])
-            is_small_smd = minor < small_minor_max and area < small_area_max
             is_gnd = pad["net"] == "GND"
-            is_exposed_paddle = is_gnd and not is_small_smd
+            is_exposed_paddle = _rf_rules.is_exposed_thermal_paddle(pad, min_area_mm2=ep_min_area)
+            is_small_smd = not is_exposed_paddle
             side_ch = "F" if "F.Cu" in pad["layers"] else "B"
             paddle_drills = 0
             for v in vias:
@@ -1362,6 +1542,19 @@ def rules(p: Project) -> Outcome:
                 "IPC-4761 Type III/IV bottom-tented paddle vias trap reflow gas and cause solder-balling/voiding; use open vias w/ 40-60% stencil or Type VII VIPPO",
                 "error",
             ))
+        if not vippo_mode and exposed_paddle_via_count > 0 and (
+            rules_cfg.get("check_paddle_paste_drill") or rules_cfg.get("require_paddle_back_tenting")
+        ):
+            _ep_m, ep_findings = _rf_rules.audit_exposed_paddle_paste_and_tenting(
+                board,
+                min_area_mm2=ep_min_area,
+                paste_min_ratio=float(rf_layout_cfg.get("paddle_paste_min_ratio", 0.40)),
+                paste_max_ratio=float(rf_layout_cfg.get("paddle_paste_max_ratio", 0.60)),
+                min_paste_drill_mm=float(rf_layout_cfg.get("paddle_paste_drill_clearance_mm", 0.10)),
+                require_back_tenting=bool(rules_cfg.get("require_paddle_back_tenting", False)),
+            )
+            for fid, msg, sev in ep_findings:
+                findings.append(Finding(fid, msg, sev))
 
     # 3. RF right-angle bends
     if p.section("rf").get("chains"):
@@ -1442,6 +1635,7 @@ def rules(p: Project) -> Outcome:
                 findings.append(Finding("rules:relaxed_project_rule",
                                         f"{p.project_file.name} sets min_silk_clearance={sc_rule} mm below 0.127 mm (5 mil)"))
 
+    model_inputs = {}
     # 6. Footprints, FPID library hygiene, 3D model path resolution, and silkscreen text checks
     fp_tbl_path = p.board.parent / "fp-lib-table"
     has_fp_table = fp_tbl_path.is_file()
@@ -1453,11 +1647,19 @@ def rules(p: Project) -> Outcome:
     unresolved_libs: list[str] = []
     missing_3d: list[str] = []
     dangling_3d: list[str] = []
+    model_orient_mismatches: list[str] = []
+    vrml_double_scales: list[str] = []
+    mount_parity_issues: list[str] = []
     hidden_refs: list[str] = []
     small_silk: list[str] = []
     thin_silk: list[str] = []
     visible_values: list[str] = []
     non90_silk: list[str] = []
+
+    from . import fpmodel as _fpmodel
+    check_model_orient = bool(rules_cfg.get("check_model_orientation", True))
+    model_aspect_min = float(rules_cfg.get("model_aspect_min", 1.35))
+    all_model_dirs = model_dirs or _kicad_3d_dirs()
 
     for node in board.tree:
         if not (isinstance(node, list) and node and node[0] == "footprint"):
@@ -1465,6 +1667,7 @@ def rules(p: Project) -> Outcome:
         fpid = str(node[1]) if len(node) > 1 else ""
         ref = "?"
         models: list[str] = []
+        model_nodes: list[tuple[str, list]] = []
         for ch in node[2:]:
             if not (isinstance(ch, list) and ch):
                 continue
@@ -1495,6 +1698,11 @@ def rules(p: Project) -> Outcome:
                             thin_silk.append(f"{ref}({float(th[1]):.3f}mm)")
             elif ch[0] == "model" and len(ch) >= 2:
                 models.append(str(ch[1]))
+                model_nodes.append((str(ch[1]), ch))
+
+        mount_err = _fpmodel.check_mount_style_parity(node)
+        if mount_err:
+            mount_parity_issues.append(f"{ref}: {mount_err}")
 
         if has_fp_pack:
             if ":" not in fpid:
@@ -1515,8 +1723,28 @@ def rules(p: Project) -> Outcome:
                     missing_3d.append(f"{ref}({fpid})")
                 else:
                     for mp_raw in models:
-                        if _resolve_model_path(mp_raw, p.board.parent, model_dirs) is None:
+                        model = _resolve_model_path(mp_raw, p.board.parent, model_dirs)
+                        if model is None:
                             dangling_3d.append(f"{ref}->{mp_raw}")
+                        elif str(model.resolve()) not in model_inputs:
+                            model_inputs[str(model.resolve())] = sha_file(model)
+
+        if check_model_orient and model_nodes:
+            pad_info = _fpmodel.pad_span_and_mount(node)
+            for mp_raw, mnode in model_nodes:
+                model = _resolve_model_path(mp_raw, p.board.parent, all_model_dirs)
+                if model is None:
+                    continue
+                if str(model.resolve()) not in model_inputs:
+                    model_inputs[str(model.resolve())] = sha_file(model)
+                orient = _fpmodel.check_model_orientation_parity(node, model, mnode, min_aspect=model_aspect_min)
+                if orient is not None:
+                    model_orient_mismatches.append(
+                        f"{ref}(pads={orient['pad_xy'][0]}x{orient['pad_xy'][1]}mm vs 3D={orient['model_xy'][0]}x{orient['model_xy'][1]}mm)"
+                    )
+                mscale = _fpmodel._model_xyz(mnode, "scale", (1.0, 1.0, 1.0))
+                if _fpmodel.detect_vrml_double_scale(model, mscale, (pad_info["span_x"], pad_info["span_y"])):
+                    vrml_double_scales.append(f"{ref}({model.name} scale={mscale})")
 
     if has_layout_pack:
         for node in board.tree:
@@ -1547,6 +1775,15 @@ def rules(p: Project) -> Outcome:
     if dangling_3d:
         findings.append(Finding("rules:dangling_3d_model",
                                 f"{len(dangling_3d)} footprint 3D model path(s) do not exist on disk: {', '.join(dangling_3d[:6])}"))
+    if model_orient_mismatches:
+        findings.append(Finding("rules:model_orientation_mismatch",
+                                f"{len(model_orient_mismatches)} footprint 3D model(s) rotated 90 deg relative to pad span: {', '.join(model_orient_mismatches[:6])}"))
+    if vrml_double_scales:
+        findings.append(Finding("rules:vrml_double_scale",
+                                f"{len(vrml_double_scales)} VRML model(s) apply outer ~0.3937 scale on already-scaled KiCad VRML units: {', '.join(vrml_double_scales[:6])}"))
+    if mount_parity_issues:
+        findings.append(Finding("rules:mount_style_parity",
+                                f"{len(mount_parity_issues)} footprint(s) fail mount-style parity: {'; '.join(mount_parity_issues[:6])}"))
     if small_silk:
         findings.append(Finding("rules:silk_text_height",
                                 f"{len(small_silk)} silkscreen label(s) below 0.8128 mm (32 mil): {', '.join(small_silk[:8])}"))
@@ -1586,9 +1823,18 @@ def rules(p: Project) -> Outcome:
         "profile": std["manufacturer"]["name"],
         "hdi_profile": hdi_mode,
     }
-    from . import assembly, layout_contracts
+    from . import assembly, dru, layout_contracts, rf_rules
 
-    model_inputs = {}
+    dru_path = p.board.with_suffix(".kicad_dru")
+    if dru_path.is_file() or rules_cfg.get("require_dru_diff_pair_max_gap"):
+        if dru_path.is_file():
+            rs = dru.parse_dru(dru_path)
+            for code, msg, sev in dru.validate_diff_pair_gap_rules(rs, require_max=True):
+                findings.append(Finding(f"rules:{code}", msg, sev))
+            if rules_cfg.get("require_dru_diff_pair_max_gap") and not any(r.max_mm is not None and r.max_mm > 0 for r in rs.diff_pair_gaps):
+                findings.append(Finding("rules:dru_diff_pair_gap", "companion .kicad_dru declares no diff_pair_gap (max ...) constraint"))
+        else:
+            findings.append(Finding("rules:dru_diff_pair_gap", "companion .kicad_dru with diff_pair_gap (max ...) constraint is missing"))
 
     def resolve_model(raw):
         path = _resolve_model_path(raw, p.board.parent, _kicad_3d_dirs())
@@ -1598,6 +1844,14 @@ def rules(p: Project) -> Outcome:
 
     for code, message in assembly.audit(board, rules_cfg, edge_box, resolve_model, sha_file):
         findings.append(Finding(f"rules:{code}", message))
+    if rules_cfg.get("check_edge_connector_facing"):
+        for code, message in assembly.check_perimeter_connector_facing(
+            board, edge_box,
+            edge_reach_mm=float(rules_cfg.get("edge_connector_reach_mm", 4.0)),
+            connectors_cfg=rules_cfg.get("connectors"),
+        ):
+            if not any(f.id == f"rules:{code}" and f.message == message for f in findings):
+                findings.append(Finding(f"rules:{code}", message))
     if "solid_clearance" in rules_cfg:
         from . import solid_clearance
 
@@ -1608,7 +1862,36 @@ def rules(p: Project) -> Outcome:
             findings.append(Finding("rules:solid_unverified", str(exc)))
     for code, message in layout_contracts.audit(board, rules_cfg):
         findings.append(Finding(f"rules:{code}", message))
-    return Outcome({**model_inputs, **_files(p, p.board, p.project_file, fp_tbl_path), **_chain_files(p),
+    if rules_cfg.get("hs_connectors"):
+        board_pads = [
+            {"ref": pd["name"].rsplit(".", 1)[0], "pad": pd["name"].rsplit(".", 1)[1] if "." in pd["name"] else "",
+             "net": pd["net"], "x": pd["x"], "y": pd["y"], "w": 2 * pd["hw"], "h": 2 * pd["hh"], "rot": 0.0, "drill": 0.0}
+            for pd in board.all_pads()
+        ]
+        _hc_m, hc_f = rf_rules.audit_hs_connector_gnd_vias(
+            board.tracks, board_pads, connector_refs=rules_cfg["hs_connectors"],
+            max_mm=float(rules_cfg.get("hs_connector_gnd_via_max_mm", 0.60)),
+        )
+        for fid, msg, sev in hc_f:
+            findings.append(Finding(fid.replace("rf_layout:", "rules:"), msg, sev))
+    if rules_cfg.get("high_current_vias"):
+        _bn_m, bn_f = audit_high_current_via_bottlenecks(board, rules_cfg["high_current_vias"])
+        for fid, msg, sev in bn_f:
+            findings.append(Finding(fid, msg, sev))
+    if rules_cfg.get("port_esd"):
+        board_pads = [
+            {"ref": pd["name"].rsplit(".", 1)[0], "pad": pd["name"].rsplit(".", 1)[1] if "." in pd["name"] else "",
+             "net": pd["net"], "x": pd["x"], "y": pd["y"], "w": 2 * pd["hw"], "h": 2 * pd["hh"], "rot": 0.0}
+            for pd in board.all_pads()
+        ]
+        _esd_m, esd_f = rf_rules.audit_port_esd_protection(
+            board_pads, {}, rules_cfg["port_esd"],
+            max_pf=float(rules_cfg.get("port_esd_max_pf", 0.5)),
+            vrwm_margin_ratio=float(rules_cfg.get("bias_t_vrwm_margin_ratio", 1.0)),
+        )
+        for fid, msg, sev in esd_f:
+            findings.append(Finding(fid, msg, sev))
+    return Outcome({**model_inputs, **_files(p, p.board, p.project_file, fp_tbl_path, dru_path), **_chain_files(p),
                     "rule_profile": _config(p, "rule_profile"),
                     "rf_config": _config(p, "rf_config"), "hdi_config": _config(p, "hdi_config")},
                    metrics, findings, {"rule pack": str(pack.name)})
@@ -2025,18 +2308,19 @@ def spice_benches(p: Project) -> Outcome:
                    metrics, findings, {}, artifacts)
 
 
-@check("hdi", "verify", needs_board=True, version=4)
+@check("hdi", "verify", needs_board=True, version=5)
 def hdi_audit(p: Project) -> Outcome:
-    """Audit HDI microvia/buried-via rules, differential-pair length/skew, and zone priority collisions."""
+    """Audit HDI microvia/buried-via rules, differential-pair length/skew/co-layer/via-budget, DRU max gap, and zone priority collisions."""
     from . import hdi
     board = Board(p.board)
     cfg = dict(p.section("hdi"))
     pairs_file = p.root / str(cfg["pairs_file"]) if cfg.get("pairs_file") else None
     if pairs_file is not None:
         cfg["pairs_file"] = str(pairs_file)
-    metrics, raw = hdi.audit(board, cfg)
+    dru_path = p.board.with_suffix(".kicad_dru")
+    metrics, raw = hdi.audit(board, cfg, dru_source=dru_path if dru_path.is_file() else None)
     findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
-    return Outcome({**_files(p, p.board, pairs_file), "hdi_config": _config(p, "hdi_config")}, metrics, findings)
+    return Outcome({**_files(p, p.board, pairs_file, dru_path), "hdi_config": _config(p, "hdi_config")}, metrics, findings)
 
 
 @check("hsi_integrity", "verify", needs_board=True, version=3)
@@ -2201,9 +2485,9 @@ def part_lifecycle_check(p: Project) -> Outcome:
     return Outcome(inputs, metrics, findings)
 
 
-@check("copper_hygiene", "verify", needs_board=True, version=1)
+@check("copper_hygiene", "verify", needs_board=True, version=2)
 def copper_hygiene_check(p: Project) -> Outcome:
-    """Find same-net copper slivers (acute track wedges) with their position, which KiCad's DRC may report without one."""
+    """Audit copper slivers, multi-spoke power fanouts, parallel redundant traces, and F.Cu-only switch-node copper hygiene."""
     from . import copper_hygiene
     drc_path = p.work / "drc.json"
     drc_report = None
@@ -2215,6 +2499,15 @@ def copper_hygiene_check(p: Project) -> Outcome:
     metrics, raw = copper_hygiene.audit(Board(p.board), p.section("copper_hygiene"), drc_report=drc_report)
     findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
     return Outcome({**_files(p, p.board, drc_path), "copper_hygiene_config": _config(p, "copper_hygiene_config")}, metrics, findings)
+
+
+@check("route_geometry", "verify", needs_board=True, version=1)
+def route_geometry_check(p: Project) -> Outcome:
+    """Audit routed tracks for octilinear angles, sawtooth bursts, 0.025 mm grid alignment, and axial pad exits."""
+    from . import layout_contracts
+    metrics, raw = layout_contracts.audit_route_geometry(Board(p.board), p.section("route_geometry"))
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    return Outcome({**_files(p, p.board), "route_geometry_config": _config(p, "route_geometry_config")}, metrics, findings)
 
 
 @check("net_hygiene", "verify", needs_board=True, version=1)
@@ -2399,7 +2692,7 @@ CONFIG_DIGESTS = {
     "em_hops_table": _hop_table_digest,
     "stackup": lambda p: Board(p.board).stackup_digest(),
     "stages": lambda p: _digest(p.section("cascade")),
-    "rule_profile": lambda p: _digest([_rule_profile(p)[1], p.section("rules")]),
+    "rule_profile": _rule_digest,
     "spice_config": _spice_digest,
     "hdi_config": lambda p: _digest(p.section("hdi")),
     "hsi_integrity_config": lambda p: _digest([p.section("hdi"), p.section("route")]),
@@ -2408,6 +2701,7 @@ CONFIG_DIGESTS = {
     "part_lifecycle_config": lambda p: _digest(p.section("part_lifecycle")),
     "symbolic_config": lambda p: _digest(p.section("symbolic")),
     "copper_hygiene_config": lambda p: _digest(p.section("copper_hygiene")),
+    "route_geometry_config": lambda p: _digest(p.section("route_geometry")),
     "net_hygiene_config": lambda p: _digest(p.section("net_hygiene")),
     "retention_config": lambda p: _digest(p.section("mechanical").get("modules")),
     "isolation_config": lambda p: _digest(p.section("isolation")),
@@ -2594,17 +2888,56 @@ def review_pack(p: Project) -> dict:
             "blockers": [b["check"] for b in blockers], "export_failures": failed}
 
 
+def _release_inputs(p, rows):
+    latest = p.ledger.latest()
+    evidence = {r["check"]: asdict(latest[r["check"]]) for r in rows if r["check"] in latest}
+    artifacts = [p.root / a for ev in evidence.values() for a in ev["artifacts"]]
+    if any(not a.is_file() for a in artifacts):
+        raise ValueError("Missing gate evidence artifact")
+    reviews = [p.root / path for path in p.section("release_evidence").values()]
+    files = _files(p, p.cfg_path, p.board, p.project_file, p.board.with_suffix(".kicad_dru"),
+                   p.schematic, rf_baseline_path(p), *artifacts, *reviews)
+    if any(key.endswith(".kicad_sch") and value == ABSENT for key, value in files.items()):
+        raise ValueError("Missing schematic sheet")
+    return {"files": files, "stackup": Board(p.board).stackup_digest(), "kicad_cli": tool_identity("kicad_cli"),
+            "evidence": evidence, "waivers": [w.__dict__ for w in p.waivers()]}
+
+
+def _blocked(reason):
+    return {"released": False, "blockers": [{"check": "export", "state": "error", "summary": reason}]}
+
+
 def release(p: Project) -> dict:
-    """Export fabrication files, only if every gated check holds on these exact bytes."""
+    """Keep the last complete package until a new export passes all checks."""
+    from tempfile import TemporaryDirectory
+
     rows = gate_state(p)
     blockers = [r for r in rows if r["state"] not in ("pass", "warn")]
     if blockers:
         return {"released": False, "blockers": blockers}
-    # The gate held on these bytes. Exports read the board again, so check that it is still them afterwards.
-    board_sha = sha_file(p.board)
+    try:
+        with TemporaryDirectory(dir=p.root) as tmp:
+            return _stage_release(p, rows, Path(tmp))
+    except (OSError, ValueError) as exc:
+        return _blocked(str(exc))
+
+
+def _stage_release(p, rows, stage):
+    inputs = _release_inputs(p, rows)
+    board_sha = inputs["files"][str(p.board.relative_to(p.root))]
+    scope = p.cfg.get("release_scope", "unspecified")
+    required = p.section("release_evidence")
+    if scope not in ("production", "quotation", "unspecified"):
+        return _blocked("Unknown release scope")
+    if scope == "production" and not {"review", "mechanical", "electrical"} <= required.keys():
+        return _blocked("Production requires review, mechanical and electrical evidence")
+    for role, path in required.items():
+        proof = json.loads((p.root / path).read_text())
+        if (not isinstance(proof, dict) or proof.get("board_sha256") != board_sha
+                or proof.get("role") != role or proof.get("status") != "pass" or not proof.get("reviewer")):
+            return _blocked(f"Missing or stale {role} approval")
+    out = stage / "release"
     cli = toolchain.paths()["kicad_cli"]
-    out = p.root / "release"
-    shutil.rmtree(out, ignore_errors=True)
     (out / "gerbers").mkdir(parents=True)
     steps = [
         [cli, "pcb", "export", "gerbers", "-o", f"{out}/gerbers/", p.board],
@@ -2614,31 +2947,85 @@ def release(p: Project) -> dict:
     if p.schematic:
         steps.append([cli, "sch", "export", "bom", "-o", out / "bom.csv", p.schematic])
         steps.append([cli, "sch", "export", "pdf", "-o", out / "schematic.pdf", p.schematic])
+    missing = []
     for cmd in steps:
+        before = set(out.rglob("*"))
         try:
             r = toolchain.run(cmd, timeout=600)
         except (OSError, subprocess.SubprocessError) as e:
             # An exporter that can't start is an error, and it mustn't leave a half-written release folder behind.
-            shutil.rmtree(out, ignore_errors=True)
             return {"released": False, "blockers": [{"check": "export", "state": "error", "summary": f"{type(e).__name__}: {e}"[:300]}]}
         if r.returncode != 0:
-            shutil.rmtree(out, ignore_errors=True)
             return {"released": False, "blockers": [{"check": "export", "state": "error", "summary": r.stderr.strip()[-300:]}]}
-    if sha_file(p.board) != board_sha or any(r["state"] not in ("pass", "warn") for r in gate_state(p)):
-        shutil.rmtree(out, ignore_errors=True)
+        created = [f for f in set(out.rglob("*")) - before if f.is_file() and f.stat().st_size]
+        target = Path(cmd[cmd.index("-o") + 1])
+        if target.is_dir():
+            pattern = r"\.(?:drl|xln)" if cmd[3] == "drill" else r"\.g(?:br|[tb][a-z]|[0-9]+|m[0-9]+)"
+            valid = any(f.parent == target and re.fullmatch(pattern, f.suffix.lower()) for f in created)
+        else:
+            valid = target in created
+        if not valid:
+            missing.append(cmd[3])
+    if _release_inputs(p, rows) != inputs or any(r["state"] not in ("pass", "warn") for r in gate_state(p)):
         return {"released": False, "blockers": [{"check": "export", "state": "stale",
                                                  "summary": "the board or the evidence changed while the files were exported, so they may not match. Run release again"}]}
-    latest = p.ledger.latest()
+    if missing:
+        return _blocked("Missing or empty export: " + ", ".join(missing))
+    if len(inputs["evidence"]) != len(rows):
+        return _blocked("Missing gate evidence")
     baseline = rf_baseline_path(p)
-    manifest = {"name": p.name, "board_sha256": board_sha,
+    manifest = {**inputs, "name": p.name, "board_sha256": board_sha,
                 "rf_baseline_sha256": sha_file(baseline) if baseline.exists() else None,
-                "evidence": {r["check"]: asdict(latest[r["check"]]) for r in rows},
-                "waivers": [w.__dict__ for w in p.waivers()]}
-    (out / "MANIFEST.json").write_text(json.dumps(manifest, indent=1))
-    archive = p.root / f"{p.name}_release.zip"
+                "scope": p.cfg.get("release_scope", "unspecified"), "gate": rows,
+                "ungated": sorted(set(REGISTRY) - set(inputs["evidence"])),
+                "outputs": {str(f.relative_to(out)): sha_file(f) for f in out.rglob("*") if f.is_file()}}
+    (out / "MANIFEST.json").write_text(json.dumps(manifest, indent=1, default=str))
+    archive = stage / f"{p.name}_release.zip"
+    if archive.parent != stage:
+        return _blocked("Invalid archive name")
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(out.rglob("*")):
             if f.is_file():
                 z.write(f, f.relative_to(out))
-    return {"released": True, "archive": str(archive.relative_to(p.root)), "board_sha256": manifest["board_sha256"],
+    if _release_inputs(p, rows) != inputs or gate_state(p) != rows:
+        return _blocked("Release inputs changed during packaging")
+    previous = stage / "previous"
+    target = p.root / "release"
+    if target.exists():
+        target.rename(previous)
+    try:
+        out.rename(target)
+        archive.replace(p.root / archive.name)
+    except OSError:
+        if target.exists():
+            target.rename(out)
+        if previous.exists():
+            previous.rename(target)
+        raise
+    return {"released": True, "archive": archive.name, "board_sha256": board_sha,
             "warnings": [r["check"] for r in rows if r["state"] == "warn"]}
+
+def verify_release(p: Project) -> dict:
+    """Compare both published copies to each other, the live project and the current gate."""
+    out = p.root / "release"
+    try:
+        rows = gate_state(p)
+        if any(row["state"] not in ("pass", "warn") for row in rows):
+            return {"valid": False, "reason": "Gate is no longer satisfied"}
+        data = json.loads((out / "MANIFEST.json").read_text())
+        inputs = _release_inputs(p, rows)
+        if (data["gate"] != rows or data["board_sha256"] != sha_file(p.board)
+                or data["scope"] != p.cfg.get("release_scope", "unspecified")
+                or any(_digest(data[key]) != _digest(value) for key, value in inputs.items())):
+            return {"valid": False, "reason": "Release inputs changed"}
+        files = {str(f.relative_to(out)): sha_file(f) for f in out.rglob("*") if f.is_file()}
+        with zipfile.ZipFile(p.root / f"{p.name}_release.zip") as z:
+            if (len(z.namelist()) != len(files) or set(z.namelist()) != set(files)
+                    or any(sha_bytes(z.read(k)) != v for k, v in files.items())):
+                return {"valid": False, "reason": "Archive differs from release directory"}
+        del files["MANIFEST.json"]
+        if not files or files != data["outputs"]:
+            return {"valid": False, "reason": "Export hashes changed"}
+        return {"valid": True, "scope": data["scope"], "outputs": len(files)}
+    except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as exc:
+        return {"valid": False, "reason": str(exc)}

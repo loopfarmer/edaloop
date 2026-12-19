@@ -7,6 +7,7 @@ from .project import Project
 
 # Who may change the design to clear a failure. Checks measure; these act.
 REMEDY = {
+    "schematic_readability": "Resolve and show part values and MPNs, then separate overlapping fields.",
     "project_files": "Copy the .kicad_pro and library tables next to the board.",
     "capture": "Fix the .ato source (atopile skills), then rerun capture.",
     "erc": "Edit the schematic with the KiCad MCP or the ato source.",
@@ -30,7 +31,8 @@ REMEDY = {
     "hdi": "Fix microvia layer spans/stack depth or aspect ratio in layout/stackup, tune differential-pair skew (hdi.tune_pair_skew), or assign distinct zone priorities on overlapping copper pours. A bus line over its ps budget: tune the line (or the clock) the finding names. A declared pair not on the board: update the declaration or restore the nets.",
     "hsi_integrity": "Move interfering non-ground tracks or keepouts off the reference plane under HSI/clock traces, add companion GND return vias within 1.2 mm of transition vias, and increase 3W/5W spacing from parallel aggressors.",
     "pin_contracts": "Fix schematic/netlist pin wiring against the component datasheet (NC pins left open, regulator EN/MODE/FB roles, supervisor SENSE/MR thresholds, balun ports, RF chain endpoints). Neighbourhood findings name the passive to add or change: a per-pin decoupling cap, an output cap to reach the datasheet minimum, a bias/pull-up/strap resistor value, or an enable/UVLO divider whose trip point, abs max or rail margin is off. Give rail tolerances under pin_contracts: rails.",
-    "copper_hygiene": "Run `edaloop fix-slivers <board>` to replace doubled-back tracks with perpendicular stubs, or move the named track so the two legs meet at 25 degrees or more.",
+    "copper_hygiene": "Run `edaloop fix-slivers <board>` to replace doubled-back tracks with perpendicular stubs, replace multi-spoke or parallel redundant power traces with solid copper fills, and keep switch-node copper on F.Cu.",
+    "route_geometry": "Smooth sawtooth trace bursts with octilinear 45-degree segments, snap interior vertices onto the 0.025 mm grid, and exit SMD pads axially before chamfering.",
     "net_hygiene": "Connect the named pin to what it should drive or sense, or remove the net so the pin is unconnected (KiCad names it unconnected-...). Where the message says the datasheet lets the pin float, remove the net. Builders can call net_hygiene.lint_netmap on their net map before writing any file.",
     "retention": "Place a mounting-hole footprint at each standoff position the finding gives (from the module maker's drawing), with the drill and net it names, and move any part out of its keepout. No positions given: copy them from the drawing into mechanical.modules.",
     "isolation": "Move the named copper out of the barrier's gap on that layer (re-route, or pull back the pour), or move the named part out of the moat corridor. Only parts that cross the barrier by design (magnetics, a Bob Smith capacitor) belong in allowed_refs, and adding one is a person's decision.",

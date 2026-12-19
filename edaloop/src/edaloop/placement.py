@@ -59,6 +59,7 @@ DEFAULTS = {
         "power_ir_mm_a": 1.0,
         "thermal_crowding": 2.0,
         "decoupling_mm": 1.5,
+        "inductor_t_coupling": 4.0,
     },
 }
 
@@ -502,7 +503,11 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
     moats = cfg.get("moats") or []
     weld_gap = cfg.get("via_weld_hole_gap_mm")
     weld_w = float(weights.get("ground_weld_blocked", 0.0) or 0.0)
-    if not (hsi_pairs or power_rails or part_watts or proximity or moats or (weld_gap is not None and weld_w > 0.0)):
+    if not (
+        hsi_pairs or power_rails or part_watts or proximity or moats
+        or (weld_gap is not None and weld_w > 0.0)
+        or cfg.get("unshielded_inductors") or cfg.get("check_inductor_t_coupling")
+    ):
         return {}, [], 0.0
 
     findings: list[tuple] = []
@@ -657,6 +662,20 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
                     "warning",
                 ))
 
+    inductor_t_coupling = 0
+    if cfg.get("unshielded_inductors") or cfg.get("check_inductor_t_coupling"):
+        ind_refs = cfg.get("unshielded_inductors") if isinstance(cfg.get("unshielded_inductors"), (list, tuple, set)) else None
+        reach_mm = float(cfg.get("inductor_reach_mm", 3.0))
+        axis_off = float(cfg.get("inductor_axis_offset_mm", 0.25))
+        tol_deg = float(cfg.get("inductor_angle_tol_deg", 5.0))
+        for a, b, dist, off in inductor_t_coupling_pairs(by_ref, inductor_refs=ind_refs, reach_mm=reach_mm, axis_offset_mm=axis_off, tolerance_deg=tol_deg):
+            inductor_t_coupling += 1
+            findings.append((
+                f"placement:inductor_t_coupling:{a}:{b}",
+                f"{a} and {b} are orthogonal unshielded inductors ({dist:.2f} mm apart, axis offset {off:.2f} mm); rotate or separate to avoid T-coupling",
+                "warning",
+            ))
+
     extra_cost = (
         float(weights.get("proximity_mm", 2.0)) * proximity_excess
         + float(weights.get("moat_crossing", 25.0)) * moat_crossings
@@ -666,6 +685,7 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
         + float(weights.get("thermal_crowding", 2.0)) * thermal_crowding
         + float(weights.get("decoupling_mm", 1.5)) * decoupling_excess
         + weld_w * ground_weld_blocked
+        + float(weights.get("inductor_t_coupling", 4.0)) * inductor_t_coupling
     )
     extra_metrics = {
         "hsi_length_mm": round(hsi_len_total, 2),
@@ -676,8 +696,51 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
         "proximity_excess_mm": round(proximity_excess, 2),
         "moat_crossings": moat_crossings,
         "ground_weld_blocked": ground_weld_blocked,
+        "inductor_t_coupling": inductor_t_coupling,
     }
     return extra_metrics, findings, extra_cost
+
+
+def inductor_t_coupling_pairs(
+    by_ref: dict,
+    *,
+    inductor_refs: list[str] | set[str] | None = None,
+    reach_mm: float = 3.0,
+    axis_offset_mm: float = 0.25,
+    tolerance_deg: float = 5.0,
+) -> list[tuple[str, str, float, float]]:
+    """Return `(ref_a, ref_b, distance_mm, axis_offset_mm)` for orthogonal unshielded inductor pairs in T-coupling."""
+    explicit = set(inductor_refs) if inductor_refs is not None else None
+    axes: list[tuple[str, tuple[float, float], tuple[float, float], float, bool]] = []
+    for ref, own in sorted(by_ref.items()):
+        if explicit is not None:
+            if ref not in explicit:
+                continue
+        elif not re.match(r"^L\d", ref, re.I):
+            continue
+        if len(own) != 2:
+            continue
+        a, b = own[0], own[1]
+        if math.hypot(b.x - a.x, b.y - a.y) < 1e-5:
+            continue
+        ang = math.degrees(math.atan2(b.y - a.y, b.x - a.x))
+        axes.append((ref, (a.x, a.y), (b.x, b.y), ang, bool(a.on("F.Cu"))))
+
+    hits: list[tuple[str, str, float, float]] = []
+    for i, (ra, a0, a1, ta, fa) in enumerate(axes):
+        for rb, b0, b1, tb, fb in axes[i + 1:]:
+            if fa != fb or abs(math.remainder(ta - tb - 90.0, 180.0)) > tolerance_deg + 1e-6:
+                continue
+            for (s0, s1), (t0, t1) in (((a0, a1), (b0, b1)), ((b0, b1), (a0, a1))):
+                cx, cy = (t0[0] + t1[0]) / 2.0, (t0[1] + t1[1]) / 2.0
+                dx, dy = s1[0] - s0[0], s1[1] - s0[1]
+                slen = math.hypot(dx, dy)
+                off = abs(dx * (cy - s0[1]) - dy * (cx - s0[0])) / slen
+                dist = float(_seg_distance(cx, cy, s0[0], s0[1], s1[0], s1[1]))
+                if off <= axis_offset_mm + 1e-6 and dist <= reach_mm + 1e-6:
+                    hits.append((ra, rb, round(dist, 3), round(off, 3)))
+                    break
+    return hits
 
 
 def _assemble_critique(

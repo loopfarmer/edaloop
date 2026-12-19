@@ -166,3 +166,69 @@ def audit(board, rules, outline, resolve, digest):
                     continue
                 if box(*rect).intersection(box(*bounds)).area > 1e-9:
                     yield "body_overlap", f"{ref} assembly envelope overlaps {other}"
+
+
+def check_perimeter_connector_facing(
+    board,
+    outline: tuple[float, float, float, float] | None,
+    *,
+    edge_reach_mm: float = 4.0,
+    connectors_cfg: dict | None = None,
+):
+    """Audit perimeter/edge connectors so mating apertures face outward toward the nearest board edge.
+
+    Explicit `connectors_cfg` entries delegate to `mating_errors`; any unconfigured perimeter
+    connector (reference `J*` / `P*` or coax/RJ45/QSFP/USB/edge-launch FPID sitting within
+    `edge_reach_mm` of an outline edge) with an asymmetric courtyard/body offset vs pad field is
+    also checked so an inverted `180°` edge connector is caught automatically.
+    """
+    import re
+
+    if outline is None:
+        return
+    cfg = dict(connectors_cfg or {})
+    footprints = {}
+    for fp in _children(board.tree, "footprint"):
+        ref = _reference(fp)
+        if ref:
+            footprints[ref] = fp
+    bodies = _bodies(board, footprints, {})
+    if cfg:
+        yield from mating_errors(cfg, bodies, outline)
+
+    edge_conn_re = re.compile(r"SMA|SMB|SMP|BNC|MMCX|MCX|Coaxial|RJ45|QSFP|SFP|USB|HDMI|EdgeLaunch|Bulkhead", re.I)
+    left, top, right, bottom = outline
+    pads_by_ref: dict[str, list[dict]] = {}
+    for pad in board.all_pads():
+        pads_by_ref.setdefault(pad["name"].rsplit(".", 1)[0], []).append(pad)
+
+    for ref, fp in sorted(footprints.items()):
+        if ref in cfg or ref not in bodies:
+            continue
+        fpid = str(fp[1]) if len(fp) > 1 else ""
+        if not (re.match(r"^(?:J|P)\d+", ref, re.I) or edge_conn_re.search(fpid)):
+            continue
+        _side, (x0, y0, x1, y1), _rot = bodies[ref]
+        bx, by = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        dists = [
+            (min(abs(x0 - left), abs(bx - left)), (-1.0, 0.0)),
+            (min(abs(right - x1), abs(right - bx)), (1.0, 0.0)),
+            (min(abs(y0 - top), abs(by - top)), (0.0, -1.0)),
+            (min(abs(bottom - y1), abs(bottom - by)), (0.0, 1.0)),
+        ]
+        nearest, outward = min(dists, key=lambda item: item[0])
+        if nearest > edge_reach_mm:
+            continue
+        ref_pads = pads_by_ref.get(ref) or []
+        if not ref_pads:
+            continue
+        px = sum(p["x"] for p in ref_pads) / len(ref_pads)
+        py = sum(p["y"] for p in ref_pads) / len(ref_pads)
+        # On an edge-launch / overhanging connector, the body extends from the pad field toward the mating aperture.
+        vx, vy = bx - px, by - py
+        norm = math.hypot(vx, vy)
+        if norm < 0.5:
+            continue
+        dot = (vx / norm) * outward[0] + (vy / norm) * outward[1]
+        if dot < -0.5:
+            yield "connector_facing", f"{ref} ({fpid}) mating body offset faces inward away from nearest board edge at ({bx:g}, {by:g})"

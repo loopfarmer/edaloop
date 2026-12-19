@@ -407,9 +407,186 @@ def audit(board, cfg: dict | None = None, drc_report: dict | None = None) -> tup
     counts = {k: sum(1 for r in rows if r["kind"] == k) for k in ("sliver", "candidate", "unfilled", "wedge")}
     positions = [{"net": r["net"], "layer": r["layer"], "at": list(r["at"]), "angle_deg": r["angle_deg"],
                   "open_mm": r["open_mm"], "kind": r["kind"]} for r in rows]
+
+    # Extended copper hygiene checks: multi-spoke power fanouts, parallel redundant traces, and inner switch-node copper.
+    power_nets = list(c.get("power_nets") or ())
+    switch_nets = list(c.get("switch_nets") or ())
+    if c.get("auto_detect_switch_nets"):
+        import re as _re
+        sw_re = _re.compile(r"(?:^|[/_-])SW(?:$|[\d_/-])", _re.I)
+        all_nets = {t.net for t in board.tracks if t.net} | {z["net"] for z in zone_fills(board) if z["net"]}
+        switch_nets = sorted(set(switch_nets) | {n for n in all_nets if sw_re.search(n)})
+
+    multi_spokes: list[dict] = []
+    parallel_loops: list[dict] = []
+    inner_switch: list[dict] = []
+    if power_nets:
+        multi_spokes = find_multi_spoke_fanouts(
+            board, power_nets,
+            junction_radius_mm=float(c.get("multi_spoke_radius_mm", 0.5)),
+            thermal_relief_mm=c.get("thermal_relief_mm") or (),
+        )
+        for ms in multi_spokes:
+            findings.append((
+                "copper:multi_spoke_fanout",
+                f"{ms['net']} on {ms['layer']} has an uncovered {ms['legs']}-spoke junction at {ms['at']}; replace spoked traces with a copper pour",
+                str(c.get("power_hygiene_severity", "error")),
+            ))
+        parallel_loops = find_parallel_redundant_traces(
+            board, power_nets, max_gap_mm=float(c.get("parallel_gap_mm", 1.0)),
+        )
+        for pl in parallel_loops:
+            findings.append((
+                "copper:parallel_redundant_trace",
+                f"{pl['net']} on {pl['layer']} has parallel redundant traces separated by {pl['gap_mm']:.3f} mm at {pl['a']} and {pl['b']}; merge into solid fill",
+                str(c.get("power_hygiene_severity", "error")),
+            ))
+    if switch_nets:
+        allowed_sw = tuple(c.get("switch_allowed_layers") or ("F.Cu",))
+        inner_switch = find_inner_switch_nodes(board, switch_nets, allowed_layers=allowed_sw)
+        for sw in inner_switch:
+            findings.append((
+                "copper:inner_switch_node",
+                f"switch-node net {sw['net']} has {sw['kind']} copper on disallowed layer {sw['layer']} (allowed: {', '.join(allowed_sw)})",
+                str(c.get("switch_node_severity", "error")),
+            ))
+
     return {"slivers": counts["sliver"], "candidates": counts["candidate"], "unfilled": counts["unfilled"],
             "wedges": counts["wedge"], "kicad_sliver_layers": kicad_layers, "max_angle_deg": c["max_angle_deg"],
-            "sliver_angle_deg": c["sliver_angle_deg"], "positions": positions[:200]}, findings
+            "sliver_angle_deg": c["sliver_angle_deg"], "positions": positions[:200],
+            "multi_spoke_fanouts": len(multi_spokes),
+            "parallel_redundant_traces": len(parallel_loops),
+            "inner_switch_nodes": len(inner_switch)}, findings
+
+
+def find_multi_spoke_fanouts(
+    board,
+    power_nets: list[str] | set[str],
+    *,
+    junction_radius_mm: float = 0.5,
+    thermal_relief_mm: list | tuple = (),
+) -> list[dict]:
+    """Find `>= 3`-spoke junctions on `power_nets` lacking covering filled copper zones."""
+    from shapely import STRtree
+    from shapely.geometry import LineString, Point, Polygon
+    from shapely.ops import unary_union
+
+    targets = set(power_nets)
+    if not targets:
+        return []
+    groups: dict[tuple[str, str], list] = defaultdict(list)
+    for t in board.tracks:
+        if t.kind == "segment" and t.net in targets:
+            groups[(t.net, t.layer)].append(t)
+    fills: dict[tuple[str, str], list[Polygon]] = defaultdict(list)
+    for z in zone_fills(board):
+        if z["net"] in targets:
+            for lyr, pts in z["fills"]:
+                if len(pts) >= 3:
+                    fills[(z["net"], lyr)].append(Polygon(pts).buffer(0))
+    relief = {tuple(round(float(v), 4) for v in pt) for pt in thermal_relief_mm}
+    hits: list[dict] = []
+    for (net, layer), tracks in sorted(groups.items()):
+        plane = unary_union(fills[(net, layer)]) if fills[(net, layer)] else Polygon()
+        ends: dict[tuple[float, float], set[tuple[float, float]]] = defaultdict(set)
+        lines = []
+        for t in tracks:
+            ends[t.start].add(t.end)
+            ends[t.end].add(t.start)
+            lines.append(LineString([t.start, t.end]))
+        index = STRtree(lines) if lines else None
+        for pt, nbrs in sorted(ends.items()):
+            if index is not None:
+                for i in index.query(Point(pt), predicate="intersects"):
+                    t = tracks[i]
+                    if pt not in (t.start, t.end):
+                        nbrs.update((t.start, t.end))
+            if len(nbrs) < 3:
+                continue
+            if (round(pt[0], 4), round(pt[1], 4)) in relief:
+                continue
+            if not plane.covers(Point(pt).buffer(junction_radius_mm)):
+                hits.append({"net": net, "layer": layer, "at": pt, "legs": len(nbrs)})
+    return hits
+
+
+def find_parallel_redundant_traces(
+    board,
+    power_nets: list[str] | set[str],
+    *,
+    max_gap_mm: float = 1.0,
+) -> list[dict]:
+    """Find directly tied parallel redundant track pairs on `power_nets` (closed loops better replaced by fill)."""
+    from itertools import combinations
+
+    from shapely.geometry import LineString
+
+    targets = set(power_nets)
+    if not targets:
+        return []
+    groups: dict[tuple[str, str], list] = defaultdict(list)
+    for t in board.tracks:
+        if t.kind == "segment" and t.net in targets:
+            groups[(t.net, t.layer)].append(t)
+    hits: list[dict] = []
+    for (net, layer), tracks in sorted(groups.items()):
+        nbrs: dict[tuple[float, float], set[tuple[float, float]]] = defaultdict(set)
+        for t in tracks:
+            nbrs[t.start].add(t.end)
+            nbrs[t.end].add(t.start)
+        for a, b in combinations(tracks, 2):
+            if not (nbrs[a.start] & {b.start, b.end} and nbrs[a.end] & {b.start, b.end}):
+                continue
+            if {a.start, a.end} & {b.start, b.end}:
+                continue
+            ax, ay = a.end[0] - a.start[0], a.end[1] - a.start[1]
+            bx, by = b.end[0] - b.start[0], b.end[1] - b.start[1]
+            if abs(ax * by - ay * bx) > 1e-8:
+                continue
+            sep = LineString([a.start, a.end]).distance(LineString([b.start, b.end]))
+            if 0 < sep <= max_gap_mm and min(math.hypot(ax, ay), math.hypot(bx, by)) > sep:
+                hits.append({"net": net, "layer": layer, "a": a.start, "b": b.start, "gap_mm": round(sep, 4)})
+    return hits
+
+
+def find_inner_switch_nodes(
+    board,
+    switch_nets: list[str] | set[str],
+    *,
+    allowed_layers: tuple[str, ...] | set[str] = ("F.Cu",),
+) -> list[dict]:
+    """Audit switch-node nets for copper (`segment`, `arc`, `zone`, or `via` transitioning off `allowed_layers`)."""
+    targets = set(switch_nets)
+    if not targets:
+        return []
+    allowed = set(allowed_layers)
+    hits: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for t in board.tracks:
+        if t.net not in targets:
+            continue
+        if t.kind in ("segment", "arc") and t.layer not in allowed:
+            key = (t.net, t.layer, t.kind)
+            if key not in seen:
+                seen.add(key)
+                hits.append({"net": t.net, "layer": t.layer, "kind": t.kind, "at": t.start})
+        elif t.kind == "via":
+            bad_lyrs = [l for l in (t.layers or (t.layer,)) if l and l not in allowed]
+            if bad_lyrs:
+                key = (t.net, bad_lyrs[0], "via")
+                if key not in seen:
+                    seen.add(key)
+                    hits.append({"net": t.net, "layer": bad_lyrs[0], "kind": "via", "at": t.start})
+    for z in zone_fills(board):
+        if z["net"] not in targets:
+            continue
+        bad_zone_lyrs = {lyr for lyr in z["layers"] if lyr not in allowed} | {lyr for lyr, pts in z["fills"] if pts and lyr not in allowed}
+        for lyr in sorted(bad_zone_lyrs):
+            key = (z["net"], lyr, "zone")
+            if key not in seen:
+                seen.add(key)
+                hits.append({"net": z["net"], "layer": lyr, "kind": "zone"})
+    return hits
 
 
 def fix_board(src: Path, dst: Path | None = None, cfg: dict | None = None) -> dict:

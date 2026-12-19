@@ -44,6 +44,7 @@ def main(argv=None):
     st.add_argument("name")
     a = sub.add_parser("adopt", help="replace the project board with a tournament result")
     a.add_argument("--rank", type=int, default=0)
+    sub.add_parser("verify-release", help="compare the published zip, directory and current evidence")
     sub.add_parser("release", help="export fabrication files if the gate holds")
     sub.add_parser("review", help="export schematic, renders, BOM and gate status for a person to review, with no Gerbers")
     rep = sub.add_parser("report", help="write the HTML scorecard")
@@ -348,6 +349,10 @@ def main(argv=None):
             _out(route.adopt(p, args.rank), True, str)
         elif args.cmd == "review":
             _out(checks.review_pack(p), True, str)
+        elif args.cmd == "verify-release":
+            data = checks.verify_release(p)
+            _out(data, True, str)
+            return 0 if data["valid"] else 1
         elif args.cmd == "release":
             with toolchain.ipc_session():
                 data = checks.release(p)

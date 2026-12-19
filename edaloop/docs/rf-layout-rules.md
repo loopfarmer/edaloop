@@ -22,6 +22,9 @@ A clean DRC says nothing about any of this. These rules come from RF design revi
 | Choose a capacitor from its measured S-parameters | A real 0402 has about 0.35 nH of its own, so above its resonance it's an inductor. An ideal-part reactance misleads | Your decision. The check estimates from typical inductance and asks you to look | `series_cap`, `bypass_z` |
 | Don't tie filters at a plain node | A lossless node reflects what each filter rejects, so loss swings with phase | Your decision | `tee` |
 | State the stackup and CPWG callout to the fabricator | A width only means 50 ohm on the stackup it was solved for | `review_pack` writes `fab_notes.txt` | Review |
+| Separate `< 1.0 mm²` non-EP SMD pads from `>= 1.0 mm²` exposed thermal paddles | Unfilled via-in-pad wicks solder on small pads, while thermal paddles require 40–60% windowed paste, `>= 0.10 mm` paste-to-drill clearance, and opposite-side tenting when configured | `rf_rules.is_exposed_thermal_paddle`, `audit_exposed_paddle_paste_and_tenting` | `rules:via_in_pad`, `rules:paddle_paste_drill_clearance`, `rules:paddle_back_tenting` |
+| Keep shunt/bias stubs `<= 0.30 mm`, fence continuously across passive bays, and avoid orthogonal inductor T-coupling | Reduces stub loading, maintains coplanar shield continuity across inline passives, and prevents magnetic end-to-midpoint coupling | `rf_rules.audit_bias_shunt_stubs`, `continuous_cpwg_fence_gaps`, `audit_orthogonal_inductors`, `placement.inductor_t_coupling_pairs` | `rf:bias_shunt_stub`, `rf:cpwg_fence_gap`, `rf:inductor_t_coupling`, `placement:inductor_t_coupling` |
+| Protect external RF and Bias-T ports with `<= 0.5 pF` ESD diodes rated `V_RWM > V_DC_BIAS_MAX` | Prevents ESD damage without detuning RF match or clamping DC bias rails | `rf_rules.audit_port_esd_protection` | `rf:port_esd_protection`, `rf:bias_t_vrwm_margin` |
 
 ## Taps beside the line
 

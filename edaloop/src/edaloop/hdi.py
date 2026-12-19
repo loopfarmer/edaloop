@@ -241,6 +241,7 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
     include_barrel = bool(c.get("include_via_barrel", False))
     default_max_skew = float(c.get("max_skew_mm", 0.5))
     default_max_via_diff = c.get("max_via_diff")
+    default_max_vias_per_leg = c.get("max_vias_per_leg", 2)
     skew_sev = str(c.get("diff_pair_severity", "error"))
 
     idx = _layer_index_map(board)
@@ -285,9 +286,12 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
         skew = round(abs(l_pos - l_neg), 4)
         via_diff = abs(v_pos - v_neg)
         max_skew_seen = max(max_skew_seen, skew)
+        pos_layers = sorted({t.layer for t in by_net.get(pos, ()) if t.kind != "via"})
+        neg_layers = sorted({t.layer for t in by_net.get(neg, ()) if t.kind != "via"})
         rows[name] = {
             "pos": pos, "neg": neg, "pos_mm": l_pos, "neg_mm": l_neg,
             "skew_mm": skew, "pos_vias": v_pos, "neg_vias": v_neg, "via_diff": via_diff,
+            "pos_layers": pos_layers, "neg_layers": neg_layers, "co_layer": pos_layers == neg_layers,
         }
         absent = [n for n in (pos, neg) if n not in board_nets]
         if absent and (pos, neg) in declared:
@@ -300,6 +304,10 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
             findings.append((f"hdi:diff_pair:{name}:unrouted",
                              f"diff pair {name} ({pos}/{neg}) has zero routed length ({l_pos}/{l_neg} mm)", skew_sev))
             continue
+        if pos_layers != neg_layers:
+            findings.append(("hdi:diff_pair_layer_mismatch",
+                             f"diff pair {name} violates co-layer lock: {pos} on {pos_layers} vs {neg} on {neg_layers}",
+                             skew_sev))
         pos_path = _pair_path(by_net[pos], idx, row.get("pos_endpoints"))
         neg_path = _pair_path(by_net[neg], idx, row.get("neg_endpoints"))
         incomplete_endpoints = ("pos_endpoints" in row) != ("neg_endpoints" in row)
@@ -307,6 +315,11 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
             findings.append((f"hdi:diff_pair:{name}:topology",
                              f"{name} requires connected, matched layer and via paths. "
                              f"{pos}={pos_path}, {neg}={neg_path}", skew_sev))
+        leg_budget = row.get("max_vias_per_leg", default_max_vias_per_leg)
+        if leg_budget is not None and max(v_pos, v_neg) > int(leg_budget):
+            findings.append(("hdi:diff_pair_excess_vias",
+                             f"diff pair {name} via transitions ({pos}={v_pos}, {neg}={v_neg}) exceed per-leg budget {int(leg_budget)}",
+                             skew_sev))
         delay_limit = row.get("max_skew_ps", c.get("max_skew_ps"))
         if delay_limit is not None:
             rates = row.get("layer_ps_per_mm", c.get("layer_ps_per_mm", {}))
@@ -788,7 +801,51 @@ def audit_hsi_integrity(
     return metrics, findings
 
 
-def audit(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]]:
+def audit_dru_diff_pair_gaps(
+    board: Board,
+    dru_source=None,
+    cfg: dict | None = None,
+) -> tuple[dict, list[tuple[str, str, str]]]:
+    """Validate companion `.kicad_dru` `(constraint diff_pair_gap ... (max ...))` rules."""
+    from pathlib import Path
+
+    from . import dru
+
+    c = dict(cfg or {})
+    require_max = bool(c.get("require_dru_diff_pair_max_gap", False))
+    src = dru_source
+    if src is None and hasattr(board, "path"):
+        cand = Path(board.path).with_suffix(".kicad_dru")
+        if cand.is_file():
+            src = cand
+    findings: list[tuple[str, str, str]] = []
+    if src is None:
+        if require_max:
+            findings.append((
+                "hdi:dru_diff_pair_gap",
+                "companion .kicad_dru with diff_pair_gap (max ...) constraint is required but missing",
+                "error",
+            ))
+        return {"present": False, "rules": 0, "max_gap_rules": 0}, findings
+    ruleset = dru.parse_dru(src)
+    for code, msg, sev in dru.validate_diff_pair_gap_rules(ruleset, require_max=True):
+        findings.append((f"hdi:{code}", msg, sev))
+    max_rules = [r for r in ruleset.diff_pair_gaps if r.max_mm is not None and r.max_mm > 0]
+    if require_max and not max_rules:
+        findings.append((
+            "hdi:dru_diff_pair_gap",
+            "companion .kicad_dru declares no diff_pair_gap (max ...) upper-bound constraint",
+            "error",
+        ))
+    return {
+        "present": True,
+        "rules": len(ruleset.diff_pair_gaps),
+        "max_gap_rules": len(max_rules),
+        "max_gaps_mm": {r.name: r.max_mm for r in max_rules},
+    }, findings
+
+
+def audit(board: Board, cfg: dict | None = None, *, dru_source=None) -> tuple[dict, list[tuple]]:
     """Run all HDI / mixed-signal audits (vias, diff pairs, single-ended bus skew, zone priorities, and HSI integrity)."""
     c = dict(cfg or {})
     v_metrics, v_find = audit_vias(board, c)
@@ -796,6 +853,10 @@ def audit(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]]:
     z_metrics, z_find = audit_zone_priorities(board, c)
     all_findings = [*v_find, *d_find, *z_find]
     metrics = {"vias": v_metrics, "diff_pairs": d_metrics, "zones": z_metrics}
+    dru_metrics, dru_find = audit_dru_diff_pair_gaps(board, dru_source=dru_source, cfg=c)
+    if dru_metrics["present"] or dru_find:
+        metrics["dru_diff_pair_gaps"] = dru_metrics
+        all_findings.extend(dru_find)
     if c.get("buses"):
         from .bus_skew import audit_buses
         b_metrics, b_find = audit_buses(board, c)

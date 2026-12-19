@@ -270,6 +270,57 @@ def pad_exit(pad: dict, own: list[dict], courtyard: tuple | None, width: float, 
     return (best[1], best[2]) if best else None
 
 
+def axial_pad_escape_stub(
+    pad: dict,
+    own_pads: list[dict],
+    width_mm: float,
+    *,
+    direction: tuple[int, int] | None = None,
+    grid_mm: float = 0.025,
+    origin_mm: tuple[float, float] = (0.0, 0.0),
+    min_clear_mm: float = 0.0,
+) -> dict:
+    """Compute a straight axial pad-end escape stub extending past the outer pad end onto `grid_mm`."""
+    if not (math.isfinite(width_mm) and width_mm > 0):
+        raise ValueError("width_mm must be finite and positive")
+    if grid_mm is not None and (not math.isfinite(grid_mm) or grid_mm < 0):
+        raise ValueError("grid_mm must be finite and non-negative")
+    if direction is not None:
+        ux, uy = int(direction[0]), int(direction[1])
+        if (abs(ux), abs(uy)) not in ((1, 0), (0, 1)):
+            raise ValueError(f"{pad.get('name', '?')} requires an axial unit vector")
+    else:
+        group = [pad, *own_pads]
+        cx = sum(p["x"] for p in group) / len(group)
+        cy = sum(p["y"] for p in group) / len(group)
+        vx, vy = pad["x"] - cx, pad["y"] - cy
+        hw, hh = float(pad["hw"]), float(pad["hh"])
+        if max(hw, hh) / max(min(hw, hh), 1e-6) >= 1.15:
+            ux, uy = (1 if vx >= 0 else -1, 0) if hw >= hh else (0, 1 if vy >= 0 else -1)
+        elif math.hypot(vx, vy) > 1e-6:
+            ux, uy = (1 if vx >= 0 else -1, 0) if abs(vx) >= abs(vy) else (0, 1 if vy >= 0 else -1)
+        else:
+            ux, uy = (1, 0)
+    reach = abs(ux) * float(pad["hw"]) + abs(uy) * float(pad["hh"]) + float(width_mm) / 2.0 + float(min_clear_mm)
+    if grid_mm and grid_mm > 0:
+        coord = ux * (float(pad["x"]) - float(origin_mm[0])) + uy * (float(pad["y"]) - float(origin_mm[1]))
+        length = math.ceil((coord + reach) / grid_mm - 1e-9) * grid_mm - coord
+    else:
+        length = reach
+    ex = round(float(pad["x"]) + ux * length, 6)
+    ey = round(float(pad["y"]) + uy * length, 6)
+    layer = (pad.get("layers") or ["F.Cu"])[0]
+    return {
+        "net": pad.get("net", ""),
+        "layer": layer,
+        "start": [float(pad["x"]), float(pad["y"])],
+        "end": [ex, ey],
+        "width": float(width_mm),
+        "direction": (ux, uy),
+        "length_mm": round(length, 6),
+    }
+
+
 def _octilinear_path(points: list[tuple]) -> list[tuple] | None:
     """The points without repeats, if every run is octilinear and no corner is sharper than 45 degrees."""
     points = [x for i, x in enumerate(points) if i == 0 or math.dist(x, points[i - 1]) > 1e-3]
