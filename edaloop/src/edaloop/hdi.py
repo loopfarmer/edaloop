@@ -137,6 +137,86 @@ def audit_vias(board: Board, cfg: dict | None = None) -> tuple[dict, list[tuple]
         "stacked_max": stacked_max,
         "max_microvia_aspect": round(worst_aspect, 3),
     }
+
+    # Through-via drill aspect ratio (IPC-6012 standard fab ceiling ~10:1).
+    max_through_aspect = float(c.get("max_through_aspect", 10.0))
+    board_h = board.stackup_thickness_mm() or board.board_height_mm()
+    worst_through_aspect = 0.0
+    if board_h and board_h > 0:
+        for v in through:
+            if v.drill > 0:
+                ar = board_h / v.drill
+                worst_through_aspect = max(worst_through_aspect, ar)
+                if ar > max_through_aspect + 1e-6:
+                    x, y = round(v.start[0], 3), round(v.start[1], 3)
+                    findings.append((
+                        "hdi:via:through_aspect",
+                        f"through via on {v.net} at ({x}, {y}) aspect ratio {ar:.2f}:1 exceeds {max_through_aspect:.2f}:1 "
+                        f"(thickness {board_h:.3f} mm / drill {v.drill:.3f} mm)",
+                        str(c.get("through_aspect_severity", "warning")),
+                    ))
+    metrics["max_through_aspect_ratio"] = round(worst_through_aspect, 3)
+
+    # High-speed through-via stub length & quarter-wave resonance audit.
+    max_stub_mm = c.get("max_stub_mm")
+    max_sig_ghz = c.get("max_signal_ghz")
+    if max_stub_mm is not None or max_sig_ghz is not None:
+        stub_limit = float(max_stub_mm if max_stub_mm is not None else 0.25)
+        hsi_nets = set(c.get("hsi_nets") or ())
+        for pair in (c.get("diff_pairs") or ()):
+            hsi_nets.add(str(pair.get("pos", "")))
+            hsi_nets.add(str(pair.get("neg", "")))
+        hsi_nets.discard("")
+        # Build copper Z-center coordinates from stackup top-to-bottom.
+        ordered = board.copper_layers()
+        z_map: dict[str, float] = {}
+        if ordered:
+            z_cur = 0.0
+            z_map[ordered[0]] = 0.0
+            for i in range(len(ordered) - 1):
+                z_cur += float(gaps.get((ordered[i], ordered[i + 1]), 0.15))
+                z_map[ordered[i + 1]] = z_cur
+            total_z = z_cur
+        else:
+            total_z = float(board_h or 1.6)
+        er = 4.0
+        # Map touching track/arc/pad layers per via net & position.
+        touch_layers: dict[tuple[str, int, int], set[str]] = {}
+        for t in board.tracks:
+            if t.kind == "via" or not t.net or t.net not in hsi_nets:
+                continue
+            for pt in (t.start, t.end):
+                k = (t.net, round(pt[0] * 100), round(pt[1] * 100))
+                touch_layers.setdefault(k, set()).add(t.layer)
+        worst_stub = 0.0
+        lowest_fres_ghz: float | None = None
+        for v in through:
+            if not v.net or (hsi_nets and v.net not in hsi_nets):
+                continue
+            if not hsi_nets:
+                continue
+            k = (v.net, round(v.start[0] * 100), round(v.start[1] * 100))
+            lyrs = touch_layers.get(k, set())
+            zs = [z_map[lyr] for lyr in lyrs if lyr in z_map]
+            if not zs:
+                continue
+            stub = max(min(zs), max(0.0, total_z - max(zs)))
+            worst_stub = max(worst_stub, stub)
+            fres_ghz = (299792458.0 / (4.0 * max(stub, 1e-6) * 1e-3 * math.sqrt(er))) / 1e9 if stub > 1e-4 else None
+            if fres_ghz is not None:
+                lowest_fres_ghz = fres_ghz if lowest_fres_ghz is None else min(lowest_fres_ghz, fres_ghz)
+            bad_stub = stub > stub_limit + 1e-6
+            bad_res = max_sig_ghz is not None and fres_ghz is not None and fres_ghz < 3.0 * float(max_sig_ghz)
+            if bad_stub or bad_res:
+                x, y = round(v.start[0], 3), round(v.start[1], 3)
+                findings.append((
+                    "hdi:via:stub_length",
+                    f"through via on {v.net} at ({x}, {y}) unused stub {stub:.3f} mm "
+                    f"(f_res≈{fres_ghz:.1f} GHz) exceeds limit {stub_limit:.3f} mm; consider backdrill or dual-stripline reassignment",
+                    str(c.get("stub_severity", "warning")),
+                ))
+        metrics["worst_stub_mm"] = round(worst_stub, 3)
+        metrics["lowest_stub_res_ghz"] = round(lowest_fres_ghz, 2) if lowest_fres_ghz is not None else None
     return metrics, findings
 
 
@@ -345,6 +425,33 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
             findings.append((f"hdi:diff_pair:{name}:via_mismatch",
                              f"diff pair {name} via mismatch {via_diff} ({pos}={v_pos}, {neg}={v_neg}) exceeds {int(vlimit)}",
                              skew_sev))
+        # Diff-pair via transition symmetry check: pair each P via with nearest N via sharing layer span.
+        max_via_offset = float(row.get("max_via_pair_offset_mm", c.get("max_via_pair_offset_mm", 2.5)))
+        p_vias = [t for t in by_net.get(pos, ()) if t.kind == "via"]
+        n_vias = [t for t in by_net.get(neg, ()) if t.kind == "via"]
+        if p_vias and n_vias and len(p_vias) == len(n_vias):
+            used_n: set[int] = set()
+            worst_sep = 0.0
+            for pv in p_vias:
+                best_j = None
+                best_d = math.inf
+                for j, nv in enumerate(n_vias):
+                    if j in used_n or nv.layers != pv.layers:
+                        continue
+                    d = math.dist(pv.start, nv.start)
+                    if d < best_d:
+                        best_d = d
+                        best_j = j
+                if best_j is not None:
+                    used_n.add(best_j)
+                    worst_sep = max(worst_sep, best_d)
+            rows[name]["max_via_pair_offset_mm"] = round(worst_sep, 3)
+            if worst_sep > max_via_offset + 1e-6:
+                findings.append((
+                    f"hdi:diff_pair:{name}:via_asymmetry",
+                    f"diff pair {name} transition vias separated by {worst_sep:.2f} mm > {max_via_offset:.2f} mm; keep via transitions symmetric",
+                    "warning",
+                ))
         if row.get("min_length_mm") is not None and min(l_pos, l_neg) < float(row["min_length_mm"]) - 1e-6:
             findings.append((f"hdi:diff_pair:{name}:min_length",
                              f"diff pair {name} min length {min(l_pos, l_neg):.2f} mm below {float(row['min_length_mm']):.2f} mm",
@@ -707,6 +814,14 @@ def audit_hsi_integrity(
             findings.append((fid, msg, sev))
 
     from shapely.geometry import LineString, Point
+    from shapely.prepared import prep
+
+    copper_by_layer: dict[str, list] = {}
+    for (_net, layer), poly in planes.items():
+        copper_by_layer.setdefault(layer, []).append(prep(poly))
+    prep_keepouts_by_layer: dict[str, list] = {
+        layer: [prep(kp) for kp in kps] for layer, kps in keepouts_by_layer.items()
+    }
 
     # 1. Reference-plane split crossings (tracks or keepouts on reference planes under HSI/clock tracks)
     for t in segs:
@@ -732,8 +847,11 @@ def audit_hsi_integrity(
             r_ex = vr + clearance
             if math.dist(t.start, vp) <= r_ex + 1e-6 or math.dist(t.end, vp) <= r_ex + 1e-6:
                 reference_line = reference_line.difference(Point(vp).buffer(r_ex))
+        tx0, tx1 = (t.start[0], t.end[0]) if t.start[0] <= t.end[0] else (t.end[0], t.start[0])
+        ty0, ty1 = (t.start[1], t.end[1]) if t.start[1] <= t.end[1] else (t.end[1], t.start[1])
+        t_half = t.width / 2.0
         for rl in ref_layers:
-            copper = [poly for (net, layer), poly in planes.items() if layer == rl]
+            copper = copper_by_layer.get(rl, ())
             if not copper:
                 add_finding(f"hsi:unverified_reference:{t.net}:{rl}",
                             f"{t.net} has no stored reference fill on {rl}. Refill and verify the board.", "error")
@@ -744,7 +862,12 @@ def audit_hsi_integrity(
             for intr in segs_by_layer.get(rl, []):
                 if intr.net in ground_nets or intr.net == t.net:
                     continue
-                if seg_seg(t.start, t.end, intr.start, intr.end) < ref_margin + t.width / 2.0 + intr.width / 2.0:
+                pad = ref_margin + t_half + intr.width / 2.0
+                ix0, ix1 = (intr.start[0], intr.end[0]) if intr.start[0] <= intr.end[0] else (intr.end[0], intr.start[0])
+                iy0, iy1 = (intr.start[1], intr.end[1]) if intr.start[1] <= intr.end[1] else (intr.end[1], intr.start[1])
+                if ix1 + pad < tx0 or ix0 - pad > tx1 or iy1 + pad < ty0 or iy0 - pad > ty1:
+                    continue
+                if seg_seg(t.start, t.end, intr.start, intr.end) < pad:
                     split_crossings += 1
                     add_finding(
                         f"hsi:split_plane:{t.net}",
@@ -752,7 +875,7 @@ def audit_hsi_integrity(
                         "error",
                     )
                     break
-            for kp in keepouts_by_layer.get(rl, []):
+            for kp in prep_keepouts_by_layer.get(rl, ()):
                 if kp.intersects(t_line):
                     split_crossings += 1
                     add_finding(
@@ -763,6 +886,21 @@ def audit_hsi_integrity(
                     break
 
     # 2. Layer-transition companion GND return via check
+    # Pre-compute each GND via's contacted reference-plane layers once (avoids O(|vias|*|gnd_vias|*layers) polygon distance calls).
+    gnd_via_contacts: list[tuple[tuple[float, float], set[str]]] = []
+    for g in gnd_vias:
+        if len(g.layers) != 2 or any(layer not in layer_idx for layer in g.layers):
+            continue
+        lo, hi = sorted(layer_idx[layer] for layer in g.layers)
+        gp = Point(g.start)
+        gr = g.width / 2.0
+        contacted = set()
+        for layer in layers_list[lo:hi + 1]:
+            plane = planes.get((g.net, layer))
+            if plane is not None and plane.distance(gp) < gr:
+                contacted.add(layer)
+        if contacted:
+            gnd_via_contacts.append((g.start, contacted))
     for v in vias:
         if v.net not in watched_nets or v.net in iso_nets:
             continue
@@ -773,17 +911,11 @@ def audit_hsi_integrity(
         if not needs_ret:
             continue
         nearest = math.inf
-        for g in gnd_vias:
-            if len(g.layers) != 2 or any(layer not in layer_idx for layer in g.layers):
-                continue
-            lo, hi = sorted(layer_idx[layer] for layer in g.layers)
-            contacted = set()
-            for layer in layers_list[lo:hi + 1]:
-                plane = planes.get((g.net, layer))
-                if plane is not None and plane.distance(Point(g.start)) < g.width / 2:
-                    contacted.add(layer)
+        for gstart, contacted in gnd_via_contacts:
             if all(refs & contacted for refs in end_refs):
-                nearest = min(nearest, math.dist(v.start, g.start))
+                d = math.dist(v.start, gstart)
+                if d < nearest:
+                    nearest = d
         if nearest > max_ret_mm + 1e-3:
             missing_return_vias += 1
             add_finding(
@@ -800,11 +932,22 @@ def audit_hsi_integrity(
         ratio = float(xtalk_override) if xtalk_override is not None else (5.0 if vseg.net in clock_nets else 3.0)
         guard_gap = max(ratio * h_mm, ratio * vseg.width)
         mates = pair_mates.get(vseg.net, set())
+        vx0, vx1 = (vseg.start[0], vseg.end[0]) if vseg.start[0] <= vseg.end[0] else (vseg.end[0], vseg.start[0])
+        vy0, vy1 = (vseg.start[1], vseg.end[1]) if vseg.start[1] <= vseg.end[1] else (vseg.end[1], vseg.start[1])
+        v_half = vseg.width / 2.0
         for aseg in segs_by_layer.get(vseg.layer, []):
             if aseg.net == vseg.net or aseg.net in mates or aseg.net in ground_nets:
                 continue
+            half_sum = v_half + aseg.width / 2.0
+            pad = guard_gap + half_sum
+            ax0, ax1 = (aseg.start[0], aseg.end[0]) if aseg.start[0] <= aseg.end[0] else (aseg.end[0], aseg.start[0])
+            if ax1 + pad < vx0 or ax0 - pad > vx1:
+                continue
+            ay0, ay1 = (aseg.start[1], aseg.end[1]) if aseg.start[1] <= aseg.end[1] else (aseg.end[1], aseg.start[1])
+            if ay1 + pad < vy0 or ay0 - pad > vy1:
+                continue
             center_d = seg_seg(vseg.start, vseg.end, aseg.start, aseg.end)
-            edge_gap = center_d - (vseg.width + aseg.width) / 2.0
+            edge_gap = center_d - half_sum
             if edge_gap >= guard_gap:
                 continue
             ov = _parallel_overlap_mm(vseg.start, vseg.end, aseg.start, aseg.end)
@@ -839,13 +982,24 @@ def audit_hsi_integrity(
                 continue
             v_is_watched = vseg.net in watched_nets
             mates_v = pair_mates.get(vseg.net, set())
+            vx0, vx1 = (vseg.start[0], vseg.end[0]) if vseg.start[0] <= vseg.end[0] else (vseg.end[0], vseg.start[0])
+            vy0, vy1 = (vseg.start[1], vseg.end[1]) if vseg.start[1] <= vseg.end[1] else (vseg.end[1], vseg.start[1])
+            v_half = vseg.width / 2.0
             for aseg in segs_b:
                 if aseg.net == vseg.net or aseg.net in mates_v or aseg.net in ground_nets:
                     continue
                 if not (v_is_watched or aseg.net in watched_nets):
                     continue
+                half_sum = v_half + aseg.width / 2.0
+                pad = bs_guard + half_sum
+                ax0, ax1 = (aseg.start[0], aseg.end[0]) if aseg.start[0] <= aseg.end[0] else (aseg.end[0], aseg.start[0])
+                if ax1 + pad < vx0 or ax0 - pad > vx1:
+                    continue
+                ay0, ay1 = (aseg.start[1], aseg.end[1]) if aseg.start[1] <= aseg.end[1] else (aseg.end[1], aseg.start[1])
+                if ay1 + pad < vy0 or ay0 - pad > vy1:
+                    continue
                 center_d = seg_seg(vseg.start, vseg.end, aseg.start, aseg.end)
-                edge_gap = center_d - (vseg.width + aseg.width) / 2.0
+                edge_gap = center_d - half_sum
                 if edge_gap >= bs_guard:
                     continue
                 ov = _parallel_overlap_mm(vseg.start, vseg.end, aseg.start, aseg.end)

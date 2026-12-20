@@ -46,16 +46,45 @@ def export_dsn(src, dst, dsn, keep_nets="GND", scope="unlocked"):
     print(json.dumps({"removed": removed, "kept": kept}))
 
 
+def _sample_arc_pts_py39(x1, y1, xm, ym, x2, y2, step_mm=0.05):
+    """Sample circular arc through (x1,y1)->(xm,ym)->(x2,y2) (Python 3.9 compatible)."""
+    det = 2.0 * (x1 * (ym - y2) + xm * (y2 - y1) + x2 * (y1 - ym))
+    if abs(det) < 1e-12:
+        return [(x1, y1), (xm, ym), (x2, y2)]
+    s1 = x1 * x1 + y1 * y1
+    s2 = xm * xm + ym * ym
+    s3 = x2 * x2 + y2 * y2
+    cx = (s1 * (ym - y2) + s2 * (y2 - y1) + s3 * (y1 - ym)) / det
+    cy = (s1 * (x2 - xm) + s2 * (x1 - x2) + s3 * (xm - x1)) / det
+    r = math.hypot(x1 - cx, y1 - cy)
+    tau = 2.0 * math.pi
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    am = math.atan2(ym - cy, xm - cx)
+    a2 = math.atan2(y2 - cy, x2 - cx)
+    ccw_m = (am - a1) % tau
+    ccw_e = (a2 - a1) % tau
+    sweep = ccw_e if ccw_m < ccw_e else -(tau - ccw_e)
+    arc_len = r * abs(sweep)
+    steps = max(2, min(256, int(math.ceil(arc_len / max(float(step_mm), 0.02)))))
+    return [(cx + r * math.cos(a1 + sweep * i / steps), cy + r * math.sin(a1 + sweep * i / steps)) for i in range(steps + 1)]
+
+
 def add_locked(src, spec, dst):
-    """Add locked tracks from a JSON list of net, start, end, width and layer."""
+    """Add locked segments or circular arcs from a JSON list of net, start, [mid,] end, width and layer."""
     board = pcbnew.LoadBoard(src)
     nets = board.GetNetsByName()
     ids = {board.GetLayerName(i): i for i in range(pcbnew.PCB_LAYER_ID_COUNT)}
     added = 0
     for item in json.load(open(spec)):
-        track = pcbnew.PCB_TRACK(board)
-        track.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(item["start"][0]), pcbnew.FromMM(item["start"][1])))
-        track.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(item["end"][0]), pcbnew.FromMM(item["end"][1])))
+        if item.get("mid") is not None:
+            track = pcbnew.PCB_ARC(board)
+            track.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(item["start"][0]), pcbnew.FromMM(item["start"][1])))
+            track.SetMid(pcbnew.VECTOR2I(pcbnew.FromMM(item["mid"][0]), pcbnew.FromMM(item["mid"][1])))
+            track.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(item["end"][0]), pcbnew.FromMM(item["end"][1])))
+        else:
+            track = pcbnew.PCB_TRACK(board)
+            track.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(item["start"][0]), pcbnew.FromMM(item["start"][1])))
+            track.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(item["end"][0]), pcbnew.FromMM(item["end"][1])))
         track.SetWidth(pcbnew.FromMM(item["width"]))
         track.SetLayer(ids[item["layer"]])
         track.SetNet(nets[item["net"]])
@@ -2378,35 +2407,44 @@ def plane_coverage(src, nets_csv, layer_name, out):
                 pad_antipads.Append(zone.Outline())
     found = {}
     for t in board.GetTracks():
-        if t.GetClass() != "PCB_TRACK" or t.GetLayer() != pcbnew.F_Cu or t.GetNetname() not in nets:
+        cls = t.GetClass()
+        if cls not in ("PCB_TRACK", "PCB_ARC") or t.GetLayer() != pcbnew.F_Cu or t.GetNetname() not in nets:
             continue
         pnet = t.GetNetname()
         pth_holes = same_net_pth.get(pnet, ())
         a, b = t.GetStart(), t.GetEnd()
         x1, y1, x2, y2 = (pcbnew.ToMM(v) for v in (a.x, a.y, b.x, b.y))
-        length = math.hypot(x2 - x1, y2 - y1)
-        if length == 0:
-            continue
-        ux, uy = (x2 - x1) / length, (y2 - y1) / length
+        if cls == "PCB_ARC":
+            m = t.GetMid()
+            xm, ym = pcbnew.ToMM(m.x), pcbnew.ToMM(m.y)
+            pts = _sample_arc_pts_py39(x1, y1, xm, ym, x2, y2, step_mm=0.05)
+            chords = list(zip(pts, pts[1:]))
+        else:
+            chords = [((x1, y1), (x2, y2))]
         width = pcbnew.ToMM(t.GetWidth())
-        row = found.setdefault(pnet, {"coverage": 1.0, "at": [round(x1, 3), round(y1, 3)]})
-        steps = max(1, int(length / 0.05))
-        for i in range(steps + 1):
-            x, y = x1 + ux * length * i / steps, y1 + uy * length * i / steps
-            active = []
-            for k in range(13):
-                px = x - uy * (-width / 2 + width * k / 12)
-                py = y + ux * (-width / 2 + width * k / 12)
-                if any(math.hypot(px - hx, py - hy) <= hr for hx, hy, hr in pth_holes):
-                    continue
-                pt = pcbnew.VECTOR2I(pcbnew.FromMM(px), pcbnew.FromMM(py))
-                if not pad_antipads.Contains(pt):
-                    active.append(pt)
-            if not active:
+        for (cx1, cy1), (cx2, cy2) in chords:
+            length = math.hypot(cx2 - cx1, cy2 - cy1)
+            if length == 0:
                 continue
-            hit = sum(ground.Contains(pt) for pt in active)
-            if hit / len(active) < row["coverage"]:
-                row.update(coverage=hit / len(active), at=[round(x, 3), round(y, 3)])
+            ux, uy = (cx2 - cx1) / length, (cy2 - cy1) / length
+            row = found.setdefault(pnet, {"coverage": 1.0, "at": [round(cx1, 3), round(cy1, 3)]})
+            steps = max(1, int(length / 0.05))
+            for i in range(steps + 1):
+                x, y = cx1 + ux * length * i / steps, cy1 + uy * length * i / steps
+                active = []
+                for k in range(13):
+                    px = x - uy * (-width / 2 + width * k / 12)
+                    py = y + ux * (-width / 2 + width * k / 12)
+                    if any(math.hypot(px - hx, py - hy) <= hr for hx, hy, hr in pth_holes):
+                        continue
+                    pt = pcbnew.VECTOR2I(pcbnew.FromMM(px), pcbnew.FromMM(py))
+                    if not pad_antipads.Contains(pt):
+                        active.append(pt)
+                if not active:
+                    continue
+                hit = sum(ground.Contains(pt) for pt in active)
+                if hit / len(active) < row["coverage"]:
+                    row.update(coverage=hit / len(active), at=[round(x, 3), round(y, 3)])
     json.dump(found, open(out, "w"))
     print(json.dumps({"nets": len(found)}))
 

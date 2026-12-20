@@ -322,7 +322,8 @@ def test_mcp_server_module_imports_and_registers_its_tools():
 # ---------------------------------------------------------------- the MCP interface, called the way an agent calls it
 
 MCP_TOOLS = {"next_action", "gate_status", "run_check", "list_checks", "route_board", "adopt_route", "make_board",
-             "describe_design", "make_mechanical", "review_pack", "release", "doctor"}
+             "describe_design", "make_mechanical", "review_pack", "release", "doctor",
+             "critique_placement", "hdi_audit", "generate_docs_lab", "fix_slivers"}
 
 
 def _mcp(name, args=None):
@@ -351,9 +352,43 @@ def test_mcp_refuses_a_project_outside_its_own(tmp_path, monkeypatch):
     assert _mcp("gate_status", {})["gate"]                                           # and so is the project itself
     (inside / "link").symlink_to(outside)
     for bad in (str(outside), str(inside / ".." / "elsewhere"), str(inside / "link"), "../elsewhere"):
-        for tool in ("gate_status", "release", "review_pack"):
+        for tool in ("gate_status", "release", "review_pack",
+                     "critique_placement", "hdi_audit", "generate_docs_lab", "fix_slivers"):
             assert "outside" in _mcp_refused(tool, {"project_dir": bad})
     assert not (outside / "release").exists() and not (outside / "review").exists()
+
+
+def test_mcp_wave4_tools_dispatch_and_confine(tmp_path, monkeypatch):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    make(sub)
+    (sub / "b.kicad_pcb").write_text(
+        '(kicad_pcb (version 20241229)\n'
+        '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+        '  (net 0 "") (net 1 "RF") (net 2 "GND")\n'
+        '  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))\n'
+        '  (footprint "x" (layer "F.Cu") (at 10 5)\n'
+        '    (property "Reference" "U1")\n'
+        '    (pad "1" smd rect (at -1 0) (size 0.6 0.6) (layers "F.Cu") (net 1 "RF"))\n'
+        '    (pad "2" smd rect (at 1 0) (size 0.6 0.6) (layers "F.Cu") (net 2 "GND")))\n'
+        ')\n'
+    )
+    monkeypatch.setenv("EDALOOP_PROJECT", str(tmp_path))
+    # fix_slivers dry_run reports cleanly without mutating the board
+    before = (sub / "b.kicad_pcb").read_bytes()
+    res = _mcp("fix_slivers", {"project_dir": str(sub), "dry_run": True})
+    assert res["dry_run"] is True and isinstance(res["findings"], list)
+    assert (sub / "b.kicad_pcb").read_bytes() == before
+    # generate_docs_lab writes inside the subproject directory (and refuses outside)
+    assert "outside" in _mcp_refused("generate_docs_lab", {"project_dir": str(sub), "output_dir": str(tmp_path.parent / "escape")})
+    docs = _mcp("generate_docs_lab", {"project_dir": str(sub)})
+    assert isinstance(docs, dict) and (sub / "docs_lab").is_dir()
+    # hdi_audit records both hdi and hsi_integrity evidence dicts
+    audit = _mcp("hdi_audit", {"project_dir": str(sub)})
+    assert set(audit) == {"hdi", "hsi_integrity"} and audit["hdi"]["check"] == "hdi"
+    # critique_placement fails cleanly with ProjectError -> ToolError when no rf.chains configured
+    msg = _mcp_refused("critique_placement", {"project_dir": str(sub)})
+    assert "rf.chains" in msg
 
 
 def _mcp_refused(name, args):

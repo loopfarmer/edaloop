@@ -1179,3 +1179,84 @@ class CriticSession:
             demand, contrib, x0, y0, t, self.route_layers, self.max_over_pct,
             self.cfg, weights, self.board, by_net, by_ref, self.ground,
         )
+
+
+def smps_hot_loop_mm2(
+    board: Board,
+    switch_nets: set[str] | list[str] | tuple[str, ...],
+    *,
+    input_cap_prefix: str = "C",
+) -> dict[str, float]:
+    """Estimate SMPS switching hot-loop bounding area (mm^2) across switch-node + adjacent input-cap pads."""
+    sw_set = {str(n) for n in switch_nets if n}
+    if not sw_set:
+        return {}
+    pads = board.all_pads()
+    by_ref: dict[str, list[dict]] = {}
+    for p in pads:
+        ref = p["name"].split(".", 1)[0]
+        by_ref.setdefault(ref, []).append(p)
+    out: dict[str, float] = {}
+    for net in sorted(sw_set):
+        sw_pads = [p for p in pads if p["net"] == net]
+        if not sw_pads:
+            continue
+        pts = [(p["x"], p["y"]) for p in sw_pads]
+        # Pull in input decoupling capacitors sharing the regulator's power/GND vicinity (<= 10 mm).
+        cx = sum(x for x, _ in pts) / len(pts)
+        cy = sum(y for _, y in pts) / len(pts)
+        for ref, rpads in by_ref.items():
+            if not ref.startswith(input_cap_prefix):
+                continue
+            nets_on = {p["net"] for p in rpads}
+            if any(n.upper() == "GND" for n in nets_on) and len(nets_on) >= 2:
+                rx = sum(p["x"] for p in rpads) / len(rpads)
+                ry = sum(p["y"] for p in rpads) / len(rpads)
+                if math.hypot(rx - cx, ry - cy) <= 10.0:
+                    pts.extend((p["x"], p["y"]) for p in rpads)
+        xs = [x for x, _ in pts]
+        ys = [y for _, y in pts]
+        out[net] = round(max(0.0, max(xs) - min(xs)) * max(0.0, max(ys) - min(ys)), 2)
+    return out
+
+
+def bga_escape_pressure(
+    board: Board,
+    *,
+    min_pins: int = 16,
+    ring_mm: float = 3.0,
+    sectors: int = 16,
+) -> dict[str, dict]:
+    """Measure fraction of a high-pin-count IC's perimeter escape ring blocked by neighboring parts."""
+    pads = board.all_pads()
+    by_ref: dict[str, list[dict]] = {}
+    for p in pads:
+        ref = p["name"].split(".", 1)[0]
+        by_ref.setdefault(ref, []).append(p)
+    boxes: dict[str, tuple[float, float, float, float]] = {}
+    for ref, rpads in by_ref.items():
+        x0 = min(p["x"] - p.get("hw", 0.25) for p in rpads)
+        y0 = min(p["y"] - p.get("hh", 0.25) for p in rpads)
+        x1 = max(p["x"] + p.get("hw", 0.25) for p in rpads)
+        y1 = max(p["y"] + p.get("hh", 0.25) for p in rpads)
+        boxes[ref] = (x0, y0, x1, y1)
+    out: dict[str, dict] = {}
+    for ref, rpads in sorted(by_ref.items()):
+        if len(rpads) < min_pins:
+            continue
+        x0, y0, x1, y1 = boxes[ref]
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        r_probe = 0.5 * max(x1 - x0, y1 - y0) + ring_mm
+        blocked = 0
+        for s in range(sectors):
+            ang = 2.0 * math.pi * s / sectors
+            px = cx + r_probe * math.cos(ang)
+            py = cy + r_probe * math.sin(ang)
+            if any(
+                oref != ref and (ox0 - 0.25 <= px <= ox1 + 0.25 and oy0 - 0.25 <= py <= oy1 + 0.25)
+                for oref, (ox0, oy0, ox1, oy1) in boxes.items()
+            ):
+                blocked += 1
+        frac = blocked / max(sectors, 1)
+        out[ref] = {"pin_count": len(rpads), "blocked_fraction": round(frac, 3), "congested": frac > 0.75}
+    return out

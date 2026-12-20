@@ -9,21 +9,77 @@ import collections
 import hashlib
 import json
 import math
-import os
 import re
 import shutil
-import subprocess
 import sys
 import time
-import zipfile
 from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
-import skrf
 import yaml
 
 from . import parts_api, power, spice, thermal, toolchain
+from ._checks_em import (
+    _GEOMETRY_KEYS,
+    _coupon_cache_dir,
+    _em_run,
+    _em_workspace,
+    _solver_label,
+    _zc,
+)
+from ._checks_em import (
+    _coupon as _coupon,
+)
+from ._checks_em import (
+    _em_setup as _em_setup,
+)
+from ._checks_em import (
+    _solver_refusal as _solver_refusal,
+)
+from ._checks_release import (
+    _blocked as _blocked,
+)
+from ._checks_release import (
+    _release_inputs as _release_inputs,
+)
+from ._checks_release import (
+    _stage_release as _stage_release,
+)
+from ._checks_release import (
+    fab_notes as fab_notes,
+)
+from ._checks_release import (
+    gate_state as gate_state,
+)
+from ._checks_release import (
+    release as release,
+)
+from ._checks_release import (
+    review_pack as review_pack,
+)
+from ._checks_release import (
+    verify_release as verify_release,
+)
+from ._checks_release import (
+    withdrawn_waivers as withdrawn_waivers,
+)
+from ._checks_rules import (
+    _GUARDED_DRC_RULES,
+    _board_edge_bounds,
+    _kicad_3d_dirs,
+    _paper_dims_mm,
+    _parse_fp_lib_table,
+    _resolve_model_path,
+    _rot_pad_edge_dist,
+    _rule_digest,
+    _rule_profile,
+    _smd_pads_with_rot,
+    audit_high_current_via_bottlenecks,
+)
+from ._checks_rules import (
+    _PAPER_SIZES_MM as _PAPER_SIZES_MM,
+)
 from .em_diagnose import diagnose
 from .ledger import ERROR, FAIL, PASS, WARN, Evidence, Finding, sha_bytes, sha_file
 from .pcbfile import Board, compare_copper
@@ -687,22 +743,67 @@ def section_rl_db(z_ohm: float, length_um: float, f_hz: float, eps_eff: float, z
     return float("inf") if s11 < 1e-12 else float(-20 * np.log10(s11))
 
 
+def _solve_2d_for_layer(board: Board, layer: str, width_um: float, er: float, *, gap_um: float | None = None,
+                        copper_um: float = 35.0, soldermask_um: float = 0.0, soldermask_er: float = 3.5) -> dict | None:
+    """Dispatch microstrip, CPWG, single-stripline, or dual-stripline 2D Laplace Z0 from the real stackup."""
+    from . import em_reference
+    ordered = board.copper_layers()
+    gaps = board.dielectric_gaps_mm()
+    types = board.copper_layer_types()
+    if layer not in ordered or len(ordered) < 2:
+        return None
+    idx = ordered.index(layer)
+    if idx == 0 or idx == len(ordered) - 1:
+        nbr = ordered[1] if idx == 0 else ordered[-2]
+        h_mm = gaps.get((ordered[0], ordered[1]) if idx == 0 else (ordered[-2], ordered[-1]))
+        if not h_mm or h_mm <= 0:
+            return None
+        if gap_um:
+            return {**em_reference.coplanar_z0(width_um, gap_um, copper_um, h_mm * 1000.0, er), "topology": "cpwg", "model": "quasi_tem_2d_laplace"}
+        _ = nbr
+        return {**em_reference.microstrip_z0(width_um, copper_um, h_mm * 1000.0, er, soldermask_um=soldermask_um, soldermask_er=soldermask_er), "topology": "microstrip"}
+    # Inner layer: sum dielectric distance outward to nearest plane/non-signal copper on each side.
+    h_below = 0.0
+    for k in range(idx - 1, -1, -1):
+        h_below += float(gaps.get((ordered[k], ordered[k + 1]), 0.15))
+        if types.get(ordered[k], "signal") != "signal" or k == 0:
+            break
+    h_above = 0.0
+    for k in range(idx, len(ordered) - 1):
+        h_above += float(gaps.get((ordered[k], ordered[k + 1]), 0.15))
+        if types.get(ordered[k + 1], "signal") != "signal" or k + 1 == len(ordered) - 1:
+            break
+    if h_below <= 0 or h_above <= 0:
+        return None
+    topo = "dual_stripline" if (idx - 1 >= 0 and types.get(ordered[idx - 1], "signal") == "signal") or (idx + 1 < len(ordered) and types.get(ordered[idx + 1], "signal") == "signal") else "stripline"
+    return {**em_reference.stripline_z0(width_um, copper_um, h_below * 1000.0, h_above * 1000.0, er), "topology": topo}
+
+
 def _unread_net_2d(p: Project, net: str, target: float, f_hz: float, eps: float) -> dict | None:
     """A net circuitRF can't read, in the 2D reference solver at its own width. None if there's no copper or no EM setup to read it by."""
     cfg = p.section("em")
-    if not cfg.get("signal_layer") or not cfg.get("gap_um"):
+    if not cfg.get("signal_layer"):
         return None
     board = Board(p.board)
-    segs = [t for t in board.tracks if t.net == net and t.kind == "segment" and t.layer == cfg["signal_layer"]]
+    lyr = cfg["signal_layer"]
+    segs = [t for t in board.tracks if t.net == net and t.kind in ("segment", "arc") and t.layer == lyr]
     if not segs:
         return None
     longest = {}
     for s in segs:
-        longest[s.width] = longest.get(s.width, 0.0) + math.hypot(s.end[0] - s.start[0], s.end[1] - s.start[1])
+        longest[s.width] = longest.get(s.width, 0.0) + s.length_mm()
     width = max(longest, key=longest.get)
-    z = _em_reference(board, {**cfg, "width_um": width * 1000})["z0_ohm"]
+    if cfg.get("gap_um"):
+        res = _em_reference(board, {**cfg, "width_um": width * 1000})
+    else:
+        res = _solve_2d_for_layer(board, lyr, width * 1000.0, _dielectric_er(board),
+                                  copper_um=board.copper_thickness_um().get(lyr, 35.0))
+        if res is None:
+            return None
+    z = res["z0_ohm"]
     length_um = sum(longest.values()) * 1000
     return {"net": net, "width_mm": width, "length_um": round(length_um, 1), "z0_ohm": z,
+            "model": "quasi_tem_2d_laplace",
             "rl_db": round(section_rl_db(z, length_um, f_hz, eps, target), 1)}
 
 
@@ -728,11 +829,104 @@ def _pad_land(p: Project, net: str, x_um: float, y_um: float, within_mm: float =
     return f", on the land of {min(near)[2]}" if near else ""
 
 
-@check("impedance", "verify", version=3, tools=("circuitrf",))
+@check("impedance_2d", "verify", version=1)
+def impedance_2d(p: Project) -> Outcome:
+    """Zero-dependency 2D quasi-TEM Laplace impedance check (microstrip, CPWG, stripline, dual-stripline, diff pairs)."""
+    from . import em_reference
+
+    board = Board(p.board)
+    rf_cfg = p.section("rf")
+    imp = rf_cfg.get("impedance") or {}
+    hdi_cfg = p.section("hdi")
+    target = float(imp.get("target", 50.0))
+    tol = float(imp.get("tol", 10.0))
+    er = float(imp.get("er") or _dielectric_er(board))
+    gap_um = float(p.section("em").get("gap_um")) if p.section("em").get("gap_um") else None
+    thick = board.copper_thickness_um()
+    ordered = board.copper_layers()
+    gaps = board.dielectric_gaps_mm()
+    types = board.copper_layer_types()
+
+    rows = []
+    findings = []
+    se_nets = imp.get("nets") or (_chain_nets(p) if rf_cfg.get("chains") else [])
+    for net in se_nets:
+        segs = [t for t in board.tracks if t.net == net and t.kind in ("segment", "arc")]
+        if not segs:
+            continue
+        by_lw: dict[tuple[str, float], float] = {}
+        for s in segs:
+            by_lw[(s.layer, s.width)] = by_lw.get((s.layer, s.width), 0.0) + s.length_mm()
+        lyr, w_mm = max(by_lw, key=by_lw.get)
+        res = _solve_2d_for_layer(board, lyr, w_mm * 1000.0, er, gap_um=gap_um, copper_um=thick.get(lyr, 35.0))
+        if res is None:
+            continue
+        z0 = float(res["z0_ohm"])
+        rows.append({"net": net, "layer": lyr, "width_mm": w_mm, "topology": res["topology"], "z0_ohm": z0, "model": "quasi_tem_2d_laplace"})
+        if not target * (1.0 - tol / 100.0) <= z0 <= target * (1.0 + tol / 100.0):
+            findings.append(Finding(
+                f"impedance_2d:{net}:out_of_tol",
+                f"{net} ({lyr}, {w_mm:.3f} mm, {res['topology']}): quasi-TEM 2D Z0={z0:.2f} ohm outside {target:g} +/- {tol:g}%",
+                "warning",
+            ))
+
+    dp_rows = []
+    for pair in hdi_cfg.get("diff_pairs") or ():
+        pos, neg = str(pair.get("pos", "")), str(pair.get("neg", ""))
+        z_target = float(pair.get("z_diff_ohm", 100.0))
+        dp_tol = float(pair.get("tol_pct", 10.0))
+        segs_p = [t for t in board.tracks if t.net == pos and t.kind in ("segment", "arc")]
+        if not segs_p or not neg:
+            continue
+        lyr = segs_p[0].layer
+        w_um = segs_p[0].width * 1000.0
+        g_um = float(pair.get("gap_mm", 0.15)) * 1000.0
+        if lyr not in ordered or len(ordered) < 2:
+            continue
+        idx = ordered.index(lyr)
+        if idx in (0, len(ordered) - 1):
+            h_b = float(gaps.get((ordered[0], ordered[1]) if idx == 0 else (ordered[-2], ordered[-1]), 0.15)) * 1000.0
+            dres = em_reference.diff_pair_z("microstrip", w_um, g_um, thick.get(lyr, 35.0), h_b, er)
+        else:
+            hb = 0.0
+            for k in range(idx - 1, -1, -1):
+                hb += float(gaps.get((ordered[k], ordered[k + 1]), 0.15))
+                if types.get(ordered[k], "signal") != "signal" or k == 0:
+                    break
+            ha = 0.0
+            for k in range(idx, len(ordered) - 1):
+                ha += float(gaps.get((ordered[k], ordered[k + 1]), 0.15))
+                if types.get(ordered[k + 1], "signal") != "signal" or k + 1 == len(ordered) - 1:
+                    break
+            dres = em_reference.diff_pair_z("dual_stripline", w_um, g_um, thick.get(lyr, 35.0), hb * 1000.0, er, h_above_um=ha * 1000.0)
+        zdiff = float(dres["z_diff_ohm"])
+        dp_rows.append({"name": pair.get("name") or f"{pos}/{neg}", "layer": lyr, **dres})
+        if not z_target * (1.0 - dp_tol / 100.0) <= zdiff <= z_target * (1.0 + dp_tol / 100.0):
+            findings.append(Finding(
+                f"impedance_2d:{pair.get('name') or pos}:diff_out_of_tol",
+                f"{pair.get('name') or pos} ({lyr}): quasi-TEM 2D Zdiff={zdiff:.2f} ohm outside {z_target:g} +/- {dp_tol:g}%",
+                "warning",
+            ))
+
+    inputs = {**_files(p, p.board, p.project_file), **(_chain_files(p) if rf_cfg.get("chains") else {})}
+    metrics = {"model": "quasi_tem_2d_laplace", "single_ended": rows, "diff_pairs": dp_rows}
+    return Outcome(inputs, metrics, findings)
+
+
+@check("impedance", "verify", version=4, tools=("circuitrf",))
 def impedance(p: Project) -> Outcome:
     """circuitRF cross-section Z0 on the real copper; each local dip is priced as return loss at the top of band."""
     cfg = p.section("rf")
     imp = cfg.get("impedance") or {}
+    tp = toolchain.paths()
+    if imp.get("allow_2d_fallback") and not (shutil.which(str(tp.get("circuitrf") or "")) or Path(str(tp.get("circuitrf") or "")).exists()):
+        fb = impedance_2d(p)
+        fb.findings.append(Finding(
+            "impedance:full_wave_absent",
+            "circuitRF unavailable; fell back to quasi-TEM 2D Laplace pre-check (full-wave EM sign-off has NOT run)",
+            "warning",
+        ))
+        return fb
     target, tol = imp.get("target", 50), imp.get("tol", 10)
     f_hz = float(imp.get("max_freq_ghz", 3.0)) * 1e9
     min_rl = float(imp.get("min_section_rl_db", 20))
@@ -1133,266 +1327,6 @@ def net_file_name(net: str, suffix: str, taken: set[str]) -> str:
         name = f"{stem}-{hashlib.sha256(net.encode()).hexdigest()[:8]}{suffix}"
     taken.add(name.lower())
     return name
-
-
-def _rule_profile(p: Project) -> tuple[Path, dict]:
-    cfg = p.section("rules")
-    pack = Path(cfg.get("pack") or toolchain.paths()["rule_pack"]).expanduser()
-    profile = pack / cfg.get("profile", "manufacture/summit_standard.yaml")
-    if not profile.exists():
-        # Said plainly, since a bare FileNotFoundError reads like a fault in the board rather than a missing install.
-        raise toolchain.ToolMissing(f"no fabricator rule profile at {profile}. Install the rule pack. Set rule_pack in the toolchain config, "
-                                    "or rules.pack and rules.profile in edaloop.yaml. `edaloop doctor` says what it found")
-    return pack, yaml.safe_load(profile.read_text())
-
-
-_PAPER_SIZES_MM = {
-    "A5": (210.0, 148.0),
-    "A4": (297.0, 210.0),
-    "A3": (420.0, 297.0),
-    "A2": (594.0, 420.0),
-    "A1": (841.0, 594.0),
-    "A0": (1189.0, 841.0),
-    "A": (279.4, 215.9),
-    "B": (431.8, 279.4),
-    "C": (558.8, 431.8),
-    "D": (863.6, 558.8),
-}
-_GUARDED_DRC_RULES = (
-    "annular_width",
-    "clearance",
-    "copper_edge_clearance",
-    "courtyards_overlap",
-    "drill_out_of_range",
-    "hole_clearance",
-    "lib_footprint_issues",
-    "lib_footprint_mismatch",
-    "missing_courtyard",
-    "silk_edge_clearance",
-    "silk_over_copper",
-    "silk_overlap",
-    "text_height",
-    "text_thickness",
-    "track_not_centered_on_via",
-    "track_width",
-    "unconnected_items",
-)
-
-
-def _kicad_3d_dirs() -> list[Path]:
-    from . import boardgen
-    dirs: list[Path] = []
-    for env_k in ("KICAD11_3DMODEL_DIR", "KICAD10_3DMODEL_DIR", "KICAD9_3DMODEL_DIR", "KICAD8_3DMODEL_DIR", "KICAD_3DMODEL_DIR"):
-        if os.environ.get(env_k):
-            p = Path(os.environ[env_k]).expanduser()
-            if p.is_dir() and p not in dirs:
-                dirs.append(p)
-    for fp_root in boardgen.standard_libs():
-        cand = Path(fp_root).parent / "3dmodels"
-        if cand.is_dir() and cand not in dirs:
-            dirs.append(cand)
-    for fallback in (Path("/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels"), Path("/opt/homebrew/share/kicad/3dmodels"), Path("/usr/share/kicad/3dmodels")):
-        if fallback.is_dir() and fallback not in dirs:
-            dirs.append(fallback)
-    return dirs
-
-
-def _resolve_model_path(raw: str, prj_dir: Path, model_dirs: list[Path]) -> Path | None:
-    if "${KIPRJMOD}" in raw:
-        p = Path(raw.replace("${KIPRJMOD}", str(prj_dir))).expanduser()
-        return p if p.is_file() else None
-    m = re.match(r"^\$\{([A-Za-z0-9_]+)\}/(.*)$", raw)
-    if m:
-        var, rel = m.group(1), m.group(2)
-        if os.environ.get(var):
-            cand = Path(os.environ[var]).expanduser() / rel
-            if cand.is_file():
-                return cand
-        if "3DMODEL_DIR" in var and var.startswith("KICAD"):
-            for d in model_dirs:
-                cand = d / rel
-                if cand.is_file():
-                    return cand
-        return None
-    p = Path(raw).expanduser()
-    if not p.is_absolute():
-        p = prj_dir / p
-    return p if p.is_file() else None
-
-
-def _parse_fp_lib_table(tbl_path: Path) -> dict[str, Path]:
-    from .pcbfile import parse_sexpr
-    if not tbl_path.is_file():
-        return {}
-    prj_dir = tbl_path.parent
-    try:
-        root = parse_sexpr(tbl_path.read_text(errors="replace"))
-    except Exception:  # noqa: BLE001
-        return {}
-    items = root[1:] if isinstance(root, list) and root and root[0] == "fp_lib_table" else (root if isinstance(root, list) else [])
-    out: dict[str, Path] = {}
-    for ch in items:
-        if not (isinstance(ch, list) and ch and ch[0] == "lib"):
-            continue
-        kv = {str(c[0]): str(c[1]) for c in ch[1:] if isinstance(c, list) and len(c) >= 2}
-        nm, uri = kv.get("name", ""), kv.get("uri", "")
-        if not nm or not uri:
-            continue
-        if "${KIPRJMOD}" in uri:
-            out[nm] = Path(uri.replace("${KIPRJMOD}", str(prj_dir))).resolve()
-        elif not uri.startswith("${"):
-            p = Path(uri).expanduser()
-            out[nm] = (p if p.is_absolute() else (prj_dir / p)).resolve()
-    return out
-
-
-def _board_edge_bounds(tree: list) -> tuple[float, float, float, float] | None:
-    pts: list[tuple[float, float]] = []
-    for n in tree:
-        if not (isinstance(n, list) and n and n[0] in ("gr_rect", "gr_line", "gr_poly", "gr_arc")):
-            continue
-        lyr = next((str(c[1]) for c in n[1:] if isinstance(c, list) and len(c) >= 2 and c[0] == "layer"), "")
-        if lyr != "Edge.Cuts":
-            continue
-        for c in n[1:]:
-            if isinstance(c, list) and len(c) >= 3 and c[0] in ("start", "end", "mid", "xy"):
-                pts.append((float(c[1]), float(c[2])))
-            elif isinstance(c, list) and c and c[0] == "pts":
-                for pt in c[1:]:
-                    if isinstance(pt, list) and len(pt) >= 3 and pt[0] == "xy":
-                        pts.append((float(pt[1]), float(pt[2])))
-    if not pts:
-        return None
-    return min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
-
-
-def _paper_dims_mm(tree: list) -> tuple[str, float, float] | None:
-    pnode = next((n for n in tree if isinstance(n, list) and len(n) >= 2 and n[0] == "paper"), None)
-    if not pnode:
-        return None
-    kind = str(pnode[1])
-    portrait = "portrait" in [str(x).lower() for x in pnode[2:]]
-    if kind == "User" and len(pnode) >= 4:
-        return "User", float(pnode[2]), float(pnode[3])
-    if kind in _PAPER_SIZES_MM:
-        w, h = _PAPER_SIZES_MM[kind]
-        return (kind, h, w) if portrait else (kind, w, h)
-    return None
-
-
-def _smd_pads_with_rot(board: Board) -> tuple[list[dict], dict[str, dict[str, float]]]:
-    """Return single-sided SMD copper pads in exact local frame (`w`, `h`, `rot`) and per-footprint paste totals."""
-    from .pcbfile import _child, _val, footprint_pose
-    numbered = {x[1]: x[2] for x in board.tree if isinstance(x, list) and x and x[0] == "net" and len(x) > 2}
-    pads_out: list[dict] = []
-    paste_area_by_ref: dict[str, dict[str, float]] = {}
-    for fp in board.tree:
-        if not (isinstance(fp, list) and fp and fp[0] == "footprint"):
-            continue
-        fx, fy, frot = footprint_pose(fp)
-        props = [x for x in fp if isinstance(x, list) and x and x[0] == "property" and len(x) > 2 and x[1] == "Reference"]
-        ref = props[0][2] if props else (_val(fp, "fp_text") or "?")
-        th = math.radians(frot)
-        for pad in (x for x in fp if isinstance(x, list) and x and x[0] == "pad"):
-            layers_nd = _child(pad, "layers")
-            layers = [str(l) for l in (layers_nd[1:] if layers_nd else [])]
-            size = _child(pad, "size")
-            if not size or len(size) < 3:
-                continue
-            w, h = float(size[1]), float(size[2])
-            if ("F.Paste" in layers or "B.Paste" in layers) and not any(l.endswith(".Cu") for l in layers):
-                side = "F" if "F.Paste" in layers else "B"
-                paste_area_by_ref.setdefault(ref, {})[side] = paste_area_by_ref.get(ref, {}).get(side, 0.0) + w * h
-                continue
-            copper = [l for l in layers if l.endswith(".Cu")]
-            if not copper or (("F.Cu" in copper) == ("B.Cu" in copper)):
-                continue
-            pat = _child(pad, "at")
-            px, py = float(pat[1]), float(pat[2])
-            prot = float(pat[3]) if len(pat) > 3 else frot
-            n = _child(pad, "net")
-            net_name = numbered.get(n[-1], n[-1]) if n else ""
-            pads_out.append({
-                "ref": ref,
-                "name": f"{ref}.{pad[1]}",
-                "net": net_name,
-                "x": round(fx + px * math.cos(th) + py * math.sin(th), 5),
-                "y": round(fy - px * math.sin(th) + py * math.cos(th), 5),
-                "w": w,
-                "h": h,
-                "rot": prot,
-                "shape": str(pad[3] if len(pad) > 3 else "rect"),
-                "layers": copper,
-                "paste_layers": [l for l in layers if l in ("F.Paste", "B.Paste")],
-            })
-    return pads_out, paste_area_by_ref
-
-
-def _rot_pad_edge_dist(pad: dict, vx: float, vy: float) -> float:
-    """Exact distance from point `(vx, vy)` to the rotated pad rectangle (0.0 inside copper)."""
-    t = math.radians(pad["rot"])
-    dx, dy = vx - pad["x"], vy - pad["y"]
-    u = dx * math.cos(t) - dy * math.sin(t)
-    v = dx * math.sin(t) + dy * math.cos(t)
-    if pad.get("shape") == "circle":
-        return max(0.0, math.hypot(u, v) - min(pad["w"], pad["h"]) / 2.0)
-    return math.hypot(max(abs(u) - pad["w"] / 2.0, 0.0), max(abs(v) - pad["h"] / 2.0, 0.0))
-
-
-def audit_high_current_via_bottlenecks(
-    board: Board,
-    nets_cfg: dict[str, dict | float] | list[dict],
-    *,
-    min_current_a: float = 2.0,
-    min_vias: int = 2,
-    max_a_per_via: float = 1.5,
-) -> tuple[dict, list[tuple[str, str, str]]]:
-    """Audit high-current nets transitioning layers for single-via or under-paralleled via bottlenecks."""
-    by_net_vias: dict[str, list] = {}
-    by_net_layers: dict[str, set[str]] = {}
-    for t in board.tracks:
-        if not t.net:
-            continue
-        if t.kind == "via":
-            by_net_vias.setdefault(t.net, []).append(t)
-        elif t.layer:
-            by_net_layers.setdefault(t.net, set()).add(t.layer)
-    for z in board.zones():
-        if not z["is_keepout"] and z["net"]:
-            by_net_layers.setdefault(z["net"], set()).update(z["layers"])
-
-    entries: list[tuple[str, dict]] = []
-    if isinstance(nets_cfg, dict):
-        for net, spec in nets_cfg.items():
-            entries.append((str(net), spec if isinstance(spec, dict) else {"current_a": float(spec)}))
-    else:
-        for row in nets_cfg or ():
-            if isinstance(row, dict) and row.get("net"):
-                entries.append((str(row["net"]), row))
-
-    findings: list[tuple[str, str, str]] = []
-    summary: dict[str, dict] = {}
-    for net, spec in entries:
-        amps = float(spec.get("current_a", spec.get("amps", 0.0)) or 0.0)
-        req_vias = max(int(spec.get("min_vias", min_vias)), math.ceil(amps / float(spec.get("max_a_per_via", max_a_per_via))) if amps > 0 else 0)
-        vcount = len(by_net_vias.get(net, ()))
-        layers_used = sorted(by_net_layers.get(net, set()))
-        needs_check = vcount > 0 or len(layers_used) > 1 or bool(spec.get("require_vias", False))
-        summary[net] = {"current_a": amps, "vias": vcount, "required_vias": req_vias, "layers": layers_used}
-        if needs_check and (amps >= float(spec.get("min_current_a", min_current_a)) or "min_vias" in spec) and vcount < req_vias:
-            findings.append((
-                "rules:single_via_bottleneck",
-                f"{net}: {amps:g} A rail has {vcount} via(s), below required {req_vias} parallel vias",
-                "error",
-            ))
-    return summary, findings
-
-
-def _rule_digest(p):
-    pack, std = _rule_profile(p)
-    files = [pack / "manufacture" / (name + "_rules.yaml") for name in
-             ("pcb_layout", "drc", "drawing_sheet", "footprint_library", "model_3d")]
-    return _digest([std, p.section("rules"), [sha_file(f) if f.is_file() else ABSENT for f in files]])
 
 
 @check("rules", "verify", version=7, tools=("kicad_cli", "ocp"))
@@ -1911,169 +1845,6 @@ def rules(p: Project) -> Outcome:
 
 # ---------------------------------------------------------------- simulate
 
-def _zc(s2p: Path, length_mm: float, f_hz: float) -> tuple[float, float, float]:
-    """Characteristic impedance, effective permittivity and insertion loss of a uniform line."""
-    n = skrf.Network(str(s2p))
-    i = int(np.argmin(abs(n.f - f_hz)))
-    s11, s21 = n.s[i, 0, 0], n.s[i, 1, 0]
-    z0 = np.real(n.z0[i, 0])
-    zc = z0 * np.sqrt(((1 + s11) ** 2 - s21 ** 2) / ((1 - s11) ** 2 - s21 ** 2))
-    zc = zc if zc.real > 0 else -zc
-    gl = np.arccosh((1 - s11 ** 2 + s21 ** 2) / (2 * s21))
-    beta = abs(gl.imag) / (length_mm * 1e-3)
-    return (float(abs(zc)), float((beta * 299792458.0 / (2 * np.pi * n.f[i])) ** 2),
-            float(-20 * np.log10(abs(s21))))
-
-
-def _coupon(p: Project, cfg: dict, ws: Path) -> str:
-    """Write a straight line coupon with the board's own stackup and cross-section."""
-    tp = toolchain.paths()
-    cells = p.work / "em_cells"
-    shutil.rmtree(cells, ignore_errors=True)
-    toolchain.run([tp["circuitrf"], "convert", toolchain.at_poses(p.board, p.work / "at_poses"), "-o", cells, "--to", "clay"],
-                  env=toolchain.circuitrf_env(), timeout=600)
-    tech_src = toolchain.glob_one(str(cells / "**" / "*.ctech")) or toolchain.glob_one(str(cells / "*.ctech"))
-    if not tech_src:
-        import glob
-        hits = glob.glob(str(cells / "**" / "*.ctech"), recursive=True)
-        tech_src = hits[0] if hits else None
-    if not tech_src:
-        raise RuntimeError("the circuitRF import produced no technology file")
-    tech = json.loads(Path(tech_src).read_text())
-    signal, ground = cfg["signal_layer"], cfg["ground_layer"]
-    key = {}
-    for lyr in tech["Stackup"]["Layers"]:
-        if lyr.get("Kind") == "Conductor" and lyr["Name"] in (signal, ground):
-            key[lyr["Name"]] = lyr["DrawingLayers"][0]["Layer"]
-        lyr["IsGroundReference"] = lyr["Name"] == ground     # the import never marks it
-    if len(key) != 2:
-        raise RuntimeError(f"layers {signal} and {ground} are not both in the stackup")
-    (ws / "cells" / "COUPON" / "layout").mkdir(parents=True)
-    (ws / "em").mkdir()
-    (ws / ".cws").write_text(json.dumps({"FormatVersion": 2, "LibraryRefs": [], "KnownFiles": []}))
-    (ws / "cells" / "tech.ctech").write_text(json.dumps(tech))
-    (ws / "cells" / "COUPON" / ".ccell").write_text(json.dumps(
-        {"FormatVersion": 1, "Parameters": [], "PrimaryLayout": "COUPON.clay", "IsTestBench": False,
-         "Terminals": [], "NumPorts": 0}))
-    w, gap, side, length = (float(cfg[k]) for k in ("width_um", "gap_um", "side_um", "length_um"))
-    um = 1000
-    h = w / 2
-    lsig, lgnd = key[signal], key[ground]
-
-    def rect(layer, x0, y0, x1, y1, net):
-        pts = [x0, y0, x1, y0, x1, y1, x0, y1]
-        return {"$type": "Poly", "Xy": [int(v * um) for v in pts],
-                "Layer": {"Layer": layer, "Datatype": 0}, "Net": net}
-    shapes = [
-        {"$type": "Path", "Xy": [0, 0, 0, int(length * um)], "Width": int(w * um), "End": "Flush",
-         "Layer": {"Layer": lsig, "Datatype": 0}, "Net": "SIG"},
-        rect(lsig, -(h + gap + side), 0, -(h + gap), length, "GND"),
-        rect(lsig, h + gap, 0, h + gap + side, length, "GND"),
-        rect(lgnd, -(h + gap + side), 0, h + gap + side, length, "GND"),
-        {"$type": "Label", "Layer": {"Layer": lsig, "Datatype": 0}, "X": 0, "Y": int(length * um), "Text": "1",
-         "Height": 400000, "IsPort": True, "PortDirection": "R270"},
-        {"$type": "Label", "Layer": {"Layer": lsig, "Datatype": 0}, "X": 0, "Y": 0, "Text": "2",
-         "Height": 400000, "IsPort": True, "PortDirection": "R90"},
-    ]
-    (ws / "cells" / "COUPON" / "layout" / "COUPON.clay").write_text(json.dumps(
-        {"FormatVersion": 1, "DbuPerMicron": 1000, "DisplayUnit": "Um", "SnapDbu": 0, "AngleMode": "AnyAngle",
-         "TechRef": "../../tech.ctech", "Shapes": shapes, "Instances": []}))
-    return "cells/COUPON/layout/COUPON.clay"
-
-
-def _em_setup(name: str, layout: str, solver: dict, fmin: float, fmax: float) -> dict:
-    kind = solver["solver"]
-    cem = {"FormatVersion": 1, "Name": name, "LayoutRef": layout,
-           "Frequency": {"StartExpr": str(fmin), "StopExpr": str(fmax), "StepExpr": "", "NumPoints": 21,
-                         "Mode": "PointCount", "Kind": "Linear", "StartUnit": "GHz", "StopUnit": "GHz",
-                         "StepUnit": "Hz"},
-           "Solver3D": {"openems": "OpenEms", "palace": "Palace", "emerge": "Emerge"}[kind],
-           "AirBox": {k: {"PaddingUm": 1500} for k in ("XMin", "XMax", "YMin", "YMax", "ZMin", "ZMax")}}
-    if kind == "palace":
-        cem["Palace"] = {"Quality": solver.get("quality", "Standard")}
-    elif kind == "emerge":
-        cem["EMerge"] = {"Quality": solver.get("quality", "Standard")}
-        if solver.get("adaptive_mesh"):
-            cem["EMerge"]["AdaptiveMesh"] = solver["adaptive_mesh"]
-    else:
-        cem["OpenEms"] = {"CellsPerWavelength": solver.get("cells_per_wavelength", 40), "MinCellUm": solver.get("min_cell_um", 8)}
-    return cem
-
-
-def _solver_label(s: dict) -> str:
-    label = f"{s['solver']}_{s.get('quality', s.get('cells_per_wavelength', 40))}"
-    return f"{label}_amr{s['adaptive_mesh']}" if s.get("adaptive_mesh") else label
-
-
-_GEOMETRY_KEYS = ("signal_layer", "ground_layer", "width_um", "gap_um", "side_um", "length_um", "fmin_ghz", "fmax_ghz")
-
-
-def _em_workspace(p: Project, cfg: dict, board: Board) -> Path:
-    """The workspace is keyed on geometry alone, so adding or refining one solver reruns only that one."""
-    geometry = {k: cfg.get(k) for k in _GEOMETRY_KEYS}
-    ws = p.work / "em" / _digest([geometry, board.stackup_digest()])[:12]
-    if not (ws / ".cws").exists():
-        shutil.rmtree(ws, ignore_errors=True)
-        ws.mkdir(parents=True)
-        _coupon(p, cfg, ws)
-    return ws
-
-
-def _coupon_cache_dir(cfg: dict, board: Board) -> Path:
-    """Global coupon result cache keyed by coupon geometry and board stackup, shared across projects."""
-    base = Path(os.environ["EDALOOP_COUPON_CACHE"]).expanduser() if os.environ.get("EDALOOP_COUPON_CACHE") else (toolchain.CACHE / "coupons")
-    geometry = {k: cfg.get(k) for k in _GEOMETRY_KEYS}
-    return base / _digest([geometry, board.stackup_digest()])[:16]
-
-
-def _solver_refusal(text: str) -> str:
-    """circuitRF's own reason for writing nothing, its last `Refused:` line, said first. The log's tail, which follows, starts
-    wherever 800 characters back falls, often mid-word, and a summary cut short keeps only its start."""
-    line = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip().startswith("Refused:")), "")
-    if not line:
-        return ""
-    head = ". ".join(line.split(". ")[:2]).rstrip(".")
-    return f"{head[:300]}. Log: "
-
-
-def _em_run(p: Project, cfg: dict, ws: Path, label: str, layout: str, s: dict, cache_dir: Path | None = None) -> tuple[Path, float | None]:
-    """One solver setup. A finished result (local or cached globally for identical coupons) is reused."""
-    tp = toolchain.paths()
-    cem_cfg = _em_setup(label, layout, s, cfg.get("fmin_ghz", 1), cfg.get("fmax_ghz", 5))
-    cem = ws / "em" / f"{label}.cem"
-    if not cem.exists():
-        cem.write_text(json.dumps(cem_cfg, indent=1))
-
-    def result():
-        return next(iter(sorted((ws / "results").glob(f"{label}.*.s2p"))), None) if (ws / "results").exists() else None
-    s2p = result()
-    if s2p is not None:
-        return s2p, None
-    cached = cache_dir / f"{label}.{_digest(cem_cfg)[:12]}.s2p" if cache_dir is not None else None
-    if cached is not None and cached.is_file():
-        (ws / "results").mkdir(parents=True, exist_ok=True)
-        dst = ws / "results" / f"{label}.cached.s2p"
-        shutil.copy2(cached, dst)
-        return dst, None
-    t0 = time.time()
-    r = toolchain.run([tp["circuitrf"], "em", cem], cwd=ws, env=toolchain.circuitrf_env(), timeout=int(cfg.get("timeout_s", 7200)))
-    (p.work / f"em_{label}.log").write_text(r.stdout + r.stderr)
-    # Beside the result as well, since several hops can run at once and the shared log only holds the last.
-    (ws / f"{label}.log").write_text(r.stdout + r.stderr)
-    s2p = result()
-    if s2p is None:
-        text = r.stdout + r.stderr
-        # Said first, since the tail of the log is mid-solve and doesn't say why it stopped. Code 137 is SIGKILL, most often the kernel out of memory.
-        why = "the solver was killed by the system (code 137), most likely out of memory. " if r.returncode == 137 or "exited with code 137" in text else ""
-        raise RuntimeError(f"{label}: solver produced no result: {why}{_solver_refusal(text)}{text.strip()[-800:]}")
-    if cached is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp = cache_dir / f".{label}.{os.getpid()}.tmp"
-        shutil.copy2(s2p, tmp)
-        os.replace(tmp, cached)
-    return s2p, round(time.time() - t0, 1)
-
-
 REFERENCE_AGREES_PCT = 2.0
 
 
@@ -2320,7 +2091,7 @@ def spice_benches(p: Project) -> Outcome:
                    metrics, findings, {}, artifacts)
 
 
-@check("hdi", "verify", needs_board=True, version=5)
+@check("hdi", "verify", needs_board=True, version=6)
 def hdi_audit(p: Project) -> Outcome:
     """Audit HDI microvia/buried-via rules, differential-pair length/skew/co-layer/via-budget, DRU max gap, and zone priority collisions."""
     from . import hdi
@@ -2407,7 +2178,47 @@ def pin_contracts_check(p: Project) -> Outcome:
     return Outcome(inputs, metrics, findings)
 
 
-@check("pdn", "verify", needs_board=True, version=1)
+@check("emi", "verify", needs_board=True, version=1)
+def emi_check(p: Project) -> Outcome:
+    """Analytical EMI pre-compliance screen (hot-loop area, inner switch nodes, slot crossings, perimeter stitching, edge setback, moats)."""
+    from . import emi
+
+    board = Board(p.board)
+    emi_cfg = p.section("emi")
+    hdi_cfg = p.section("hdi")
+    route_cfg = p.section("route")
+    rf_cfg = p.section("rf")
+    iso_cfg = p.section("isolation")
+    rf_nets = set(_chain_nets(p)) if rf_cfg.get("chains") and (p.root / rf_cfg["chains"]).exists() else set()
+    clock_raw = emi_cfg.get("clock_nets") if "clock_nets" in emi_cfg else route_cfg.get("hsi_clocks")
+    clock_nets = {str(n) for n in clock_raw} if clock_raw else None
+    diff_pairs = list(hdi_cfg.get("diff_pairs") or hdi_cfg.get("hsi_pairs") or route_cfg.get("hsi_pairs") or [])
+    if not diff_pairs:
+        diff_pairs = None
+    moats = iso_cfg.get("barriers") if isinstance(iso_cfg, dict) else None
+    if not moats:
+        moats = emi_cfg.get("moats")
+    metrics, raw = emi.audit(
+        board,
+        emi_cfg,
+        rf_nets=rf_nets,
+        clock_nets=clock_nets,
+        diff_pairs=diff_pairs,
+        moats=moats,
+    )
+    findings = [Finding(fid, msg, sev) for fid, msg, sev in raw]
+    inputs = {
+        **_files(p, p.board),
+        **(_chain_files(p) if rf_cfg.get("chains") else {}),
+        "emi_config": _config(p, "emi_config"),
+        "hdi_config": _config(p, "hdi_config"),
+        "route_config": _config(p, "route_config"),
+        "isolation_config": _config(p, "isolation_config"),
+    }
+    return Outcome(inputs, metrics, findings)
+
+
+@check("pdn", "verify", needs_board=True, version=2)
 def pdn_check(p: Project) -> Outcome:
     """Frequency-domain PDN Z(f) vs Z_target analysis with capacitor loop inductance and anti-resonance peaks."""
     from . import pdn
@@ -2708,6 +2519,7 @@ CONFIG_DIGESTS = {
     "spice_config": _spice_digest,
     "hdi_config": lambda p: _digest(p.section("hdi")),
     "hsi_integrity_config": lambda p: _digest([p.section("hdi"), p.section("route")]),
+    "emi_config": lambda p: _digest(p.section("emi")),
     "pin_contracts_config": lambda p: _digest(p.section("pin_contracts")),
     "pdn_config": lambda p: _digest(p.section("pdn")),
     "part_lifecycle_config": lambda p: _digest(p.section("part_lifecycle")),
@@ -2803,244 +2615,3 @@ def requirements(p: Project) -> Outcome:
 
 
 # ---------------------------------------------------------------- release
-
-def withdrawn_waivers(p: Project, ev: Evidence) -> list[dict]:
-    """Findings this evidence counted as waived, whose waiver is no longer in the project, or has lapsed. The result can't stand without it."""
-    waivers = p.waivers()
-    return [f for f in ev.findings if f.get("waived_by") and not any(w.applies(f["id"], f["message"]) for w in waivers)]
-
-
-def gate_state(p: Project) -> list[dict]:
-    """The state of every check the project's gate requires, with staleness resolved now."""
-    latest = p.ledger.latest()
-    if not p.gate():
-        # Nothing gated is not the same as everything passing.
-        return [{"check": "gate", "stage": "release", "state": "empty", "when": "",
-                 "summary": "edaloop.yaml gates no checks, so no evidence stands behind a release. A person decides what the gate holds"}]
-    rows = []
-    for name in p.gate():
-        ev = latest.get(name)
-        if name not in REGISTRY:
-            rows.append({"check": name, "stage": "?", "state": "unknown", "when": "",
-                         "summary": f"{name} is gated in edaloop.yaml but no check has that name. See list_checks"})
-            continue
-        if ev is None:
-            state = "missing"
-        elif not current_inputs(p, ev) or withdrawn_waivers(p, ev):
-            state = "stale"
-        else:
-            state = ev.status
-        summary = ev.summary if ev else ""
-        if ev and withdrawn_waivers(p, ev):
-            summary = f"{summary}. It relied on a waiver that is no longer in edaloop.yaml"
-        rows.append({"check": name, "stage": REGISTRY[name]["stage"], "state": state, "summary": summary, "when": ev.when if ev else ""})
-    return rows
-
-
-def fab_notes(p: Project) -> str:
-    """The callout a fabricator needs to hold 50 ohm. A width only means something on the stackup it was solved for."""
-    bench = {}
-    described = p.root / "board_description.yaml"
-    if described.exists():
-        bench = yaml.safe_load(described.read_text())
-    stack = bench.get("stackup") or {}
-    copper = Board(p.board).copper_thickness_um()
-    reference = (p.section("route").get("reference_layers") or ["In1.Cu"])[0]
-    lines = [f"Fabrication notes for {p.name}", "", "Copper, um: " + ", ".join(f"{k} {v:g}" for k, v in copper.items())]
-    if stack:
-        lines.append("Dielectric, mm, top to bottom: " + ", ".join(f"{x:g}" for x in stack.get("dielectric_mm", [])))
-        lines.append(f"Relative permittivity: {stack.get('epsilon_r')}, loss tangent {stack.get('loss_tangent')}")
-    if bench.get("rf_line_width_mm"):
-        gap = (bench.get("layout") or {}).get("pour_clearance_mm", 0.3)
-        lines.append(f"Controlled impedance: 50 ohm CPWG on F.Cu, {bench['rf_line_width_mm']} mm trace, {gap} mm gap, referenced to {reference}.")
-    lines += ["Confirm this stackup before fabrication, or give the fabricator's own, so that the width can be solved again.", ""]
-    return "\n".join(lines)
-
-
-def review_pack(p: Project) -> dict:
-    """Everything a person needs to review the design, whatever the gate says. It holds no Gerbers, so it can't be sent to a fab by mistake."""
-    cli = toolchain.paths()["kicad_cli"]
-    out = p.root / "review"
-    shutil.rmtree(out, ignore_errors=True)
-    out.mkdir()
-    steps = [[cli, "pcb", "render", "--quality", "basic", "--width", "1800", "--height", "1800", "--side", "top", "-o", out / "board_top.png", p.board],
-             [cli, "pcb", "render", "--quality", "basic", "--width", "1800", "--height", "1800", "--side", "bottom", "-o", out / "board_bottom.png", p.board],
-             [cli, "pcb", "export", "pdf", "--layers", "F.Cu,F.SilkS,Edge.Cuts", "--mode-single", "-o", out / "board_front.pdf", p.board],
-             [cli, "pcb", "export", "pos", "--format", "csv", "--units", "mm", "-o", out / "positions.csv", p.board]]
-    if p.schematic:
-        steps += [[cli, "sch", "export", "pdf", "-o", out / "schematic.pdf", p.schematic],
-                  [cli, "sch", "export", "bom", "-o", out / "bom.csv", p.schematic]]
-    failed = []
-    for cmd in steps:
-        r = toolchain.run(cmd, timeout=600)
-        if r.returncode != 0:
-            failed.append(f"{cmd[1]} {cmd[2]}: {r.stderr.strip()[-200:]}")
-    (out / "fab_notes.txt").write_text(fab_notes(p))
-    try:
-        from . import docs_lab, jobset
-        rf_nets = set(_chain_nets(p)) if p.section("rf").get("chains") and (p.root / p.section("rf")["chains"]).exists() else set()
-        pwr_nets = {str(r.get("net")) for r in (p.section("power").get("rails") or []) if r.get("net")}
-        docs_lab.generate_docs_lab(
-            p.board,
-            out / "docs_lab",
-            rf_nets=rf_nets,
-            clock_nets=set(p.section("route").get("hsi_clocks") or ()),
-            power_nets=pwr_nets,
-            heights=p.section("mechanical").get("part_height_mm") or {},
-        )
-        jobset.write_jobset(out / f"{p.name}.kicad_jobset", p.name)
-    except Exception:  # noqa: BLE001 - optional supplemental docs shouldn't mask missing-kicad review exports
-        pass
-    rows = gate_state(p)
-    blockers = [{"check": r["check"], "state": r["state"], "summary": r["summary"]} for r in rows if r["state"] not in ("pass", "warn")]
-    warnings = [{"check": r["check"], "summary": r["summary"]} for r in rows if r["state"] == "warn"]
-    (out / "status.json").write_text(json.dumps({"name": p.name, "board_sha256": sha_file(p.board), "ready_to_release": not blockers,
-                                                 "blockers": blockers, "warnings": warnings, "export_failures": failed}, indent=1))
-    return {"folder": str(out.relative_to(p.root)), "files": sorted(x.name for x in out.iterdir()), "ready_to_release": not blockers,
-            "blockers": [b["check"] for b in blockers], "export_failures": failed}
-
-
-def _release_inputs(p, rows):
-    latest = p.ledger.latest()
-    evidence = {r["check"]: asdict(latest[r["check"]]) for r in rows if r["check"] in latest}
-    artifacts = [p.root / a for ev in evidence.values() for a in ev["artifacts"]]
-    if any(not a.is_file() for a in artifacts):
-        raise ValueError("Missing gate evidence artifact")
-    reviews = [p.root / path for path in p.section("release_evidence").values()]
-    files = _files(p, p.cfg_path, p.board, p.project_file, p.board.with_suffix(".kicad_dru"),
-                   p.schematic, rf_baseline_path(p), *artifacts, *reviews)
-    if any(key.endswith(".kicad_sch") and value == ABSENT for key, value in files.items()):
-        raise ValueError("Missing schematic sheet")
-    return {"files": files, "stackup": Board(p.board).stackup_digest(), "kicad_cli": tool_identity("kicad_cli"),
-            "evidence": evidence, "waivers": [w.__dict__ for w in p.waivers()]}
-
-
-def _blocked(reason):
-    return {"released": False, "blockers": [{"check": "export", "state": "error", "summary": reason}]}
-
-
-def release(p: Project) -> dict:
-    """Keep the last complete package until a new export passes all checks."""
-    from tempfile import TemporaryDirectory
-
-    rows = gate_state(p)
-    blockers = [r for r in rows if r["state"] not in ("pass", "warn")]
-    if blockers:
-        return {"released": False, "blockers": blockers}
-    try:
-        with TemporaryDirectory(dir=p.root) as tmp:
-            return _stage_release(p, rows, Path(tmp))
-    except (OSError, ValueError) as exc:
-        return _blocked(str(exc))
-
-
-def _stage_release(p, rows, stage):
-    inputs = _release_inputs(p, rows)
-    board_sha = inputs["files"][str(p.board.relative_to(p.root))]
-    scope = p.cfg.get("release_scope", "unspecified")
-    required = p.section("release_evidence")
-    if scope not in ("production", "quotation", "unspecified"):
-        return _blocked("Unknown release scope")
-    if scope == "production" and not {"review", "mechanical", "electrical"} <= required.keys():
-        return _blocked("Production requires review, mechanical and electrical evidence")
-    for role, path in required.items():
-        proof = json.loads((p.root / path).read_text())
-        if (not isinstance(proof, dict) or proof.get("board_sha256") != board_sha
-                or proof.get("role") != role or proof.get("status") != "pass" or not proof.get("reviewer")):
-            return _blocked(f"Missing or stale {role} approval")
-    from .export import clean_gerber_dir
-
-    out = stage / "release"
-    cli = toolchain.paths()["kicad_cli"]
-    (out / "gerbers").mkdir(parents=True, exist_ok=True)
-    clean_gerber_dir(out / "gerbers")
-    steps = [
-        [cli, "pcb", "export", "gerbers", "-o", f"{out}/gerbers/", p.board],
-        [cli, "pcb", "export", "drill", "-o", f"{out}/gerbers/", p.board],
-        [cli, "pcb", "export", "pos", "--format", "csv", "--units", "mm", "-o", out / "positions.csv", p.board],
-    ]
-    if p.schematic:
-        steps.append([cli, "sch", "export", "bom", "-o", out / "bom.csv", p.schematic])
-        steps.append([cli, "sch", "export", "pdf", "-o", out / "schematic.pdf", p.schematic])
-    missing = []
-    for cmd in steps:
-        before = set(out.rglob("*"))
-        try:
-            r = toolchain.run(cmd, timeout=600)
-        except (OSError, subprocess.SubprocessError) as e:
-            # An exporter that can't start is an error, and it mustn't leave a half-written release folder behind.
-            return {"released": False, "blockers": [{"check": "export", "state": "error", "summary": f"{type(e).__name__}: {e}"[:300]}]}
-        if r.returncode != 0:
-            return {"released": False, "blockers": [{"check": "export", "state": "error", "summary": r.stderr.strip()[-300:]}]}
-        created = [f for f in set(out.rglob("*")) - before if f.is_file() and f.stat().st_size]
-        target = Path(cmd[cmd.index("-o") + 1])
-        if target.is_dir():
-            pattern = r"\.(?:drl|xln)" if cmd[3] == "drill" else r"\.g(?:br|[tb][a-z]|[0-9]+|m[0-9]+)"
-            valid = any(f.parent == target and re.fullmatch(pattern, f.suffix.lower()) for f in created)
-        else:
-            valid = target in created
-        if not valid:
-            missing.append(cmd[3])
-    if _release_inputs(p, rows) != inputs or any(r["state"] not in ("pass", "warn") for r in gate_state(p)):
-        return {"released": False, "blockers": [{"check": "export", "state": "stale",
-                                                 "summary": "the board or the evidence changed while the files were exported, so they may not match. Run release again"}]}
-    if missing:
-        return _blocked("Missing or empty export: " + ", ".join(missing))
-    if len(inputs["evidence"]) != len(rows):
-        return _blocked("Missing gate evidence")
-    baseline = rf_baseline_path(p)
-    manifest = {**inputs, "name": p.name, "board_sha256": board_sha,
-                "rf_baseline_sha256": sha_file(baseline) if baseline.exists() else None,
-                "scope": p.cfg.get("release_scope", "unspecified"), "gate": rows,
-                "ungated": sorted(set(REGISTRY) - set(inputs["evidence"])),
-                "outputs": {str(f.relative_to(out)): sha_file(f) for f in out.rglob("*") if f.is_file()}}
-    (out / "MANIFEST.json").write_text(json.dumps(manifest, indent=1, default=str))
-    archive = stage / f"{p.name}_release.zip"
-    if archive.parent != stage:
-        return _blocked("Invalid archive name")
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(out.rglob("*")):
-            if f.is_file():
-                z.write(f, f.relative_to(out))
-    if _release_inputs(p, rows) != inputs or gate_state(p) != rows:
-        return _blocked("Release inputs changed during packaging")
-    previous = stage / "previous"
-    target = p.root / "release"
-    if target.exists():
-        target.rename(previous)
-    try:
-        out.rename(target)
-        archive.replace(p.root / archive.name)
-    except OSError:
-        if target.exists():
-            target.rename(out)
-        if previous.exists():
-            previous.rename(target)
-        raise
-    return {"released": True, "archive": archive.name, "board_sha256": board_sha,
-            "warnings": [r["check"] for r in rows if r["state"] == "warn"]}
-
-def verify_release(p: Project) -> dict:
-    """Compare both published copies to each other, the live project and the current gate."""
-    out = p.root / "release"
-    try:
-        rows = gate_state(p)
-        if any(row["state"] not in ("pass", "warn") for row in rows):
-            return {"valid": False, "reason": "Gate is no longer satisfied"}
-        data = json.loads((out / "MANIFEST.json").read_text())
-        inputs = _release_inputs(p, rows)
-        if (data["gate"] != rows or data["board_sha256"] != sha_file(p.board)
-                or data["scope"] != p.cfg.get("release_scope", "unspecified")
-                or any(_digest(data[key]) != _digest(value) for key, value in inputs.items())):
-            return {"valid": False, "reason": "Release inputs changed"}
-        files = {str(f.relative_to(out)): sha_file(f) for f in out.rglob("*") if f.is_file()}
-        with zipfile.ZipFile(p.root / f"{p.name}_release.zip") as z:
-            if (len(z.namelist()) != len(files) or set(z.namelist()) != set(files)
-                    or any(sha_bytes(z.read(k)) != v for k, v in files.items())):
-                return {"valid": False, "reason": "Archive differs from release directory"}
-        del files["MANIFEST.json"]
-        if not files or files != data["outputs"]:
-            return {"valid": False, "reason": "Export hashes changed"}
-        return {"valid": True, "scope": data["scope"], "outputs": len(files)}
-    except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as exc:
-        return {"valid": False, "reason": str(exc)}

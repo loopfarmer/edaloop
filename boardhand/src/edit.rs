@@ -322,15 +322,61 @@ pub fn segment_fields(
     ])
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn arc_fields(
+    b: &Board,
+    start: (f64, f64),
+    mid: (f64, f64),
+    end: (f64, f64),
+    width: f64,
+    layer: &str,
+    net: &str,
+    locked: bool,
+    uuid: &str,
+) -> Option<Vec<String>> {
+    let mut out = vec![
+        format!("(start {} {})", fmt_mm(start.0), fmt_mm(start.1)),
+        format!("(mid {} {})", fmt_mm(mid.0), fmt_mm(mid.1)),
+        format!("(end {} {})", fmt_mm(end.0), fmt_mm(end.1)),
+        format!("(width {})", fmt_mm(width)),
+    ];
+    if locked {
+        out.push("(locked yes)".to_string());
+    }
+    out.push(format!("(layer {})", quote(layer)));
+    out.push(net_field(b, b.net_form(), net)?);
+    out.push(id_field(b, uuid));
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn via_fields_typed(
+    b: &Board,
+    at: (f64, f64),
+    size: f64,
+    drill: f64,
+    layers: (&str, &str),
+    via_type: &str,
+    net: &str,
+    uuid: &str,
+) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(7);
+    match via_type {
+        "micro" => out.push("micro".to_string()),
+        "blind" | "buried" => out.push("blind".to_string()),
+        _ => {}
+    }
+    out.push(format!("(at {} {})", fmt_mm(at.0), fmt_mm(at.1)));
+    out.push(format!("(size {})", fmt_mm(size)));
+    out.push(format!("(drill {})", fmt_mm(drill)));
+    out.push(format!("(layers {} {})", quote(layers.0), quote(layers.1)));
+    out.push(net_field(b, b.net_form(), net)?);
+    out.push(id_field(b, uuid));
+    Some(out)
+}
+
 pub fn via_fields(b: &Board, at: (f64, f64), size: f64, drill: f64, layers: (&str, &str), net: &str, uuid: &str) -> Option<Vec<String>> {
-    Some(vec![
-        format!("(at {} {})", fmt_mm(at.0), fmt_mm(at.1)),
-        format!("(size {})", fmt_mm(size)),
-        format!("(drill {})", fmt_mm(drill)),
-        format!("(layers {} {})", quote(layers.0), quote(layers.1)),
-        net_field(b, b.net_form(), net)?,
-        id_field(b, uuid),
-    ])
+    via_fields_typed(b, at, size, drill, layers, "through", net, uuid)
 }
 
 fn pt(v: &Value) -> (f64, f64) {
@@ -411,6 +457,57 @@ pub fn track_add(args: &Value, hook: Hook<'_>) -> Reply {
     add_item(&path, &b, "segment", &fields, &uuid, &verify, hook)
 }
 
+pub fn arc_add(args: &Value, hook: Hook<'_>) -> Reply {
+    let (path, b) = match open_for_edit(args) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (start, mid, end) = (pt(&args["start"]), pt(&args["mid"]), pt(&args["end"]));
+    let width = args["width"].as_f64().unwrap_or(0.0);
+    let net = args["net"].as_str().unwrap_or("").to_string();
+    let layer_in = args["layer"].as_str().unwrap_or("");
+    let locked = args.get("locked").and_then(Value::as_bool).unwrap_or(false);
+    if to_nm(start.0) == to_nm(end.0) && to_nm(start.1) == to_nm(end.1) {
+        return Reply::refused(SRC, "invalid_argument", "end: an arc's end must differ from its start.")
+            .target(&path)
+            .with(json!({"field": "end"}));
+    }
+    let Some(layer) = b.resolve_copper(layer_in) else {
+        return Reply::refused(SRC, "unknown_layer", format!("'{layer_in}' isn't a copper layer of this board."))
+            .target(&path)
+            .revs(Some(&b.revision()), None);
+    };
+    if let Err(r) = resolve_net_or_refuse(&b, &path, &net) {
+        return r;
+    }
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let Some(fields) = arc_fields(&b, start, mid, end, width, &layer, &net, locked, &uuid) else {
+        return Reply::refused(SRC, "unknown_net", format!("No number for net '{net}'.")).target(&path);
+    };
+    let (u2, n2, l2) = (uuid.clone(), net.clone(), layer.clone());
+    let verify = move |nb: &Board| -> Result<Value, String> {
+        let found = track_by_uuid(nb, &u2);
+        let [tr] = found.as_slice() else { return Err(format!("{} items carry the new uuid", found.len())) };
+        let mid_ok = tr.mid.is_some_and(|m| near(m.0, mid.0) && near(m.1, mid.1));
+        let good = tr.kind == TrackKind::Arc
+            && tr.net.as_deref() == Some(&n2)
+            && tr.layers == [l2.clone()]
+            && near(tr.start.0, start.0)
+            && near(tr.start.1, start.1)
+            && mid_ok
+            && near(tr.end.0, end.0)
+            && near(tr.end.1, end.1)
+            && near(tr.width, width)
+            && tr.locked == locked;
+        if good {
+            Ok(json!({"changed": true, "item": track_json(tr)}))
+        } else {
+            Err("the new arc doesn't match the request".into())
+        }
+    };
+    add_item(&path, &b, "arc", &fields, &uuid, &verify, hook)
+}
+
 pub fn via_add(args: &Value, hook: Hook<'_>) -> Reply {
     let (path, b) = match open_for_edit(args) {
         Ok(v) => v,
@@ -419,6 +516,12 @@ pub fn via_add(args: &Value, hook: Hook<'_>) -> Reply {
     let at = pt(&args["position"]);
     let (size, drill) = (args["size"].as_f64().unwrap_or(0.0), args["drill"].as_f64().unwrap_or(0.0));
     let net = args["net"].as_str().unwrap_or("").to_string();
+    let via_type = args.get("via_type").and_then(Value::as_str).unwrap_or("through").to_string();
+    if !matches!(via_type.as_str(), "through" | "blind" | "buried" | "micro") {
+        return Reply::refused(SRC, "invalid_argument", format!("via_type: unsupported via type '{via_type}'."))
+            .target(&path)
+            .with(json!({"field": "via_type"}));
+    }
     if drill >= size {
         return Reply::refused(SRC, "invalid_argument", format!("drill: the drill {drill} must be smaller than the size {size}."))
             .target(&path)
@@ -428,17 +531,54 @@ pub fn via_add(args: &Value, hook: Hook<'_>) -> Reply {
         return r;
     }
     let copper = b.copper_layers();
-    let (Some(first), Some(last)) = (copper.first().map(|l| l.name.clone()), copper.last().map(|l| l.name.clone())) else {
-        return Reply::refused(SRC, "unknown_layer", "The board lists no copper layers.").target(&path);
-    };
-    if first == last {
-        return Reply::refused(SRC, "unknown_layer", "A via needs two copper layers, and this board has one.").target(&path);
+    if copper.len() < 2 {
+        return Reply::refused(SRC, "unknown_layer", "A via needs at least two copper layers.").target(&path);
     }
+    let (first, last) = if let Some(arr) = args.get("layers").and_then(Value::as_array) {
+        if arr.len() != 2 {
+            return Reply::refused(SRC, "invalid_argument", "layers: expected [start_layer, end_layer].")
+                .target(&path)
+                .with(json!({"field": "layers"}));
+        }
+        let l0_raw = arr[0].as_str().unwrap_or("");
+        let l1_raw = arr[1].as_str().unwrap_or("");
+        let (Some(l0), Some(l1)) = (b.resolve_copper(l0_raw), b.resolve_copper(l1_raw)) else {
+            return Reply::refused(SRC, "unknown_layer", format!("Unknown copper layer pair [{l0_raw}, {l1_raw}]."))
+                .target(&path)
+                .revs(Some(&b.revision()), None);
+        };
+        if l0 == l1 {
+            return Reply::refused(SRC, "invalid_argument", "layers: via start and end layers must differ.")
+                .target(&path)
+                .with(json!({"field": "layers"}));
+        }
+        let i0 = copper.iter().position(|l| l.name == l0).unwrap();
+        let i1 = copper.iter().position(|l| l.name == l1).unwrap();
+        let (lo, hi) = if i0 <= i1 { (i0, i1) } else { (i1, i0) };
+        if via_type == "micro" && hi - lo != 1 {
+            return Reply::refused(SRC, "invalid_argument", format!("micro via must span adjacent copper layers, got [{l0}, {l1}]."))
+                .target(&path)
+                .with(json!({"field": "layers"}));
+        }
+        if via_type == "buried" && (lo == 0 || hi == copper.len() - 1) {
+            return Reply::refused(SRC, "invalid_argument", format!("buried via cannot touch outer layers, got [{l0}, {l1}]."))
+                .target(&path)
+                .with(json!({"field": "layers"}));
+        }
+        (copper[lo].name.clone(), copper[hi].name.clone())
+    } else {
+        (copper.first().unwrap().name.clone(), copper.last().unwrap().name.clone())
+    };
+    let expect_vt = match via_type.as_str() {
+        "micro" => "micro".to_string(),
+        "blind" | "buried" => "blind".to_string(),
+        _ => "through".to_string(),
+    };
     let uuid = uuid::Uuid::new_v4().to_string();
-    let Some(fields) = via_fields(&b, at, size, drill, (&first, &last), &net, &uuid) else {
+    let Some(fields) = via_fields_typed(&b, at, size, drill, (&first, &last), &via_type, &net, &uuid) else {
         return Reply::refused(SRC, "unknown_net", format!("No number for net '{net}'.")).target(&path);
     };
-    let (u2, n2) = (uuid.clone(), net.clone());
+    let (u2, n2, l0_chk, l1_chk) = (uuid.clone(), net.clone(), first.clone(), last.clone());
     let verify = move |nb: &Board| -> Result<Value, String> {
         let found = track_by_uuid(nb, &u2);
         let [tr] = found.as_slice() else { return Err(format!("{} items carry the new uuid", found.len())) };
@@ -447,7 +587,9 @@ pub fn via_add(args: &Value, hook: Hook<'_>) -> Reply {
             && near(tr.start.0, at.0)
             && near(tr.start.1, at.1)
             && near(tr.width, size)
-            && near(tr.drill, drill);
+            && near(tr.drill, drill)
+            && tr.layers == [l0_chk.clone(), l1_chk.clone()]
+            && tr.via_type == expect_vt;
         if good {
             Ok(json!({"changed": true, "item": track_json(tr)}))
         } else {

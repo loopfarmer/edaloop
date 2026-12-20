@@ -238,3 +238,35 @@ barrel. The model uses nominal copper properties and omits taper, interface resi
 and separate cap plating. It approximates landing copper as a disk on each spanned layer.
 Check grid sensitivity for fine HDI features. The reported peak sheet current describes
 in-plane copper. It cannot establish barrel current limits.
+
+## Zero-dependency 2D quasi-TEM impedance (`impedance_2d`)
+
+`impedance_2d` (v1) runs `edaloop/em_reference.py`'s graded-grid 2D finite-volume Laplace solver
+for microstrip (with optional LPI soldermask and trapezoidal etch factor), CPWG, single-stripline,
+dual-stripline, and odd/even-mode differential pairs (`Z_diff = 2 Z_odd`, `Z_comm = Z_even / 2`).
+It is tagged `model: "quasi_tem_2d_laplace"` and serves as a fast zero-dependency pre-check or
+CI check; full-wave EM (`em_crosscheck` / `impedance` via circuitRF) remains the sign-off authority.
+
+## HDI via aspect, stub resonance & transition symmetry (`hdi` v6)
+
+`hdi` v6 adds three IPC-6012 / Bogatin physical checks alongside microvia and diff-pair skew rules:
+- **Through-via drill aspect ratio (`hdi:via:through_aspect`):** flags `board_thickness / drill` exceeding `max_through_aspect` (default `10.0`).
+- **High-speed via stub length (`hdi:via:stub_length`):** computes unused barrel stub length from actual stackup Z-coordinates and quarter-wave resonance `f_res = c / (4 * L_stub * sqrt(eps_r))` against `max_stub_mm` (default `0.25 mm` when configured) or `3 * max_signal_ghz`.
+- **Differential-pair transition symmetry (`hdi:diff_pair:<name>:via_asymmetry`):** pairs matched P/N transition vias sharing a layer span and flags separation above `max_via_pair_offset_mm` (default `2.5 mm`).
+
+## Real PDN zone geometry & MLCC DC-bias derating (`pdn` v2)
+
+`pdn` v2 replaces the hardcoded `120 mm²` cavity area fallback and top-layer `h_plane_mm` guess
+with measured overlapping rail/GND zone polygon intersection and real rail-to-plane dielectric
+spacing (`plane_area_assumed` reports whether a fallback was used). Class-II MLCCs (`X5R`, `X7R`,
+`X6S`) apply an empirical package-dependent DC-bias retention curve (`C0G`/`NP0` exempt, tagged
+`derating_assumed` when dielectric is unspecified) and warn when `V_dc > 80%` of rated voltage.
+
+## Analytical EMI pre-compliance screen (`emi`)
+
+`emi` (v1) runs `edaloop/emi.py` to screen a routed board for six physical EMI risks: SMPS hot-loop area
+and inner-layer switch nodes, split-plane/slot-antenna crossings (reusing `hdi.audit_hsi_integrity`),
+perimeter ground-stitching via spacing vs `lambda_eff / 20`, high-speed via-stub quarter-wave resonance
+(reusing `hdi.audit_vias`), board-edge radiation setback, and isolation-moat crossings. It is tagged
+`model: "analytical_emi_prescan"` and is a fast pre-compliance screen, never a substitute for 3D full-wave
+radiated-emissions simulation or EMC chamber testing.

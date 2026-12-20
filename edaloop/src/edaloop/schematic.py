@@ -655,3 +655,79 @@ def sheet_utilization(page_tree: list) -> dict | None:
         "utilization": round(ratio, 4),
         "out_of_bounds": out_of_bounds,
     }
+
+
+def route_bus_spine(
+    sheet: Sheet,
+    pins_left: list[tuple[float, float]],
+    pins_right: list[tuple[float, float]],
+    spine_x: float,
+    *,
+    pitch_mm: float = 2.54,
+) -> int:
+    """Route orthogonal Manhattan stubs from matched left/right pins through a vertical bus spine."""
+    count = min(len(pins_left), len(pins_right))
+    segments = 0
+    for idx in range(count):
+        lx, ly = _snap(pins_left[idx][0]), _snap(pins_left[idx][1])
+        rx, ry = _snap(pins_right[idx][0]), _snap(pins_right[idx][1])
+        sx = _snap(spine_x + idx * pitch_mm)
+        for a, b in (((lx, ly), (sx, ly)), ((sx, ly), (sx, ry)), ((sx, ry), (rx, ry))):
+            if a != b:
+                sheet.wire(a, b)
+                segments += 1
+    return segments
+
+
+def reconcile_bom_identities(
+    sch_paths: list[Path],
+    pcb_path: Path,
+    bom_rows: list[dict] | None = None,
+) -> list[dict]:
+    """Cross-check Value, MPN, and Manufacturer consistency across schematic sheets, PCB, and optional BOM rows."""
+    from .pcbfile import _children, parse_sexpr
+
+    def _props(node) -> dict[str, str]:
+        return {ch[1]: str(ch[2]).strip() for ch in _children(node, "property") if len(ch) >= 3}
+
+    sch_map: dict[str, dict[str, str]] = {}
+    for sp in sch_paths:
+        if not Path(sp).is_file():
+            continue
+        tree = parse_sexpr(Path(sp).read_text(errors="replace"))
+        for sym in _children(tree, "symbol"):
+            pr = _props(sym)
+            ref = pr.get("Reference", "")
+            if ref and not ref.startswith("#"):
+                sch_map[ref] = pr
+
+    pcb_map: dict[str, dict[str, str]] = {}
+    if Path(pcb_path).is_file():
+        tree = parse_sexpr(Path(pcb_path).read_text(errors="replace"))
+        for fp in _children(tree, "footprint"):
+            pr = _props(fp)
+            ref = pr.get("Reference", "")
+            if ref:
+                pcb_map[ref] = pr
+
+    bom_map: dict[str, dict[str, str]] = {}
+    for row in bom_rows or ():
+        ref = str(row.get("Reference") or row.get("reference") or "").strip()
+        if ref:
+            bom_map[ref] = {str(k): str(v).strip() for k, v in row.items()}
+
+    drifts: list[dict] = []
+    for ref in sorted(set(sch_map) | set(pcb_map) | set(bom_map)):
+        for field in ("Value", "MPN", "Manufacturer"):
+            vals = {}
+            if ref in sch_map and sch_map[ref].get(field):
+                vals["schematic"] = sch_map[ref][field]
+            if ref in pcb_map and pcb_map[ref].get(field):
+                vals["pcb"] = pcb_map[ref][field]
+            if ref in bom_map:
+                bv = bom_map[ref].get(field) or bom_map[ref].get(field.lower()) or ""
+                if bv:
+                    vals["bom"] = bv
+            if len(set(vals.values())) > 1:
+                drifts.append({"ref": ref, "field": field, "values": vals})
+    return drifts

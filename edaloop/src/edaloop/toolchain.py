@@ -40,6 +40,18 @@ def _default_rust_bin(name: str) -> str:
     return shutil.which(name) or str(local)
 
 
+def _find_circuitrf() -> str:
+    default = CACHE / "circuitRF/src/Cli/bin/Release/net10.0/CircuitRF.Cli"
+    if default.exists():
+        return str(default)
+    candidates = sorted(
+        (p for p in (CACHE / "circuitRF/src/Cli/bin/Release").glob("net*/CircuitRF.Cli") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return str(candidates[0]) if candidates else str(default)
+
+
 DEFAULTS = {
     "kicad_cli": "/opt/homebrew/bin/kicad-cli",
     "kicad_python": "/Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3",
@@ -52,7 +64,7 @@ DEFAULTS = {
     "java": "java",
     "freerouting_jar": str(HOME / ".kicad-mcp/freerouting.jar"),
     # 1.6.5 or later: earlier versions have no EMerge or compare mode.
-    "circuitrf": str(CACHE / "circuitRF/src/Cli/bin/Release/net10.0/CircuitRF.Cli"),
+    "circuitrf": _find_circuitrf(),
     "dotnet_root": "/opt/homebrew/opt/dotnet/libexec",
     "ato": "ato",
     "orthoroute": str(HOME / "OrthoRoute"),
@@ -280,7 +292,11 @@ IPC_FIX = ("install kicad-python 0.10 or later into edaloop's environment (uv pi
 
 
 def circuitrf_env() -> dict[str, str]:
-    return {"DOTNET_ROOT": paths()["dotnet_root"], "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}
+    return {
+        "DOTNET_ROOT": paths()["dotnet_root"],
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+        "DOTNET_ROLL_FORWARD": "Major",
+    }
 
 
 EM_SOLVER_NAMES = {"palace": "Palace", "openems": "openEMS", "emerge": "EMerge"}

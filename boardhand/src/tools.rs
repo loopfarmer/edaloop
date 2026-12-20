@@ -102,10 +102,19 @@ pub fn catalogue() -> Vec<Tool> {
             "layer": {"type": "string", "minLength": 1, "description": "Copper layer name."},
             "net": {"type": "string", "minLength": 1, "description": "Net name."},
         })), false, false),
-        t("via_add", Some("board_edit"), "Add a through via between the outer copper layers.", obj(&["board", "expected_revision", "position", "size", "drill", "net"], json!({
+        t("arc_add", Some("board_edit"), "Add a native circular arc track through start, mid, and end.", obj(&["board", "expected_revision", "start", "mid", "end", "width", "layer", "net"], json!({
+            "board": board(), "expected_revision": rev(), "start": point(), "mid": point(), "end": point(),
+            "width": length("Width in mm."),
+            "layer": {"type": "string", "minLength": 1, "description": "Copper layer name."},
+            "net": {"type": "string", "minLength": 1, "description": "Net name."},
+            "locked": {"type": "boolean", "default": false, "description": "Lock the arc."},
+        })), false, false),
+        t("via_add", Some("board_edit"), "Add a through, blind, buried, or micro via.", obj(&["board", "expected_revision", "position", "size", "drill", "net"], json!({
             "board": board(), "expected_revision": rev(), "position": point(),
             "size": length("Pad diameter in mm."), "drill": length("Drill diameter in mm. Must be smaller than size."),
             "net": {"type": "string", "minLength": 1, "description": "Net name."},
+            "layers": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string", "minLength": 1}, "description": "Optional [start_layer, end_layer] span."},
+            "via_type": {"type": "string", "enum": ["through", "blind", "buried", "micro"], "default": "through", "description": "Via construction."},
         })), false, false),
         t("item_delete", Some("board_edit"), "Delete an unlocked track or via by uuid.", obj(&["board", "expected_revision", "uuid"], json!({
             "board": board(), "expected_revision": rev(), "uuid": {"type": "string", "minLength": 1, "description": "The item's uuid."},
@@ -143,9 +152,14 @@ pub fn catalogue() -> Vec<Tool> {
             "protected_nets": {"type": "array", "items": {"type": "string", "minLength": 1}, "default": ["GND"], "description": "Nets whose vias are protected."},
             "timeout_s": timeout(300),
         })), false, true),
-        t("route_run", Some("router"), "Run Freerouting on the DSN in a folder.", obj(&["folder", "jar"], json!({
-            "folder": path("Absolute folder holding the DSN."), "jar": path("Absolute path of the Freerouting jar."),
-            "dsn": path("Absolute path of the DSN, when the folder holds several."),
+        t("route_run", Some("router"), "Run Freerouting (default) or boardroute in a folder.", obj(&["folder"], json!({
+            "folder": path("Absolute folder holding the DSN or boardroute problem JSON."),
+            "router": {"type": "string", "enum": ["freerouting", "boardroute"], "default": "freerouting", "description": "Router backend."},
+            "jar": path("Absolute path of the Freerouting jar (for freerouting)."),
+            "dsn": path("Absolute path of the DSN, when the folder holds several (for freerouting)."),
+            "boardroute_bin": path("Absolute path of the boardroute executable (for boardroute)."),
+            "problem": path("Absolute path of the boardroute problem JSON (for boardroute)."),
+            "output": path("Absolute path for boardroute result JSON (for boardroute)."),
             "max_passes": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Upper limit of routing passes."},
             "timeout_s": timeout(3600),
         })), false, true),

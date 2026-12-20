@@ -180,18 +180,104 @@ pub fn route_prepare(args: &Value) -> Reply {
     .revs(Some(&rev), Some(&rev))
 }
 
-pub fn route_run(args: &Value) -> Reply {
-    let folder = match abs(args, "folder") {
+fn route_run_boardroute(args: &Value, folder: &Path) -> Reply {
+    let bin = match args.get("boardroute_bin").and_then(Value::as_str) {
+        Some(p) => {
+            if !Path::new(p).is_absolute() {
+                return not_absolute("boardroute_bin", p);
+            }
+            PathBuf::from(p)
+        }
+        None => match proc::find_on_path("boardroute") {
+            Some(p) => p,
+            None => return Reply::unavailable(SRC, "boardroute_missing", "boardroute wasn't found on PATH and boardroute_bin wasn't provided.").target(folder),
+        },
+    };
+    if !bin.is_file() {
+        return Reply::unavailable(SRC, "boardroute_missing", format!("{} doesn't exist.", bin.display())).target(folder);
+    }
+    let problem = match abs(args, "problem") {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let jar = match abs(args, "jar") {
+    if !problem.is_file() {
+        return Reply::refused(SRC, "file_not_found", format!("{} doesn't exist.", problem.display())).target(folder);
+    }
+    let output = match args.get("output").and_then(Value::as_str) {
+        Some(p) => {
+            if !Path::new(p).is_absolute() {
+                return not_absolute("output", p);
+            }
+            PathBuf::from(p)
+        }
+        None => folder.join("boardroute_out.json"),
+    };
+    let scratch = match ScratchDir::new() {
+        Ok(s) => s,
+        Err(e) => return Reply::unavailable(SRC, "scratch_failed", format!("Couldn't create a temporary folder: {e}.")).target(folder),
+    };
+    let timeout = args["timeout_s"].as_f64().unwrap_or(600.0) as u64;
+    let finished = match proc::run(Spec {
+        program: &bin,
+        args: vec![problem.clone().into_os_string(), "-o".into(), output.clone().into_os_string()],
+        cwd: Some(folder),
+        env: vec![],
+        timeout: Duration::from_secs(timeout),
+        capture_dir: &scratch.0,
+    }) {
+        Ok(f) => f,
+        Err(e) => return Reply::unavailable(SRC, "boardroute_failed", format!("boardroute couldn't start: {e}.")).target(folder),
+    };
+    let (code, signal) = match finished.ended {
+        Ended::Exited(c) => (Some(c), None),
+        Ended::Signaled(s) => (None, Some(s)),
+        Ended::TimedOut => (None, None),
+    };
+    let diag = json!({"exit_code": code, "signal": signal, "stderr_tail": finished.stderr_tail, "stdout_tail": finished.stdout_tail, "duration_ms": finished.elapsed.as_millis() as u64});
+    match finished.ended {
+        Ended::TimedOut => return Reply::unavailable(SRC, "route_timeout", format!("boardroute timed out after {timeout} s.")).target(folder).with(diag),
+        Ended::Signaled(s) => return Reply::unavailable(SRC, "route_crashed", format!("boardroute was killed by signal {s}.")).target(folder).with(diag),
+        Ended::Exited(c) if c != 0 && c != 1 => return Reply::unavailable(SRC, "route_failed", format!("boardroute exited with code {c}.")).target(folder).with(diag),
+        Ended::Exited(_) => {}
+    }
+    let Ok(bytes) = fs::read(&output) else {
+        return Reply::unavailable(SRC, "no_output", "boardroute exited without writing an output JSON.").target(folder).with(diag);
+    };
+    let Ok(parsed): Result<Value, _> = serde_json::from_slice(&bytes) else {
+        return Reply::unavailable(SRC, "bad_output", "boardroute output JSON failed to parse.").target(folder).with(diag);
+    };
+    Reply::complete(
+        SRC,
+        json!({
+            "router": "boardroute",
+            "output": output.to_string_lossy(),
+            "output_sha256": sha256_hex(&bytes),
+            "routed_nets": parsed["routed_nets"],
+            "failed_nets": parsed["failed_nets"],
+            "segments": parsed["segments"].as_array().map(Vec::len).unwrap_or(0),
+            "vias": parsed["vias"].as_array().map(Vec::len).unwrap_or(0),
+            "congestion_resolved": parsed["congestion_resolved"],
+        }),
+    )
+    .target(folder)
+    .with(diag)
+}
+
+pub fn route_run(args: &Value) -> Reply {
+    let folder = match abs(args, "folder") {
         Ok(p) => p,
         Err(r) => return r,
     };
     if !folder.is_dir() {
         return Reply::refused(SRC, "file_not_found", format!("{} isn't a folder.", folder.display())).target(&folder);
     }
+    if args.get("router").and_then(Value::as_str).unwrap_or("freerouting") == "boardroute" {
+        return route_run_boardroute(args, &folder);
+    }
+    let jar = match abs(args, "jar") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     if !jar.is_file() {
         return Reply::refused(SRC, "jar_not_found", format!("{} doesn't exist.", jar.display())).target(&folder);
     }

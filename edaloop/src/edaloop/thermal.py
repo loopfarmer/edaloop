@@ -41,6 +41,54 @@ def _edge_bbox(board: Board) -> list[float]:
     return [min(xs), min(ys), max(xs), max(ys)]
 
 
+def _extract_outline_polys(board: Board) -> list[list[list[float]]]:
+    """Extract closed Edge.Cuts polygon contours (gr_poly or chained gr_line loops)."""
+    polys: list[list[list[float]]] = []
+    segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for node in board.tree:
+        if not (isinstance(node, list) and node and _val(node, "layer") == "Edge.Cuts"):
+            continue
+        if node[0] == "gr_poly":
+            pts_n = _child(node, "pts")
+            pts = [[float(xy[1]), float(xy[2])] for xy in (pts_n or []) if isinstance(xy, list) and xy[0] == "xy"]
+            if len(pts) >= 3:
+                polys.append(pts)
+        elif node[0] == "gr_line":
+            s = _child(node, "start")
+            e = _child(node, "end")
+            if s and e:
+                segs.append(((round(float(s[1]), 4), round(float(s[2]), 4)), (round(float(e[1]), 4), round(float(e[2]), 4))))
+    # Chain closed gr_line loops only when non-rectangular (more than 4 segments or not axis-aligned rect).
+    if len(segs) > 4:
+        used = [False] * len(segs)
+        for i in range(len(segs)):
+            if used[i]:
+                continue
+            used[i] = True
+            loop = [list(segs[i][0]), list(segs[i][1])]
+            while True:
+                cur = (loop[-1][0], loop[-1][1])
+                nxt = None
+                for j, (a, b) in enumerate(segs):
+                    if used[j]:
+                        continue
+                    if math.hypot(a[0] - cur[0], a[1] - cur[1]) < 0.02:
+                        nxt = (j, b)
+                        break
+                    if math.hypot(b[0] - cur[0], b[1] - cur[1]) < 0.02:
+                        nxt = (j, a)
+                        break
+                if nxt is None:
+                    break
+                used[nxt[0]] = True
+                if math.hypot(nxt[1][0] - loop[0][0], nxt[1][1] - loop[0][1]) < 0.02:
+                    if len(loop) >= 3:
+                        polys.append(loop)
+                    break
+                loop.append([nxt[1][0], nxt[1][1]])
+    return polys
+
+
 def _stack(board: Board) -> tuple[list[dict], list[float]]:
     """Copper layers top to bottom, and the laminate between each pair, from the board's stackup."""
     setup = _child(board.tree, "setup")
@@ -269,10 +317,16 @@ def export_problem(board_path: Path, rails: list[dict], parts: list[dict] | None
     board = Board(board_path)
     layers, gaps = _stack(board)
     index = {x["name"]: i for i, x in enumerate(layers)}
-    tracks = [{"layer": index[t.layer], "net": t.net, "a": list(t.start), "b": list(t.end), "w": t.width}
-              for t in board.tracks if t.kind != "via" and t.layer in index]
+    tracks = [
+        {"layer": index[t.layer], "net": t.net, "a": list(a), "b": list(b), "w": t.width}
+        for t in board.tracks
+        if t.kind != "via" and t.layer in index
+        for a, b in t.to_chords(max_chord_mm=0.25)
+    ]
     settings = dict(settings or {})
     construction = settings.pop("via_construction", {})
+    use_outline = bool(settings.pop("use_board_outline", False))
+    thermal_sinks = list(settings.pop("sinks", []) or [])
     vias = _via_geometry(board, index, gaps, construction)
     drills = _drills(board)
     pads = []
@@ -281,9 +335,23 @@ def export_problem(board_path: Path, rails: list[dict], parts: list[dict] | None
         if on:
             pads.append({"name": p["name"], "net": p["net"], "layers": on, "x": p["x"], "y": p["y"],
                          "hw": p["hw"], "hh": p["hh"], "drill": drills.get(p["name"], 0.0)})
-    return {"bbox": _edge_bbox(board), "layers": layers, "dielectrics_mm": gaps, "tracks": tracks, "vias": vias,
-            "pads": pads, "polys": _zones(board, index), "rails": rails, "parts": parts or [],
+    norm_parts = []
+    for part in parts or []:
+        lyr = part.get("layer", 0)
+        if isinstance(lyr, str):
+            lyr_idx = 0 if lyr == "*.Cu" else index.get(lyr, 0)
+            norm_parts.append({**part, "layer": lyr_idx})
+        else:
+            norm_parts.append(part)
+    outline_polys = _extract_outline_polys(board) if (use_outline or any(isinstance(n, list) and n and n[0] == "gr_poly" and _val(n, "layer") == "Edge.Cuts" for n in board.tree)) else []
+    prob = {"bbox": _edge_bbox(board), "layers": layers, "dielectrics_mm": gaps, "tracks": tracks, "vias": vias,
+            "pads": pads, "polys": _zones(board, index), "rails": rails, "parts": norm_parts,
             "settings": {"dx_mm": 0.1, **(settings or {})}}
+    if outline_polys:
+        prob["outline_polys"] = outline_polys
+    if thermal_sinks:
+        prob["thermal_sinks"] = thermal_sinks
+    return prob
 
 
 def fill_copy(board_path: Path, out: Path) -> Path:

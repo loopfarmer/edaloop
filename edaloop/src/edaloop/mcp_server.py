@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import os
+from dataclasses import asdict
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -113,9 +114,75 @@ def list_checks() -> dict:
 
 
 @_tool
-def route_board(runs: int = 3, passes: int = 20, project_dir: str | None = None) -> dict:
-    """Route unlocked nets in isolated copies and rank them. The project board is not changed."""
-    return route.tournament(_project(project_dir), runs, passes)
+def route_board(
+    runs: int = 3,
+    passes: int = 20,
+    project_dir: str | None = None,
+    router: str = "auto",
+    by_class: bool = False,
+) -> dict:
+    """Route unlocked nets in isolated copies and rank them. The project board is not changed.
+
+    When `by_class=True`, routes RF/power/signal classes in order (using `router`: 'auto'|'boardroute'|'krt'|'freerouting').
+    """
+    p = _project(project_dir)
+    if by_class:
+        from . import route_classes
+
+        chains = p.root / (p.section("rf").get("chains") or "chains.yaml")
+        rails = list(p.section("power").get("rails") or [])
+        keep = list(p.section("rf").get("keep_nets") or [])
+        return route_classes.route(p.board, chains, rails, p.work / "route_classes", keep, router=router)
+    return route.tournament(p, runs, passes)
+
+
+@_tool
+def critique_placement(project_dir: str | None = None) -> dict:
+    """Score placement quality and routeability cost without mutating the board or ledger."""
+    p = _project(project_dir)
+    return asdict(checks.placement_critique(p))
+
+
+@_tool
+def hdi_audit(project_dir: str | None = None) -> dict:
+    """Run HDI via/diff-pair/zone and HSI reference/crosstalk checks and return evidence dicts."""
+    p = _project(project_dir)
+    hdi_ev = checks.run_check(p, "hdi").__dict__
+    hsi_ev = checks.run_check(p, "hsi_integrity").__dict__
+    return {"hdi": hdi_ev, "hsi_integrity": hsi_ev}
+
+
+@_tool
+def generate_docs_lab(project_dir: str | None = None, output_dir: str | None = None) -> dict:
+    """Generate deterministic Net-Class Atlas, Connector ICD, and Mechanical Outline HTML+SVG sheets."""
+    from . import docs_lab
+
+    p = _project(project_dir)
+    out_dir = _confine(output_dir or str(p.root / "docs_lab"), "output_dir")
+    return docs_lab.generate_docs_lab(p.board, out_dir)
+
+
+@_tool
+def fix_slivers(project_dir: str | None = None, dry_run: bool = True) -> dict:
+    """Detect same-net copper slivers and doubled-back tracks (report-only by default)."""
+    from . import copper_hygiene
+    from .pcbfile import Board
+
+    p = _project(project_dir)
+    b = Board(p.board)
+    _metrics, rows = copper_hygiene.audit(b)
+    out = {
+        "board": str(p.board.relative_to(p.root)),
+        "dry_run": bool(dry_run),
+        "finding_count": len(rows),
+        "findings": [
+            {"id": f[0], "message": f[1], "severity": f[2]} if isinstance(f, tuple) else f
+            for f in rows
+        ],
+    }
+    if not dry_run:
+        out["applied"] = copper_hygiene.fix_board(p.board, p.board)
+    return out
 
 
 @_tool

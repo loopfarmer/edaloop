@@ -149,3 +149,25 @@ fn stacked_vias_obey_their_spans_and_barrel_resistance() {
     let filled = run(&p)["rails"][0]["drops_mv"]["L"].as_f64().unwrap();
     assert!((filled / drop - 0.36).abs() < 0.01);
 }
+
+#[test]
+fn outline_poly_and_thermal_sink_constrain_and_cool_board() {
+    let mut base = strip(1.0, 1.0, 1.0);
+    base["bbox"] = json!([0.0, 0.0, 20.0, 20.0]);
+    base["tracks"] = json!([]);
+    base["rails"] = json!([]);
+    base["parts"] = json!([{"name": "U1", "layer": 0, "x": 5.0, "y": 5.0, "hw": 1.0, "hh": 1.0, "watts": 0.5}]);
+    let full_rise = run(&base)["hotspot"]["rise_c"].as_f64().unwrap();
+
+    // L-shaped outline keeps only the heated area + arms (smaller area -> higher rise if no sink).
+    let mut lshape = base.clone();
+    lshape["outline_polys"] = json!([[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [0.0, 20.0]]]);
+    let lshape_rise = run(&lshape)["hotspot"]["rise_c"].as_f64().unwrap();
+    assert!(lshape_rise > full_rise, "expected cut-away outline ({lshape_rise:.2} C) hotter than full rect ({full_rise:.2} C)");
+
+    // Adding a strong chassis mounting sink right near U1 lowers the peak temperature rise.
+    let mut cooled = lshape.clone();
+    cooled["thermal_sinks"] = json!([{"name": "H1", "x": 5.0, "y": 5.0, "radius_mm": 2.0, "h_w_m2k": 500.0}]);
+    let cooled_rise = run(&cooled)["hotspot"]["rise_c"].as_f64().unwrap();
+    assert!(cooled_rise < lshape_rise * 0.8, "expected mounting sink ({cooled_rise:.2} C) to cool board below {lshape_rise:.2} C");
+}

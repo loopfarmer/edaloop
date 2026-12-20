@@ -27,6 +27,10 @@ try:
     from kipy import KiCad
     from kipy.board import Board
     from kipy.board_types import Net, RuleAreaSettings, Track, Via, Zone
+    try:
+        from kipy.board_types import ArcTrack
+    except ImportError:
+        ArcTrack = None
     from kipy.common_types import PolygonWithHoles
     from kipy.geometry import PolyLine, PolyLineNode, Vector2
     from kipy.proto.board import board_commands_pb2, board_jobs_pb2
@@ -202,15 +206,44 @@ def export_dsn(src, dst, dsn, keep_nets="GND", scope="unlocked"):
     print(json.dumps({"removed": len(gone), "kept": len(items) - len(gone)}))
 
 
+def _sample_arc_pts(x1, y1, xm, ym, x2, y2, step_mm=0.05):
+    """Sample circular arc through (x1,y1)->(xm,ym)->(x2,y2)."""
+    det = 2.0 * (x1 * (ym - y2) + xm * (y2 - y1) + x2 * (y1 - ym))
+    if abs(det) < 1e-12:
+        return [(x1, y1), (xm, ym), (x2, y2)]
+    s1 = x1 * x1 + y1 * y1
+    s2 = xm * xm + ym * ym
+    s3 = x2 * x2 + y2 * y2
+    cx = (s1 * (ym - y2) + s2 * (y2 - y1) + s3 * (y1 - ym)) / det
+    cy = (s1 * (x2 - xm) + s2 * (x1 - x2) + s3 * (xm - x1)) / det
+    r = math.hypot(x1 - cx, y1 - cy)
+    tau = 2.0 * math.pi
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    am = math.atan2(ym - cy, xm - cx)
+    a2 = math.atan2(y2 - cy, x2 - cx)
+    ccw_m = (am - a1) % tau
+    ccw_e = (a2 - a1) % tau
+    sweep = ccw_e if ccw_m < ccw_e else -(tau - ccw_e)
+    arc_len = r * abs(sweep)
+    steps = max(2, min(256, int(math.ceil(arc_len / max(float(step_mm), 0.02)))))
+    return [(cx + r * math.cos(a1 + sweep * i / steps), cy + r * math.sin(a1 + sweep * i / steps)) for i in range(steps + 1)]
+
+
 def add_locked(src, spec, dst):
-    """Add locked tracks from a JSON list of net, start, end, width and layer."""
+    """Add locked segments or circular arcs from a JSON list of net, start, [mid,] end, width and layer."""
     wanted = json.load(open(spec))
     with board_at(src) as board:
         nets = nets_by_name(board)
         tracks = []
         for item in wanted:
-            t = Track()
-            t.start, t.end = xy(*item["start"]), xy(*item["end"])
+            if item.get("mid") is not None:
+                if ArcTrack is None:
+                    raise RuntimeError("installed kicad-python does not expose ArcTrack for locked arcs")
+                t = ArcTrack()
+                t.start, t.mid, t.end = xy(*item["start"]), xy(*item["mid"]), xy(*item["end"])
+            else:
+                t = Track()
+                t.start, t.end = xy(*item["start"]), xy(*item["end"])
             t.width = from_mm(item["width"])
             t.layer = layer(item["layer"])
             t.net = net(board, nets, item["net"])
@@ -979,35 +1012,43 @@ def plane_coverage(src, nets_csv, layer_name, out):
                     parts.append(Polygon(shell, [h for h in holes if len(h) >= 3]).buffer(0))
         ground = prep(unary_union(parts)) if parts else None
         pad_antipads = prep(unary_union(cutout_parts)) if cutout_parts else None
-        tracks = [t for t in board.get_tracks() if isinstance(t, Track) and t.layer == BoardLayer.BL_F_Cu and t.net.name in nets]
+        track_types = (Track, ArcTrack) if ArcTrack is not None else (Track,)
+        tracks = [t for t in board.get_tracks() if isinstance(t, track_types) and t.layer == BoardLayer.BL_F_Cu and t.net.name in nets]
     found = {}
     for t in tracks:
         (x1, y1), (x2, y2) = mm(t.start), mm(t.end)
-        length = math.hypot(x2 - x1, y2 - y1)
-        if length == 0:
-            continue
+        if ArcTrack is not None and isinstance(t, ArcTrack):
+            xm, ym = mm(t.mid)
+            pts = _sample_arc_pts(x1, y1, xm, ym, x2, y2, step_mm=0.05)
+            chords = list(zip(pts, pts[1:]))
+        else:
+            chords = [((x1, y1), (x2, y2))]
         pnet = t.net.name
         pth_holes = same_net_pth.get(pnet, ())
-        ux, uy = (x2 - x1) / length, (y2 - y1) / length
         width = to_mm(t.width)
-        row = found.setdefault(pnet, {"coverage": 1.0, "at": [round(x1, 3), round(y1, 3)]})
-        steps = max(1, int(length / 0.05))
-        for i in range(steps + 1):
-            x, y = x1 + ux * length * i / steps, y1 + uy * length * i / steps
-            active = []
-            for k in range(13):
-                px = x - uy * (-width / 2 + width * k / 12)
-                py = y + ux * (-width / 2 + width * k / 12)
-                if any(math.hypot(px - hx, py - hy) <= hr for hx, hy, hr in pth_holes):
-                    continue
-                pt = Point(px, py)
-                if pad_antipads is None or not pad_antipads.contains(pt):
-                    active.append(pt)
-            if not active:
+        for (cx1, cy1), (cx2, cy2) in chords:
+            length = math.hypot(cx2 - cx1, cy2 - cy1)
+            if length == 0:
                 continue
-            hit = 0 if ground is None else sum(ground.contains(pt) for pt in active)
-            if hit / len(active) < row["coverage"]:
-                row.update(coverage=hit / len(active), at=[round(x, 3), round(y, 3)])
+            ux, uy = (cx2 - cx1) / length, (cy2 - cy1) / length
+            row = found.setdefault(pnet, {"coverage": 1.0, "at": [round(cx1, 3), round(cy1, 3)]})
+            steps = max(1, int(length / 0.05))
+            for i in range(steps + 1):
+                x, y = cx1 + ux * length * i / steps, cy1 + uy * length * i / steps
+                active = []
+                for k in range(13):
+                    px = x - uy * (-width / 2 + width * k / 12)
+                    py = y + ux * (-width / 2 + width * k / 12)
+                    if any(math.hypot(px - hx, py - hy) <= hr for hx, hy, hr in pth_holes):
+                        continue
+                    pt = Point(px, py)
+                    if pad_antipads is None or not pad_antipads.contains(pt):
+                        active.append(pt)
+                if not active:
+                    continue
+                hit = 0 if ground is None else sum(ground.contains(pt) for pt in active)
+                if hit / len(active) < row["coverage"]:
+                    row.update(coverage=hit / len(active), at=[round(x, 3), round(y, 3)])
     json.dump(found, open(out, "w"))
     print(json.dumps({"nets": len(found)}))
 

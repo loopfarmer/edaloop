@@ -550,3 +550,52 @@ fn a_board_with_a_transform_boardhand_cant_apply_is_refused_not_guessed() {
     assert_ne!(r["outcome"], "complete", "{r}");
     assert!(r.to_string().contains("scale -1 1"), "{r}");
 }
+
+#[test]
+fn arc_add_and_micro_via_add_round_trip() {
+    let dir = work("t5_arc_micro_via");
+    let board = dir.join("four_layer.kicad_pcb");
+    fs::write(
+        &board,
+        "(kicad_pcb (version 20240108) (layers (0 \"F.Cu\" signal) (1 \"In1.Cu\" signal) (2 \"In2.Cu\" signal) (31 \"B.Cu\" signal))\n  (net 0 \"\") (net 1 \"SIG\"))\n",
+    )
+    .unwrap();
+    let mut m = Mcp::start(&dir, &[]);
+    m.initialize();
+    m.call("groups_load", json!({"groups": ["board_edit"]}));
+    let rev0 = sha(&board);
+    let r_arc = m.call(
+        "arc_add",
+        json!({
+            "board": board, "expected_revision": rev0,
+            "start": {"x": 1.0, "y": 2.0}, "mid": {"x": 2.0, "y": 2.5}, "end": {"x": 3.0, "y": 2.0},
+            "width": 0.2, "layer": "F.Cu", "net": "SIG", "locked": true
+        }),
+    );
+    assert_eq!(r_arc["outcome"], "complete", "{r_arc}");
+    assert_eq!(r_arc["result"]["item"]["kind"], "arc");
+    assert_eq!(r_arc["result"]["item"]["locked"], true);
+
+    let rev1 = sha(&board);
+    let r_bad = m.call(
+        "via_add",
+        json!({
+            "board": board, "expected_revision": rev1,
+            "position": {"x": 5.0, "y": 5.0}, "size": 0.25, "drill": 0.1,
+            "net": "SIG", "via_type": "micro", "layers": ["F.Cu", "In2.Cu"]
+        }),
+    );
+    assert_eq!(r_bad["outcome"], "refused", "non-adjacent microvia must be refused: {r_bad}");
+
+    let r_via = m.call(
+        "via_add",
+        json!({
+            "board": board, "expected_revision": rev1,
+            "position": {"x": 5.0, "y": 5.0}, "size": 0.25, "drill": 0.1,
+            "net": "SIG", "via_type": "micro", "layers": ["F.Cu", "In1.Cu"]
+        }),
+    );
+    assert_eq!(r_via["outcome"], "complete", "{r_via}");
+    assert_eq!(r_via["result"]["item"]["via_type"], "micro");
+    assert_eq!(r_via["result"]["item"]["layers"], json!(["F.Cu", "In1.Cu"]));
+}

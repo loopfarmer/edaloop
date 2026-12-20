@@ -69,6 +69,41 @@ pub struct PinTarget {
 }
 
 #[derive(Deserialize, Clone)]
+pub struct ArcObs {
+    pub net: String,
+    pub layer: String,
+    pub start: [f64; 2],
+    pub mid: [f64; 2],
+    pub end: [f64; 2],
+    pub width: f64,
+    #[serde(default)]
+    pub is_rf_or_hsi: bool,
+    #[serde(default)]
+    pub net_class: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct ViaSpanSpec {
+    #[serde(default = "d_through")]
+    pub via_type: String, // "through" | "blind" | "buried" | "micro"
+    pub layers: [String; 2],
+    pub size_mm: f64,
+    pub drill_mm: f64,
+    #[serde(default = "d_via_span_cost")]
+    pub cost: f64,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct AxialEscape {
+    pub net: String,
+    pub layer: String,
+    pub start: [f64; 2],
+    pub dir: [f64; 2],
+    #[serde(default = "d_escape_len")]
+    pub length_mm: f64,
+}
+
+#[derive(Deserialize, Clone)]
 pub struct NetSpec {
     pub name: String,
     #[serde(default = "d_width")]
@@ -81,6 +116,8 @@ pub struct NetSpec {
     pub is_hsi_or_clock: bool,
     #[serde(default)]
     pub net_class: Option<String>,
+    #[serde(default)]
+    pub bus_group: Option<String>,
     pub pins: Vec<PinTarget>,
 }
 
@@ -127,6 +164,8 @@ pub struct Problem {
     #[serde(default)]
     pub locked_tracks: Vec<SegObs>,
     #[serde(default)]
+    pub locked_arcs: Vec<ArcObs>,
+    #[serde(default)]
     pub locked_vias: Vec<ViaObs>,
     #[serde(default)]
     pub keepouts: Vec<RectObs>,
@@ -136,6 +175,16 @@ pub struct Problem {
     pub class_clearances: Vec<ClassClearance>,
     #[serde(default)]
     pub bend_zones: Vec<BendZone>,
+    #[serde(default)]
+    pub broadside_pairs: Vec<[String; 2]>,
+    #[serde(default = "d_broadside_pen")]
+    pub broadside_penalty: f64,
+    #[serde(default = "d_river_bonus")]
+    pub river_bonus: f64,
+    #[serde(default)]
+    pub via_spans: Vec<ViaSpanSpec>,
+    #[serde(default)]
+    pub axial_escapes: Vec<AxialEscape>,
     #[serde(default)]
     pub nets: Vec<NetSpec>,
     #[serde(default)]
@@ -167,6 +216,8 @@ pub struct ViaOut {
     pub size: f64,
     pub drill: f64,
     pub layers: [String; 2],
+    #[serde(default = "d_through")]
+    pub via_type: String,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -196,10 +247,90 @@ fn d_grid() -> f64 {
     0.25
 }
 fn d_via_size() -> f64 {
-    0.56
+    0.6096
 }
 fn d_via_drill() -> f64 {
     0.254
+}
+fn d_broadside_pen() -> f64 {
+    8.0
+}
+fn d_river_bonus() -> f64 {
+    0.15
+}
+fn d_through() -> String {
+    "through".to_string()
+}
+fn d_via_span_cost() -> f64 {
+    6.0
+}
+fn d_escape_len() -> f64 {
+    0.5
+}
+
+fn arc_to_segments(arc: &ArcObs, chords: usize) -> Vec<SegObs> {
+    let [x1, y1] = arc.start;
+    let [x2, y2] = arc.mid;
+    let [x3, y3] = arc.end;
+    let det = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
+    if det.abs() < 1e-12 {
+        return vec![
+            SegObs {
+                net: arc.net.clone(),
+                layer: arc.layer.clone(),
+                start: arc.start,
+                end: arc.mid,
+                width: arc.width,
+                is_rf_or_hsi: arc.is_rf_or_hsi,
+                net_class: arc.net_class.clone(),
+            },
+            SegObs {
+                net: arc.net.clone(),
+                layer: arc.layer.clone(),
+                start: arc.mid,
+                end: arc.end,
+                width: arc.width,
+                is_rf_or_hsi: arc.is_rf_or_hsi,
+                net_class: arc.net_class.clone(),
+            },
+        ];
+    }
+    let s1 = x1 * x1 + y1 * y1;
+    let s2 = x2 * x2 + y2 * y2;
+    let s3 = x3 * x3 + y3 * y3;
+    let cx = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / det;
+    let cy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / det;
+    let r = (x1 - cx).hypot(y1 - cy);
+    let tau = 2.0 * std::f64::consts::PI;
+    let a1 = (y1 - cy).atan2(x1 - cx);
+    let am = (y2 - cy).atan2(x2 - cx);
+    let a3 = (y3 - cy).atan2(x3 - cx);
+    let ccw_mid = (am - a1).rem_euclid(tau);
+    let ccw_end = (a3 - a1).rem_euclid(tau);
+    let sweep = if ccw_mid < ccw_end {
+        ccw_end
+    } else {
+        -(tau - ccw_end)
+    };
+    let n = chords.max(2);
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let ang = a1 + sweep * (i as f64) / (n as f64);
+        pts.push([cx + r * ang.cos(), cy + r * ang.sin()]);
+    }
+    let mut out = Vec::with_capacity(n);
+    for w in pts.windows(2) {
+        out.push(SegObs {
+            net: arc.net.clone(),
+            layer: arc.layer.clone(),
+            start: w[0],
+            end: w[1],
+            width: arc.width,
+            is_rf_or_hsi: arc.is_rf_or_hsi,
+            net_class: arc.net_class.clone(),
+        });
+    }
+    out
 }
 fn d_iters() -> usize {
     12
@@ -282,6 +413,8 @@ struct GridEnv<'a> {
     g: f64,
     problem: &'a Problem,
     layer_idx: HashMap<String, usize>,
+    resolved_tracks: Vec<SegObs>,
+    broadside_partners: Vec<Vec<usize>>,
     xtalk_penalty: Vec<f64>,
     split_penalty: Vec<f64>,
     static_keepout: Vec<bool>,
@@ -359,8 +492,25 @@ impl<'a> GridEnv<'a> {
                 }
             }
         }
-        // Soft 3W crosstalk guard zone around locked RF / HSI segments
-        for seg in &problem.locked_tracks {
+        let mut resolved_tracks: Vec<SegObs> = problem.locked_tracks.clone();
+        for arc in &problem.locked_arcs {
+            resolved_tracks.extend(arc_to_segments(arc, 8));
+        }
+        let mut broadside_partners: Vec<Vec<usize>> = vec![Vec::new(); nz];
+        for pair in &problem.broadside_pairs {
+            if let (Some(&za), Some(&zb)) = (layer_idx.get(&pair[0]), layer_idx.get(&pair[1])) {
+                if za != zb {
+                    if !broadside_partners[za].contains(&zb) {
+                        broadside_partners[za].push(zb);
+                    }
+                    if !broadside_partners[zb].contains(&za) {
+                        broadside_partners[zb].push(za);
+                    }
+                }
+            }
+        }
+        // Soft 3W crosstalk guard zone around locked RF / HSI segments and arcs
+        for seg in &resolved_tracks {
             if !seg.is_rf_or_hsi {
                 continue;
             }
@@ -417,6 +567,8 @@ impl<'a> GridEnv<'a> {
             g,
             problem,
             layer_idx,
+            resolved_tracks,
+            broadside_partners,
             xtalk_penalty,
             split_penalty,
             static_keepout,
@@ -458,14 +610,74 @@ impl<'a> GridEnv<'a> {
         (ix, iy, z)
     }
 
-    fn via_clear(&self, ix: usize, iy: usize, blocked_for_via: &[bool]) -> bool {
+    fn via_span_clear(
+        &self,
+        ix: usize,
+        iy: usize,
+        z_a: usize,
+        z_b: usize,
+        blocked_for_via: &[bool],
+    ) -> bool {
         if self.bend_no_via[iy * self.nx + ix] {
             return false;
         }
-        let margin = ((self.problem.via_size_mm * 0.5 + 0.20) / self.g).ceil() as isize;
-        // Check footprint of via radius against any layer's foreign obstacles (sampled on layer 0 / all layers)
-        let _ = margin;
-        (0..self.nz).all(|z| !blocked_for_via[self.idx(ix, iy, z)])
+        let (lo, hi) = if z_a <= z_b { (z_a, z_b) } else { (z_b, z_a) };
+        (lo..=hi).all(|z| !blocked_for_via[self.idx(ix, iy, z)])
+    }
+
+    fn allowed_via_transitions(
+        &self,
+        z: usize,
+    ) -> Vec<(usize, String, f64, f64, i64, usize, usize)> {
+        if self.problem.via_spans.is_empty() {
+            let mut out = Vec::new();
+            for nz_target in 0..self.nz {
+                if nz_target == z {
+                    continue;
+                }
+                let cost = 6000_i64 + ((nz_target as isize - z as isize).abs() as i64) * 500;
+                out.push((
+                    nz_target,
+                    "through".to_string(),
+                    self.problem.via_size_mm,
+                    self.problem.via_drill_mm,
+                    cost,
+                    0,
+                    self.nz - 1,
+                ));
+            }
+            return out;
+        }
+        let mut out = Vec::new();
+        for sp in &self.problem.via_spans {
+            if let (Some(&za), Some(&zb)) =
+                (self.layer_idx.get(&sp.layers[0]), self.layer_idx.get(&sp.layers[1]))
+            {
+                let (lo, hi) = if za <= zb { (za, zb) } else { (zb, za) };
+                if z == za && zb != z {
+                    out.push((
+                        zb,
+                        sp.via_type.clone(),
+                        sp.size_mm,
+                        sp.drill_mm,
+                        (sp.cost * 1000.0).max(500.0) as i64,
+                        lo,
+                        hi,
+                    ));
+                } else if z == zb && za != z {
+                    out.push((
+                        za,
+                        sp.via_type.clone(),
+                        sp.size_mm,
+                        sp.drill_mm,
+                        (sp.cost * 1000.0).max(500.0) as i64,
+                        lo,
+                        hi,
+                    ));
+                }
+            }
+        }
+        out
     }
 
     fn clearance_for(&self, ca: Option<&str>, cb: Option<&str>, base_clr: f64) -> f64 {
@@ -531,7 +743,7 @@ impl<'a> GridEnv<'a> {
             }
         }
 
-        for seg in &self.problem.locked_tracks {
+        for seg in &self.resolved_tracks {
             if own_nets.contains(seg.net.as_str()) {
                 continue;
             }
@@ -651,6 +863,8 @@ impl<'a> GridEnv<'a> {
         own_net_cells: &HashSet<usize>,
         present_weight: f64,
         price_splits: bool,
+        bus_cells: Option<&HashSet<usize>>,
+        corridor_mem: Option<&HashSet<usize>>,
     ) -> Option<Vec<usize>> {
         if goals.is_empty() {
             return None;
@@ -681,7 +895,6 @@ impl<'a> GridEnv<'a> {
             idx: start_idx,
         });
 
-        let via_penalty = 6000_i64;
         let max_expansions = (n * 2).min(450_000);
         let mut expansions = 0usize;
 
@@ -738,6 +951,38 @@ impl<'a> GridEnv<'a> {
                     if price_splits {
                         step_f += self.split_penalty[nidx] * 250.0;
                     }
+                    // Dual-stripline broadside avoidance: penalize overlapping foreign nets on adjacent signal layers.
+                    for &pz in &self.broadside_partners[z] {
+                        let pidx = self.idx(nix, niy, pz);
+                        if present_occ[pidx] > 0 && !own_net_cells.contains(&pidx) {
+                            step_f += self.problem.broadside_penalty * 1000.0;
+                        }
+                    }
+                    // River routing: gentle attraction alongside same-bus sibling nets on the same layer.
+                    if let Some(bc) = bus_cells {
+                        if self.problem.river_bonus > 0.0 {
+                            let near_bus = [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)]
+                                .iter()
+                                .any(|&(ox, oy)| {
+                                    let bx = nix as isize + ox;
+                                    let by = niy as isize + oy;
+                                    bx >= 0
+                                        && by >= 0
+                                        && bx < self.nx as isize
+                                        && by < self.ny as isize
+                                        && bc.contains(&self.idx(bx as usize, by as usize, z))
+                                });
+                            if near_bus {
+                                step_f = (step_f - self.problem.river_bonus * 1000.0).max(1.0);
+                            }
+                        }
+                    }
+                    // Rip-up corridor memory: small discount on the net's prior uncongested cells.
+                    if let Some(cm) = corridor_mem {
+                        if cm.contains(&nidx) {
+                            step_f = (step_f - 120.0).max(1.0);
+                        }
+                    }
                 }
                 let bidx = niy * self.nx + nix;
                 if dx != 0 && self.bend_h_penalty[bidx] > 0.0 {
@@ -761,17 +1006,18 @@ impl<'a> GridEnv<'a> {
                 }
             }
 
-            if self.nz > 1 && idx != start_idx && self.via_clear(ix, iy, via_blocked) {
-                for nz_target in 0..self.nz {
-                    if nz_target == z {
+            if self.nz > 1 && idx != start_idx {
+                for (nz_target, _vt, _vsz, _vdr, base_vcost, lo_z, hi_z) in
+                    self.allowed_via_transitions(z)
+                {
+                    if !self.via_span_clear(ix, iy, lo_z, hi_z, via_blocked) {
                         continue;
                     }
                     let nidx = self.idx(ix, iy, nz_target);
                     if !goals.contains(&nidx) && blocked[nidx] {
                         continue;
                     }
-                    let mut vcost =
-                        via_penalty + ((nz_target as isize - z as isize).abs() as i64) * 500;
+                    let mut vcost = base_vcost;
                     if !own_net_cells.contains(&nidx) {
                         vcost += (present_occ[nidx] as f64 * present_weight * 1000.0) as i64;
                         vcost += (history_cost[nidx] * 1000.0) as i64;
@@ -880,18 +1126,35 @@ fn emit_simplified(
                 }
                 if seen_vias.insert((cur.0, cur.1)) {
                     let (vx, vy) = env.xy(cur.0, cur.1);
-                    let l_top = env.problem.layers[0].name.clone();
-                    let l_bot = env.problem.layers[env.nz - 1].name.clone();
+                    let mut vtype = "through".to_string();
+                    let mut vsize = env.problem.via_size_mm;
+                    let mut vdrill = env.problem.via_drill_mm;
+                    let mut l_top = env.problem.layers[0].name.clone();
+                    let mut l_bot = env.problem.layers[env.nz - 1].name.clone();
+                    if !env.problem.via_spans.is_empty() {
+                        if let Some((_, vt, vsz, vdr, _, lo_z, hi_z)) = env
+                            .allowed_via_transitions(prev.2)
+                            .into_iter()
+                            .find(|(tz, ..)| *tz == cur.2)
+                        {
+                            vtype = vt;
+                            vsize = vsz;
+                            vdrill = vdr;
+                            l_top = env.problem.layers[lo_z].name.clone();
+                            l_bot = env.problem.layers[hi_z].name.clone();
+                        }
+                    }
                     vias_out.push(ViaOut {
                         net: net.to_string(),
                         x: round4(vx),
                         y: round4(vy),
-                        size: env.problem.via_size_mm,
-                        drill: env.problem.via_drill_mm,
+                        size: vsize,
+                        drill: vdrill,
                         layers: [l_top.clone(), l_bot.clone()],
+                        via_type: vtype.clone(),
                     });
                     if vias_per_trans > 1 {
-                        let extra = (env.problem.via_size_mm + 0.30).max(0.85);
+                        let extra = (vsize + 0.30).max(0.85);
                         let mut added_extra = 1;
                         for k in 0..8 {
                             if added_extra >= vias_per_trans {
@@ -901,16 +1164,17 @@ fn emit_simplified(
                             let ex = vx + extra * ang.cos();
                             let ey = vy + extra * ang.sin();
                             let snap_e = env.snap(ex, ey, &l_top);
-                            let idx_top = env.idx(snap_e.0, snap_e.1, 0);
-                            let idx_bot = env.idx(snap_e.0, snap_e.1, env.nz - 1);
+                            let idx_top = env.idx(snap_e.0, snap_e.1, env.layer_idx[&l_top]);
+                            let idx_bot = env.idx(snap_e.0, snap_e.1, env.layer_idx[&l_bot]);
                             if !blocked[idx_top] && !blocked[idx_bot] {
                                 vias_out.push(ViaOut {
                                     net: net.to_string(),
                                     x: round4(ex),
                                     y: round4(ey),
-                                    size: env.problem.via_size_mm,
-                                    drill: env.problem.via_drill_mm,
+                                    size: vsize,
+                                    drill: vdrill,
                                     layers: [l_top.clone(), l_bot.clone()],
+                                    via_type: vtype.clone(),
                                 });
                                 added_extra += 1;
                             }
@@ -1034,6 +1298,8 @@ pub fn route_board(problem: &Problem) -> Outcome {
             &own_cells,
             4.0,
             true,
+            None,
+            None,
         ) {
             let half = (dp.width_mm + dp.gap_mm) * 0.5;
             let dx = me.0 - ms.0;
@@ -1129,6 +1395,7 @@ pub fn route_board(problem: &Problem) -> Outcome {
                     size: cv.size.min(0.4),
                     drill: cv.drill.min(0.2),
                     layers: cv.layers.clone(),
+                    via_type: cv.via_type.clone(),
                 });
                 vias_out.push(ViaOut {
                     net: dp.neg_net.clone(),
@@ -1137,6 +1404,7 @@ pub fn route_board(problem: &Problem) -> Outcome {
                     size: cv.size.min(0.4),
                     drill: cv.drill.min(0.2),
                     layers: cv.layers.clone(),
+                    via_type: cv.via_type.clone(),
                 });
                 let gnd_off = half + 0.65;
                 vias_out.push(ViaOut {
@@ -1149,6 +1417,7 @@ pub fn route_board(problem: &Problem) -> Outcome {
                         env.problem.layers[0].name.clone(),
                         env.problem.layers[env.nz - 1].name.clone(),
                     ],
+                    via_type: "through".to_string(),
                 });
                 vias_out.push(ViaOut {
                     net: problem.ground_net.clone(),
@@ -1160,6 +1429,7 @@ pub fn route_board(problem: &Problem) -> Outcome {
                         env.problem.layers[0].name.clone(),
                         env.problem.layers[env.nz - 1].name.clone(),
                     ],
+                    via_type: "through".to_string(),
                 });
             }
             for &cidx in &cpath {
@@ -1204,6 +1474,8 @@ pub fn route_board(problem: &Problem) -> Outcome {
 
     let mut net_paths: Vec<Option<Vec<Vec<usize>>>> = vec![None; active_nets.len()];
     let mut net_cells: Vec<Vec<usize>> = vec![Vec::new(); active_nets.len()];
+    let mut corridor_mem_per_net: Vec<HashSet<usize>> = vec![HashSet::new(); active_nets.len()];
+    let mut bus_group_cells: HashMap<String, HashSet<usize>> = HashMap::new();
     let net_snaps: Vec<Vec<(usize, usize, usize)>> = active_nets
         .iter()
         .map(|net| {
@@ -1216,7 +1488,27 @@ pub fn route_board(problem: &Problem) -> Outcome {
                         .find(|l| env.layer_idx.contains_key(*l))
                         .map(|s| s.as_str())
                         .unwrap_or(env.problem.layers[0].name.as_str());
-                    env.snap(p.x, p.y, lyr)
+                    let mut target_x = p.x;
+                    let mut target_y = p.y;
+                    for esc in &problem.axial_escapes {
+                        if esc.net == net.name && esc.layer == lyr {
+                            let d = ((esc.start[0] - p.x).powi(2) + (esc.start[1] - p.y).powi(2)).sqrt();
+                            let dl = (esc.dir[0].powi(2) + esc.dir[1].powi(2)).sqrt();
+                            if d < 0.05 && dl > 1e-6 {
+                                target_x = esc.start[0] + (esc.dir[0] / dl) * esc.length_mm;
+                                target_y = esc.start[1] + (esc.dir[1] / dl) * esc.length_mm;
+                                segments_out.push(SegmentOut {
+                                    net: net.name.clone(),
+                                    layer: lyr.to_string(),
+                                    start: [round4(esc.start[0]), round4(esc.start[1])],
+                                    end: [round4(target_x), round4(target_y)],
+                                    width: net.width_mm,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    env.snap(target_x, target_y, lyr)
                 })
                 .collect()
         })
@@ -1237,6 +1529,12 @@ pub fn route_board(problem: &Problem) -> Outcome {
                 if !conflicted {
                     continue;
                 }
+                // Retain only uncongested prior cells as rip-up corridor memory.
+                corridor_mem_per_net[ni] = net_cells[ni]
+                    .iter()
+                    .copied()
+                    .filter(|&c| present_occ[c] <= 1)
+                    .collect();
                 for &c in &net_cells[ni] {
                     present_occ[c] = present_occ[c].saturating_sub(1);
                 }
@@ -1244,6 +1542,15 @@ pub fn route_board(problem: &Problem) -> Outcome {
             }
 
             let net = active_nets[ni];
+            let bus_ref = net
+                .bus_group
+                .as_ref()
+                .and_then(|bg| bus_group_cells.get(bg));
+            let mem_ref = if corridor_mem_per_net[ni].is_empty() {
+                None
+            } else {
+                Some(&corridor_mem_per_net[ni])
+            };
             let snaps = &net_snaps[ni];
             let mst_edges = pin_mst_order(&net.pins);
             let mut tree_cells: HashSet<usize> = HashSet::new();
@@ -1272,6 +1579,8 @@ pub fn route_board(problem: &Problem) -> Outcome {
                     &tree_cells,
                     present_weight,
                     net.is_hsi_or_clock,
+                    bus_ref,
+                    mem_ref,
                 ) {
                     for &c in &p {
                         tree_cells.insert(c);
@@ -1293,6 +1602,9 @@ pub fn route_board(problem: &Problem) -> Outcome {
                     .collect();
                 for &c in &uniq {
                     present_occ[c] = present_occ[c].saturating_add(1);
+                }
+                if let Some(ref bg) = net.bus_group {
+                    bus_group_cells.entry(bg.clone()).or_default().extend(&uniq);
                 }
                 net_cells[ni] = uniq;
                 net_paths[ni] = Some(built_paths);
@@ -1388,11 +1700,17 @@ mod tests {
                 net_class: None,
             }],
             locked_tracks: vec![],
+            locked_arcs: vec![],
             locked_vias: vec![],
             keepouts: vec![],
             ref_voids: vec![],
             class_clearances: vec![],
             bend_zones: vec![],
+            broadside_pairs: vec![],
+            broadside_penalty: d_broadside_pen(),
+            river_bonus: d_river_bonus(),
+            via_spans: vec![],
+            axial_escapes: vec![],
             nets: vec![NetSpec {
                 name: "SIG1".into(),
                 width_mm: 0.2,
@@ -1400,6 +1718,7 @@ mod tests {
                 vias_per_transition: 1,
                 is_hsi_or_clock: false,
                 net_class: None,
+                bus_group: None,
                 pins: vec![
                     PinTarget {
                         x: 2.0,
@@ -1433,11 +1752,17 @@ mod tests {
             layers: two_layer(),
             pads: vec![],
             locked_tracks: vec![],
+            locked_arcs: vec![],
             locked_vias: vec![],
             keepouts: vec![],
             ref_voids: vec![],
             class_clearances: vec![],
             bend_zones: vec![],
+            broadside_pairs: vec![],
+            broadside_penalty: d_broadside_pen(),
+            river_bonus: d_river_bonus(),
+            via_spans: vec![],
+            axial_escapes: vec![],
             nets: vec![
                 NetSpec {
                     name: "N_H".into(),
@@ -1446,6 +1771,7 @@ mod tests {
                     vias_per_transition: 1,
                     is_hsi_or_clock: false,
                     net_class: None,
+                    bus_group: None,
                     pins: vec![
                         PinTarget {
                             x: 2.0,
@@ -1466,6 +1792,7 @@ mod tests {
                     vias_per_transition: 1,
                     is_hsi_or_clock: false,
                     net_class: None,
+                    bus_group: None,
                     pins: vec![
                         PinTarget {
                             x: 6.0,
@@ -1500,11 +1827,17 @@ mod tests {
             layers: two_layer(),
             pads: vec![],
             locked_tracks: vec![],
+            locked_arcs: vec![],
             locked_vias: vec![],
             keepouts: vec![],
             ref_voids: vec![],
             class_clearances: vec![],
             bend_zones: vec![],
+            broadside_pairs: vec![],
+            broadside_penalty: d_broadside_pen(),
+            river_bonus: d_river_bonus(),
+            via_spans: vec![],
+            axial_escapes: vec![],
             nets: vec![],
             diff_pairs: vec![DiffPairSpec {
                 name: "HS".into(),
@@ -1564,6 +1897,7 @@ mod tests {
             }],
             pads: vec![],
             locked_tracks: vec![],
+            locked_arcs: vec![],
             locked_vias: vec![],
             keepouts: vec![],
             ref_voids: vec![RectObs {
@@ -1572,6 +1906,11 @@ mod tests {
             }],
             class_clearances: vec![],
             bend_zones: vec![],
+            broadside_pairs: vec![],
+            broadside_penalty: d_broadside_pen(),
+            river_bonus: d_river_bonus(),
+            via_spans: vec![],
+            axial_escapes: vec![],
             nets: vec![NetSpec {
                 name: "CLK".into(),
                 width_mm: 0.15,
@@ -1579,6 +1918,7 @@ mod tests {
                 vias_per_transition: 1,
                 is_hsi_or_clock: true,
                 net_class: None,
+                bus_group: None,
                 pins: vec![
                     PinTarget {
                         x: 2.0,
@@ -1631,6 +1971,7 @@ mod tests {
                 is_rf_or_hsi: true,
                 net_class: Some("RF".into()),
             }],
+            locked_arcs: vec![],
             locked_vias: vec![],
             keepouts: vec![],
             ref_voids: vec![],
@@ -1640,6 +1981,11 @@ mod tests {
                 clearance_mm: 1.2,
             }],
             bend_zones: vec![],
+            broadside_pairs: vec![],
+            broadside_penalty: d_broadside_pen(),
+            river_bonus: d_river_bonus(),
+            via_spans: vec![],
+            axial_escapes: vec![],
             nets: vec![NetSpec {
                 name: "HSI_CLK".into(),
                 width_mm: 0.2,
@@ -1647,6 +1993,7 @@ mod tests {
                 vias_per_transition: 1,
                 is_hsi_or_clock: true,
                 net_class: Some("HSI".into()),
+                bus_group: None,
                 pins: vec![
                     PinTarget {
                         x: 2.0,
@@ -1688,6 +2035,7 @@ mod tests {
             layers: two_layer(),
             pads: vec![],
             locked_tracks: vec![],
+            locked_arcs: vec![],
             locked_vias: vec![],
             keepouts: vec![],
             ref_voids: vec![],
@@ -1698,6 +2046,11 @@ mod tests {
                 no_vias: true,
                 parallel_penalty: 50.0,
             }],
+            broadside_pairs: vec![],
+            broadside_penalty: d_broadside_pen(),
+            river_bonus: d_river_bonus(),
+            via_spans: vec![],
+            axial_escapes: vec![],
             nets: vec![NetSpec {
                 name: "FLEX_SIG".into(),
                 width_mm: 0.2,
@@ -1705,6 +2058,7 @@ mod tests {
                 vias_per_transition: 1,
                 is_hsi_or_clock: false,
                 net_class: None,
+                bus_group: None,
                 pins: vec![
                     PinTarget {
                         x: 6.0,
@@ -1742,5 +2096,227 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn base_problem(layers: Vec<LayerSpec>, outline: [f64; 4]) -> Problem {
+        Problem {
+            grid_mm: 0.25,
+            outline,
+            layers,
+            pads: vec![],
+            locked_tracks: vec![],
+            locked_arcs: vec![],
+            locked_vias: vec![],
+            keepouts: vec![],
+            ref_voids: vec![],
+            class_clearances: vec![],
+            bend_zones: vec![],
+            broadside_pairs: vec![],
+            broadside_penalty: d_broadside_pen(),
+            river_bonus: d_river_bonus(),
+            via_spans: vec![],
+            axial_escapes: vec![],
+            nets: vec![],
+            diff_pairs: vec![],
+            via_size_mm: d_via_size(),
+            via_drill_mm: d_via_drill(),
+            max_iterations: 8,
+            ground_net: "GND".into(),
+        }
+    }
+
+    #[test]
+    fn default_via_size_meets_ipc_class3_floor() {
+        assert!((d_via_size() - 0.6096).abs() < 1e-6);
+        let annular = (d_via_size() - d_via_drill()) * 0.5;
+        assert!(annular >= 0.1778 - 1e-6, "annular ring {annular} < 0.1778");
+    }
+
+    #[test]
+    fn locked_arc_blocks_crossing_track() {
+        let mut p = base_problem(
+            vec![LayerSpec {
+                name: "F.Cu".into(),
+                cost: 1.0,
+                preferred: None,
+            }],
+            [0.0, 0.0, 12.0, 10.0],
+        );
+        p.locked_arcs.push(ArcObs {
+            net: "RF_ARC".into(),
+            layer: "F.Cu".into(),
+            start: [6.0, 3.0],
+            mid: [7.0, 5.0],
+            end: [6.0, 7.0],
+            width: 0.3,
+            is_rf_or_hsi: true,
+            net_class: Some("RF".into()),
+        });
+        p.nets.push(NetSpec {
+            name: "SIG_AROUND".into(),
+            width_mm: 0.2,
+            clearance_mm: 0.2,
+            vias_per_transition: 1,
+            is_hsi_or_clock: false,
+            net_class: None,
+            bus_group: None,
+            pins: vec![
+                PinTarget { x: 2.0, y: 5.0, layers: vec!["F.Cu".into()] },
+                PinTarget { x: 10.0, y: 5.0, layers: vec!["F.Cu".into()] },
+            ],
+        });
+        let out = route_board(&p);
+        assert_eq!(out.routed_nets, vec!["SIG_AROUND"]);
+        // Verify no routed segment hits the arc apex at (7.0, 5.0)
+        for s in &out.segments {
+            let d = pt_seg_dist(7.0, 5.0, s.start[0], s.start[1], s.end[0], s.end[1]);
+            assert!(d >= 0.4, "segment {s:?} encroached on locked arc apex (d={d:.3})");
+        }
+    }
+
+    #[test]
+    fn broadside_pair_avoids_overlapping_adjacent_layer() {
+        let mut p = base_problem(
+            vec![
+                LayerSpec { name: "In1.Cu".into(), cost: 1.0, preferred: Some("H".into()) },
+                LayerSpec { name: "In2.Cu".into(), cost: 1.0, preferred: Some("H".into()) },
+            ],
+            [0.0, 0.0, 14.0, 10.0],
+        );
+        p.broadside_pairs = vec![["In1.Cu".into(), "In2.Cu".into()]];
+        p.broadside_penalty = 20.0;
+        p.nets.push(NetSpec {
+            name: "A".into(),
+            width_mm: 0.15,
+            clearance_mm: 0.15,
+            vias_per_transition: 1,
+            is_hsi_or_clock: true,
+            net_class: None,
+            bus_group: None,
+            pins: vec![
+                PinTarget { x: 2.0, y: 5.0, layers: vec!["In1.Cu".into()] },
+                PinTarget { x: 12.0, y: 5.0, layers: vec!["In1.Cu".into()] },
+            ],
+        });
+        p.nets.push(NetSpec {
+            name: "B".into(),
+            width_mm: 0.15,
+            clearance_mm: 0.15,
+            vias_per_transition: 1,
+            is_hsi_or_clock: true,
+            net_class: None,
+            bus_group: None,
+            pins: vec![
+                PinTarget { x: 2.0, y: 5.0, layers: vec!["In2.Cu".into()] },
+                PinTarget { x: 12.0, y: 5.0, layers: vec!["In2.Cu".into()] },
+            ],
+        });
+        let out = route_board(&p);
+        assert_eq!(out.routed_nets.len(), 2);
+        let b_mid_y: Vec<f64> = out
+            .segments
+            .iter()
+            .filter(|s| s.net == "B" && s.layer == "In2.Cu" && s.start[0].max(s.end[0]) >= 5.0 && s.start[0].min(s.end[0]) <= 9.0)
+            .map(|s| (s.start[1] + s.end[1]) * 0.5)
+            .collect();
+        assert!(
+            b_mid_y.iter().any(|&y| (y - 5.0).abs() > 0.2),
+            "expected net B on In2.Cu to offset off y=5.0 to avoid broadside overlap: {b_mid_y:?}"
+        );
+    }
+
+    #[test]
+    fn bus_group_and_hdi_via_spans_route_microvia() {
+        let mut p = base_problem(
+            vec![
+                LayerSpec { name: "F.Cu".into(), cost: 1.0, preferred: Some("H".into()) },
+                LayerSpec { name: "In1.Cu".into(), cost: 1.0, preferred: Some("V".into()) },
+                LayerSpec { name: "B.Cu".into(), cost: 2.0, preferred: Some("H".into()) },
+            ],
+            [0.0, 0.0, 12.0, 10.0],
+        );
+        p.via_spans.push(ViaSpanSpec {
+            via_type: "micro".into(),
+            layers: ["F.Cu".into(), "In1.Cu".into()],
+            size_mm: 0.25,
+            drill_mm: 0.1,
+            cost: 2.0,
+        });
+        // Block B.Cu at transition area to verify microvia only checks spanned layers (F.Cu..In1.Cu).
+        p.keepouts.push(RectObs {
+            layer: "B.Cu".into(),
+            bounds: [1.0, 1.0, 11.0, 9.0],
+        });
+        p.nets.push(NetSpec {
+            name: "BUS0".into(),
+            width_mm: 0.12,
+            clearance_mm: 0.12,
+            vias_per_transition: 1,
+            is_hsi_or_clock: false,
+            net_class: None,
+            bus_group: Some("DATA".into()),
+            pins: vec![
+                PinTarget { x: 2.0, y: 5.0, layers: vec!["F.Cu".into()] },
+                PinTarget { x: 10.0, y: 5.0, layers: vec!["In1.Cu".into()] },
+            ],
+        });
+        p.nets.push(NetSpec {
+            name: "BUS1".into(),
+            width_mm: 0.12,
+            clearance_mm: 0.12,
+            vias_per_transition: 1,
+            is_hsi_or_clock: false,
+            net_class: None,
+            bus_group: Some("DATA".into()),
+            pins: vec![
+                PinTarget { x: 2.0, y: 5.5, layers: vec!["F.Cu".into()] },
+                PinTarget { x: 10.0, y: 5.5, layers: vec!["In1.Cu".into()] },
+            ],
+        });
+        let out = route_board(&p);
+        assert_eq!(out.routed_nets.len(), 2, "failed: {:?}", out.failed_nets);
+        assert!(!out.vias.is_empty());
+        assert!(out.vias.iter().all(|v| v.via_type == "micro" && v.layers == ["F.Cu", "In1.Cu"]));
+    }
+
+    #[test]
+    fn axial_escape_emits_stub_and_routes_from_tip() {
+        let mut p = base_problem(
+            vec![LayerSpec {
+                name: "F.Cu".into(),
+                cost: 1.0,
+                preferred: Some("H".into()),
+            }],
+            [0.0, 0.0, 12.0, 10.0],
+        );
+        p.axial_escapes.push(AxialEscape {
+            net: "ESC_SIG".into(),
+            layer: "F.Cu".into(),
+            start: [2.0, 5.0],
+            dir: [1.0, 0.0],
+            length_mm: 0.75,
+        });
+        p.nets.push(NetSpec {
+            name: "ESC_SIG".into(),
+            width_mm: 0.15,
+            clearance_mm: 0.15,
+            vias_per_transition: 1,
+            is_hsi_or_clock: false,
+            net_class: None,
+            bus_group: None,
+            pins: vec![
+                PinTarget { x: 2.0, y: 5.0, layers: vec!["F.Cu".into()] },
+                PinTarget { x: 10.0, y: 5.0, layers: vec!["F.Cu".into()] },
+            ],
+        });
+        let out = route_board(&p);
+        assert_eq!(out.routed_nets, vec!["ESC_SIG"]);
+        assert!(
+            out.segments.iter().any(|s| {
+                (s.start[0] - 2.0).abs() < 1e-3 && (s.end[0] - 2.75).abs() < 1e-3
+            }),
+            "expected axial escape stub [2.0,5.0]->[2.75,5.0] in {:?}",
+            out.segments
+        );
     }
 }

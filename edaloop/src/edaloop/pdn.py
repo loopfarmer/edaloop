@@ -29,6 +29,86 @@ PKG_PARASITICS = {
 }
 
 
+# Empirical Class-II MLCC DC-bias derating parameters for C_eff = C0 / (1 + alpha * (V / V_rated)^beta).
+# Clearly tagged as empirical estimates (use vendor SimSurfing/SPICE curves for sign-off).
+_DC_BIAS_PARAMS: dict[tuple[str, str], tuple[float, float]] = {
+    ("X7R", "0201"): (2.4, 2.0),
+    ("X7R", "0402"): (1.6, 2.0),
+    ("X7R", "0603"): (1.0, 2.0),
+    ("X7R", "0805"): (0.65, 2.0),
+    ("X7R", "1206"): (0.40, 2.0),
+    ("X5R", "0201"): (3.2, 1.8),
+    ("X5R", "0402"): (2.2, 1.8),
+    ("X5R", "0603"): (1.4, 1.8),
+    ("X5R", "0805"): (0.90, 1.8),
+    ("X5R", "1206"): (0.55, 1.8),
+    ("X6S", "0402"): (2.0, 1.9),
+    ("X6S", "0603"): (1.3, 1.9),
+}
+
+
+def mlcc_dc_bias_factor(dielectric: str, package: str, v_dc: float, v_rated: float | None) -> float:
+    """Empirical MLCC capacitance retention factor under DC bias (1.0 for C0G/NP0)."""
+    diel = str(dielectric or "").upper()
+    if diel in ("C0G", "NP0"):
+        return 1.0
+    if not v_rated or v_rated <= 0 or v_dc <= 0:
+        return 1.0
+    ratio = min(max(float(v_dc) / float(v_rated), 0.0), 1.5)
+    pkg = "0603"
+    for code in ("0201", "0402", "0603", "0805", "1206", "1210"):
+        if code in str(package or ""):
+            pkg = "1206" if code == "1210" else code
+            break
+    alpha, beta = _DC_BIAS_PARAMS.get((diel, pkg), _DC_BIAS_PARAMS.get(("X7R", pkg), (1.0, 2.0)))
+    return round(1.0 / (1.0 + alpha * (ratio ** beta)), 4)
+
+
+def _measure_plane_geometry(board: Board, net: str) -> tuple[float | None, float | None, str | None]:
+    """Measure overlapping (rail zone ∩ GND zone) area in mm² and nearest dielectric gap h_plane_mm."""
+    try:
+        from shapely.geometry import Polygon
+        from shapely.ops import unary_union
+    except ImportError:
+        return None, None, None
+    zones = board.zones()
+    rail_polys: dict[str, list] = {}
+    gnd_polys: dict[str, list] = {}
+    for z in zones:
+        if z.get("is_keepout") or len(z.get("outline") or ()) < 3:
+            continue
+        poly = Polygon(z["outline"]).buffer(0)
+        if poly.is_empty or poly.area <= 0:
+            continue
+        if z["net"] == net:
+            for lyr in z["layers"]:
+                rail_polys.setdefault(lyr, []).append(poly)
+        elif str(z["net"]).upper() == "GND":
+            for lyr in z["layers"]:
+                gnd_polys.setdefault(lyr, []).append(poly)
+    if not rail_polys or not gnd_polys:
+        return None, None, None
+    best_dist = math.inf
+    best_area = 0.0
+    best_layer = None
+    for r_lyr, r_list in rail_polys.items():
+        r_u = unary_union(r_list)
+        for g_lyr, g_list in gnd_polys.items():
+            if g_lyr == r_lyr:
+                continue
+            dist = board.layer_distance_mm(r_lyr, g_lyr)
+            if dist is None or dist <= 0:
+                continue
+            ov_area = float(r_u.intersection(unary_union(g_list)).area)
+            if ov_area > 1.0 and (dist < best_dist - 1e-6 or (abs(dist - best_dist) <= 1e-6 and ov_area > best_area)):
+                best_dist = dist
+                best_area = ov_area
+                best_layer = r_lyr
+    if best_layer is None:
+        return None, None, None
+    return round(best_area, 2), round(best_dist, 4), best_layer
+
+
 def _pkg_esl_esr(footprint: str, c_f: float) -> tuple[float, float]:
     fp = str(footprint or "")
     for code, (esl, esr) in PKG_PARASITICS.items():
@@ -155,9 +235,14 @@ def solve_pdn_rail(
     gnd_vias = [t.start for t in board.tracks if t.kind == "via" and t.net.upper() == "GND"]
     pwr_vias = [t.start for t in board.tracks if t.kind == "via" and t.net == net]
 
+    voltage_v = _voltage_hint(net, rail_cfg)
+    measured_area, measured_h, measured_layer = _measure_plane_geometry(board, net)
     gaps = board.dielectric_gaps_mm()
     layers = board.copper_layers() or ["F.Cu", "B.Cu"]
-    h_plane_mm = gaps.get((layers[0], layers[1]), 0.2) if len(layers) >= 2 else 1.5
+    if measured_h is not None:
+        h_plane_mm = measured_h
+    else:
+        h_plane_mm = gaps.get((layers[0], layers[1]), 0.2) if len(layers) >= 2 else 1.5
     thick = board.copper_thickness_um()
     er = 4.3
     setup = _child(board.tree, "setup")
@@ -170,6 +255,7 @@ def solve_pdn_rail(
     # Discover decoupling capacitors bridging `net` and a GND net.
     explicit_caps = {str(c.get("ref")): dict(c) for c in (rail_cfg.get("caps") or []) if isinstance(c, dict) and c.get("ref")}
     cap_branches: list[dict] = []
+    derating_violations: list[dict] = []
     for ref, rpads in sorted(by_ref.items()):
         nets_on = {p["net"] for p in rpads}
         if net not in nets_on or not any(n.upper() == "GND" for n in nets_on):
@@ -182,19 +268,34 @@ def solve_pdn_rail(
         c_f = float(over["c_f"]) if over.get("c_f") is not None else capacitance_f(val_str)
         if not c_f or c_f <= 0:
             continue
-        pkg_esl, esr = _pkg_esl_esr(meta.get("footprint", ""), c_f)
+        fp_name = meta.get("footprint", "")
+        pkg_esl, esr = _pkg_esl_esr(fp_name, c_f)
         if over.get("esl_nh") is not None:
             pkg_esl = float(over["esl_nh"])
         if over.get("esr_ohm") is not None:
             esr = float(over["esr_ohm"])
+        diel_raw = str(over.get("dielectric") or meta.get("dielectric") or "").upper()
+        derating_assumed = not bool(diel_raw)
+        diel = diel_raw or ("C0G" if c_f < 1e-8 else "X7R")
+        v_rated_raw = over.get("voltage_v") or meta.get("voltage_v") or meta.get("v_rated")
+        v_rated = float(v_rated_raw) if v_rated_raw is not None else None
+        if v_rated is not None and voltage_v > 0.80 * v_rated + 1e-9:
+            derating_violations.append({"ref": ref, "v_dc": voltage_v, "v_rated": v_rated})
+        dc_factor = mlcc_dc_bias_factor(diel, fp_name, voltage_v, v_rated)
+        c_eff = c_f * dc_factor
         loop_esl_nh = float(over["loop_esl_nh"]) if over.get("loop_esl_nh") is not None else decoupling_loop_inductance_nh(
             rpads, gnd_vias, pwr_vias, h_plane_mm=h_plane_mm, pkg_esl_nh=pkg_esl,
         )
-        srf_hz = 1.0 / (2.0 * math.pi * math.sqrt(c_f * loop_esl_nh * 1e-9))
+        srf_hz = 1.0 / (2.0 * math.pi * math.sqrt(max(c_eff, 1e-15) * loop_esl_nh * 1e-9))
         cap_branches.append({
             "ref": ref,
             "value": val_str or f"{c_f * 1e6:.3g}uF",
-            "c_f": c_f,
+            "dielectric": diel,
+            "c_f": c_eff,
+            "c_nom_f": c_f,
+            "c_eff_f": c_eff,
+            "dc_bias_factor": dc_factor,
+            "derating_assumed": derating_assumed,
             "esr_ohm": round(esr, 4),
             "loop_esl_nh": loop_esl_nh,
             "srf_mhz": round(srf_hz / 1e6, 2),
@@ -209,15 +310,15 @@ def solve_pdn_rail(
         z_cap = cap["esr_ohm"] + 1j * w * l_h + 1.0 / (1j * w * cap["c_f"])
         y_total = y_total + 1.0 / z_cap
 
-    # Power-ground cavity capacitance & spreading impedance (from pours on rail or effective area).
-    zone_area_mm2 = float(rail_cfg.get("plane_area_mm2", 120.0))
+    # Power-ground cavity capacitance & spreading impedance (real overlapping zone area when available).
+    plane_area_assumed = measured_area is None and rail_cfg.get("plane_area_mm2") is None
+    zone_area_mm2 = float(rail_cfg.get("plane_area_mm2") if rail_cfg.get("plane_area_mm2") is not None else (measured_area if measured_area is not None else 120.0))
     z_cavity = plane_cavity_impedance(freqs, zone_area_mm2, h_plane_mm, er=er, cu_um=min(thick.values(), default=35.0))
     y_total = y_total + 1.0 / z_cavity
     z_mag = np.abs(1.0 / y_total)
 
     loads = rail_cfg.get("loads") or {}
     total_a = sum(float(v) for v in loads.values())
-    voltage_v = _voltage_hint(net, rail_cfg)
     ripple_pct = float(rail_cfg.get("ripple_pct", 5.0))
     step_a = float(rail_cfg.get("transient_a") or max(0.5 * total_a, 0.25))
     z_target = float(rail_cfg.get("z_target_ohm") or (voltage_v * (ripple_pct / 100.0)) / max(step_a, 1e-6))
@@ -242,6 +343,11 @@ def solve_pdn_rail(
         "z_max_freq_mhz": round(z_max_freq / 1e6, 3),
         "cap_count": len(cap_branches),
         "worst_loop_esl_nh": round(max((c["loop_esl_nh"] for c in cap_branches), default=0.0), 3),
+        "plane_area_mm2": zone_area_mm2,
+        "plane_area_assumed": plane_area_assumed,
+        "plane_layer": measured_layer,
+        "h_plane_mm": h_plane_mm,
+        "voltage_derating_violations": derating_violations,
         "caps": cap_branches,
         "anti_resonances": anti,
         "freqs_hz": [float(f) for f in freqs[::4]],
@@ -328,6 +434,12 @@ def audit_pdn(
             findings.append((
                 f"pdn:{net}:high_loop_esl",
                 f"{net}: worst decoupling capacitor loop inductance {res['worst_loop_esl_nh']:.2f} nH > {max_esl_nh:.2f} nH; bring return via closer to pads",
+                "warning",
+            ))
+        for dv in res.get("voltage_derating_violations") or ():
+            findings.append((
+                f"pdn:{net}:cap_voltage_derating",
+                f"{net}: {dv['ref']} sees {dv['v_dc']:.2f} V > 80% of rated {dv['v_rated']:.2f} V (derating limit)",
                 "warning",
             ))
 

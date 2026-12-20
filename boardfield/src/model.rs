@@ -158,6 +158,18 @@ fn d_ttol() -> f64 {
 }
 
 #[derive(Deserialize, Clone)]
+pub struct ThermalSink {
+    #[serde(default)]
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub radius_mm: f64,
+    pub h_w_m2k: f64,
+    #[serde(default)]
+    pub ambient_c: Option<f64>,
+}
+
+#[derive(Deserialize, Clone)]
 pub struct Problem {
     pub bbox: [f64; 4],
     pub layers: Vec<Layer>,
@@ -174,6 +186,10 @@ pub struct Problem {
     pub rails: Vec<Rail>,
     #[serde(default)]
     pub parts: Vec<Part>,
+    #[serde(default)]
+    pub outline_polys: Vec<Vec<[f64; 2]>>,
+    #[serde(default)]
+    pub thermal_sinks: Vec<ThermalSink>,
     pub settings: Settings,
 }
 
@@ -820,6 +836,29 @@ fn thermal_stencil(p: &Problem, m: &Mask, q: &[f64]) -> Stencil {
     let per = sub + 1;
     let nz = thermal_nz(p);
     let mut s = Stencil::new(nx, ny, nz);
+    // Optional non-rectangular board outline / cutout mask using even-odd polygon fill.
+    let board_active: Option<Vec<bool>> = if p.outline_polys.is_empty() {
+        None
+    } else {
+        let mut om = Mask::new(p.bbox, 1, m.dx);
+        for poly in &p.outline_polys {
+            if poly.len() >= 3 {
+                // XOR even-odd so cutout rings inside an outer ring carve holes cleanly.
+                let mut tmp = Mask::new(p.bbox, 1, m.dx);
+                tmp.add_poly(0, poly);
+                for idx in 0..om.bits.len() {
+                    om.bits[idx] ^= tmp.bits[idx];
+                }
+            }
+        }
+        Some(om.bits.into_iter().map(|b| b != 0).collect())
+    };
+    let is_inside = |i: usize, j: usize| -> bool {
+        match &board_active {
+            Some(mask) => mask[j * nx + i],
+            None => true,
+        }
+    };
     let dx_m = m.dx * 1e-3;
     let area = dx_m * dx_m;
     let step = |t: usize| -> f64 { gap_m(p, t / per) / per as f64 }; // thickness from sheet t to t + 1
@@ -835,21 +874,24 @@ fn thermal_stencil(p: &Problem, m: &Mask, q: &[f64]) -> Stencil {
         for j in 0..ny {
             for i in 0..nx {
                 let c = t * nx * ny + j * nx + i;
+                if !is_inside(i, j) {
+                    continue;
+                }
                 let (mut e, mut so) = (sheet[t], sheet[t]);
                 if let Some(k) = copper {
                     let mc = m.idx(i, j, k);
-                    if i + 1 < nx {
+                    if i + 1 < nx && is_inside(i + 1, j) {
                         e += cu[k] * m.face_e(mc);
                     }
-                    if j + 1 < ny {
+                    if j + 1 < ny && is_inside(i, j + 1) {
                         so += cu[k] * m.face_s(mc);
                     }
                     s.rhs[c] = q[mc] as f32;
                 }
-                if i + 1 < nx {
+                if i + 1 < nx && is_inside(i + 1, j) {
                     s.g_e[c] = e as f32;
                 }
-                if j + 1 < ny {
+                if j + 1 < ny && is_inside(i, j + 1) {
                     s.g_s[c] = so as f32;
                 }
                 if t + 1 < nz {
@@ -879,6 +921,12 @@ fn thermal_stencil(p: &Problem, m: &Mask, q: &[f64]) -> Stencil {
         let i = c % nx;
         let j = (c / nx) % ny;
         let t = c / plane;
+        if !is_inside(i, j) {
+            s.sink[c] = 0.0;
+            s.diag[c] = 0.0;
+            s.rhs[c] = 0.0;
+            continue;
+        }
         let mut d = 0.0f64;
         if i + 1 < nx {
             d += s.g_e[c] as f64;
@@ -904,6 +952,16 @@ fn thermal_stencil(p: &Problem, m: &Mask, q: &[f64]) -> Stencil {
         }
         if t + 1 == nz {
             sink += h;
+        }
+        // Optional localized thermal sinks (e.g. mounting standoffs / chassis clamps).
+        if !p.thermal_sinks.is_empty() && (t == 0 || t + 1 == nz) {
+            let cx_mm = m.x0 + (i as f64 + 0.5) * m.dx;
+            let cy_mm = m.y0 + (j as f64 + 0.5) * m.dx;
+            for ts in &p.thermal_sinks {
+                if (cx_mm - ts.x).hypot(cy_mm - ts.y) <= ts.radius_mm {
+                    sink += ts.h_w_m2k * area;
+                }
+            }
         }
         s.sink[c] = sink as f32;
         s.diag[c] = (d + sink) as f32;
@@ -1057,15 +1115,9 @@ pub fn run(p: &Problem, backend: Backend, gpu: Option<&Gpu>) -> Result<Outcome, 
             hot_c = c;
         }
     }
-    // Heat leaves only through the two outer faces, so this is an independent check on the temperature solve.
-    let h = p.settings.h_w_m2k * (p.settings.thermal_dx() * 1e-3).powi(2);
-    let mut heat_out = 0.0f64;
-    for j in 0..s.ny {
-        for i in 0..s.nx {
-            heat_out += h * x_t[j * s.nx + i] as f64;
-            heat_out += h * x_t[(s.nz - 1) * plane + j * s.nx + i] as f64;
-        }
-    }
+    // Sum each cell's actual Robin boundary conductance (`s.sink`, which includes uniform convection,
+    // outline masking, and localized `thermal_sinks`) as an independent check on the temperature solve.
+    let heat_out: f64 = s.sink.iter().zip(x_t.iter()).map(|(&g, &t)| g as f64 * t as f64).sum();
     let total = t0.elapsed().as_secs_f64();
     let converged =
         thermal_levels.last().is_some_and(|l| l.info.converged) && rails.iter().all(|r| r.levels.last().is_some_and(|l| l.info.converged));

@@ -100,6 +100,32 @@ def _arc_length_mm(start: tuple, mid: tuple, end: tuple) -> float:
     return r * sweep
 
 
+def sample_arc_points(start: tuple, mid: tuple, end: tuple, max_chord_mm: float = 0.25) -> list[tuple[float, float]]:
+    """Sample circular arc passing through start -> mid -> end into polyline points."""
+    x1, y1 = float(start[0]), float(start[1])
+    x2, y2 = float(mid[0]), float(mid[1])
+    x3, y3 = float(end[0]), float(end[1])
+    det = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(det) < 1e-12:
+        return [(x1, y1), (x2, y2), (x3, y3)]
+    s1 = x1 * x1 + y1 * y1
+    s2 = x2 * x2 + y2 * y2
+    s3 = x3 * x3 + y3 * y3
+    cx = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / det
+    cy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / det
+    r = math.hypot(x1 - cx, y1 - cy)
+    tau = 2.0 * math.pi
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    am = math.atan2(y2 - cy, x2 - cx)
+    a3 = math.atan2(y3 - cy, x3 - cx)
+    ccw_mid = (am - a1) % tau
+    ccw_end = (a3 - a1) % tau
+    sweep = ccw_end if ccw_mid < ccw_end else -(tau - ccw_end)
+    arc_len = r * abs(sweep)
+    steps = max(2, min(64, math.ceil(arc_len / max(float(max_chord_mm), 0.05))))
+    return [(cx + r * math.cos(a1 + sweep * i / steps), cy + r * math.sin(a1 + sweep * i / steps)) for i in range(steps + 1)]
+
+
 @dataclass(frozen=True)
 class Track:
     kind: str                # segment | arc | via
@@ -121,6 +147,15 @@ class Track:
         if self.kind == "arc" and self.mid is not None:
             return _arc_length_mm(self.start, self.mid, self.end)
         return math.dist(self.start, self.end)
+
+    def to_chords(self, max_chord_mm: float = 0.25) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        """Expand a segment or circular arc into straight chords (empty list for vias)."""
+        if self.kind == "via":
+            return []
+        if self.kind == "arc" and self.mid is not None:
+            pts = sample_arc_points(self.start, self.mid, self.end, max_chord_mm=max_chord_mm)
+            return list(zip(pts, pts[1:]))
+        return [(self.start, self.end)]
 
 
 class Board:

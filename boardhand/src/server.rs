@@ -192,6 +192,7 @@ pub fn call_tool(s: &State, name: &str, args: &Value) -> Reply {
         "server_info" => server_info(s),
         "board_summary" | "board_nets" | "board_tracks" | "board_footprints" | "board_stackup" => tools::board_read(name, args),
         "track_add" => crate::edit::track_add(args, None),
+        "arc_add" => crate::edit::arc_add(args, None),
         "via_add" => crate::edit::via_add(args, None),
         "item_delete" => crate::edit::item_delete(args, None),
         "item_set_locked" => crate::edit::item_set_locked(args, None),

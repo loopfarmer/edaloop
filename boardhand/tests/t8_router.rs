@@ -412,3 +412,37 @@ fn real_round_trip_with_kicad_and_freerouting() {
     let vias = s["result"]["counts"]["vias"].as_u64().unwrap();
     assert!(vias >= 121, "all 121 GND vias remain, got {vias}");
 }
+
+#[test]
+fn route_run_supports_boardroute_backend() {
+    let dir = work("t8_boardroute");
+    let prob = dir.join("problem.json");
+    fs::write(
+        &prob,
+        json!({
+            "grid_mm": 0.25,
+            "outline": [0.0, 0.0, 12.0, 8.0],
+            "layers": [{"name": "F.Cu", "cost": 1.0}],
+            "nets": [{
+                "name": "N1", "width_mm": 0.2, "clearance_mm": 0.18,
+                "pins": [{"x": 2.0, "y": 4.0, "layers": ["F.Cu"]}, {"x": 10.0, "y": 4.0, "layers": ["F.Cu"]}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../boardroute/target/release/boardroute");
+    if !bin.is_file() {
+        return;
+    }
+    let mut m = Mcp::start(&dir, &[]);
+    m.initialize();
+    m.call("groups_load", json!({"groups": ["router"]}));
+    let r = m.call(
+        "route_run",
+        json!({"folder": dir, "router": "boardroute", "boardroute_bin": bin, "problem": prob}),
+    );
+    assert_eq!(r["outcome"], "complete", "{r}");
+    assert_eq!(r["result"]["router"], "boardroute");
+    assert_eq!(r["result"]["routed_nets"], json!(["N1"]));
+}

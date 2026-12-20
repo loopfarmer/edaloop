@@ -770,6 +770,21 @@ def _boardroute(
             "pins": pins,
         })
 
+    cu_order = b.copper_layers()
+    cu_types = b.copper_layer_types()
+    broadside_pairs = []
+    for idx in range(len(cu_order) - 1):
+        la, lb = cu_order[idx], cu_order[idx + 1]
+        if (
+            la in allowed_layers
+            and lb in allowed_layers
+            and cu_types.get(la, "signal") == "signal"
+            and cu_types.get(lb, "signal") == "signal"
+            and la not in ("F.Cu", "B.Cu")
+            and lb not in ("F.Cu", "B.Cu")
+        ):
+            broadside_pairs.append([la, lb])
+
     problem = {
         "grid_mm": float(grid_mm),
         "outline": [float(v) for v in outline],
@@ -780,7 +795,11 @@ def _boardroute(
         ],
         "locked_tracks": [
             {"net": t.net, "layer": t.layer, "start": list(t.start), "end": list(t.end), "width": t.width, "is_rf_or_hsi": t.net in critical_nets, "net_class": _net_cls(t.net)}
-            for t in b.tracks if t.kind != "via"
+            for t in b.tracks if t.kind == "segment"
+        ],
+        "locked_arcs": [
+            {"net": t.net, "layer": t.layer, "start": list(t.start), "mid": list(t.mid), "end": list(t.end), "width": t.width, "is_rf_or_hsi": t.net in critical_nets, "net_class": _net_cls(t.net)}
+            for t in b.tracks if t.kind == "arc" and t.mid is not None
         ],
         "locked_vias": [
             {"net": t.net, "x": t.start[0], "y": t.start[1], "size": t.width}
@@ -790,6 +809,7 @@ def _boardroute(
         "ref_voids": ref_voids,
         "class_clearances": dru_rules.to_boardroute_clearances(),
         "bend_zones": bend_zones,
+        "broadside_pairs": broadside_pairs,
         "nets": net_specs,
         "diff_pairs": [],
         "via_size_mm": float(via_size),

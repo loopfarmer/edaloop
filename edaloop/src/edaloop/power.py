@@ -213,8 +213,18 @@ def solve_rail(net: str, tracks: list, pads: dict, source: str, loads: dict, *, 
         nodes.append((x, y, layer))
         return len(nodes) - 1
 
+    from .pcbfile import Track
+
     edges = []                 # (a, b, resistance, segment or via_meta or None)
-    segs = [t for t in tracks if t.kind != "via"]
+    segs: list[Track] = []
+    for t in tracks:
+        if t.kind == "via":
+            continue
+        if t.kind == "arc" and t.mid is not None:
+            for a, b in t.to_chords(max_chord_mm=0.25):
+                segs.append(Track("segment", t.net, t.layer, a, b, t.width, 0.0, t.locked, t.via_type, t.layers))
+        else:
+            segs.append(t)
     vias = [t for t in tracks if t.kind == "via"]
     layers = sorted({t.layer for t in segs})
     # A segment is split wherever another item lands on it, so tee junctions conduct.
