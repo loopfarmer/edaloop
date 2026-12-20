@@ -22,6 +22,7 @@ from .pcbfile import Board
 _C0_M_S = 299_792_458.0
 _SWITCH_RE = re.compile(r"(?i)(?:^|_)(?:SW|LX|PH|PHASE)(?:_|$|[0-9])")
 _CLK_RE = re.compile(r"(?i)(?:CLK|CLOCK|SCLK|MCLK|BCLK|SYSREF|REFCLK|OSCO|OSCI)")
+_PWR_NET_RE = re.compile(r"(?i)(?:^|_)(?:P?\d+V\d*|VDD|VCC|PWR|BUCK|LDO|VADJ)(?:_|$)")
 _REF_NET_RE = re.compile(r"(?i)(?:^|[_-])(?:gnd|vss|shield|chassis|earth|rtn|0v)(?:$|[_-]|[0-9])")
 
 DEFAULTS: dict[str, Any] = {
@@ -154,7 +155,7 @@ def audit(
     if clock_nets is not None:
         clk_set = {str(n) for n in clock_nets if n}
     else:
-        clk_set = {n for n in all_nets if n and _CLK_RE.search(n)}
+        clk_set = {n for n in all_nets if n and _CLK_RE.search(n) and not _PWR_NET_RE.search(n)}
 
     pairs = list(diff_pairs) if diff_pairs is not None else hdi._discover_pairs(all_nets)
     dp_nets = {str(p.get("pos", "")) for p in pairs} | {str(p.get("neg", "")) for p in pairs}
@@ -251,24 +252,25 @@ def audit(
             "hsi_nets": hs_nets,
             "ground_nets": sorted(gnd_nets),
         })
-        for fid, msg, sev in via_findings:
+        strict_stub = bool(c.get("strict_stub_mm", False))
+        for fid, msg, _sev in via_findings:
             if fid == "hdi:via:stub_length":
                 m_f = re.search(r"f_res≈([0-9.]+)\s*GHz", msg)
                 fres_ghz = float(m_f.group(1)) if m_f else None
                 m_s = re.search(r"stub\s+([0-9.]+)\s*mm", msg)
                 stub_mm = float(m_s.group(1)) if m_s else None
-                resonant = fres_ghz is not None and fres_ghz < 3.0 * max_freq_ghz
-                high_freq_stub = (
-                    stub_mm is not None
-                    and stub_mm > stub_limit
-                    and (max_freq_ghz >= 2.0 or (fres_ghz is not None and fres_ghz < 5.0 * max_freq_ghz))
-                )
-                if not (resonant or high_freq_stub):
+                if fres_ghz is not None and fres_ghz < 3.0 * max_freq_ghz:
+                    out_sev = "error"
+                elif fres_ghz is not None and fres_ghz < 5.0 * max_freq_ghz:
+                    out_sev = "warning"
+                elif strict_stub and stub_mm is not None and stub_mm > stub_limit:
+                    out_sev = "warning"
+                else:
                     continue
                 # Extract net name from "through via on <NET> at ..."
                 m = re.search(r"through via on (\S+)", msg)
                 net_tag = m.group(1) if m else "via"
-                findings.append((f"emi:via_stub:{net_tag}", msg, sev))
+                findings.append((f"emi:via_stub:{net_tag}", msg, out_sev))
 
     # 5. Board-edge radiation setback (20H / 3*h_outer rule of thumb).
     h_outer = _outer_dielectric_mm(board)

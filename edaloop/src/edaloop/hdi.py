@@ -718,7 +718,7 @@ def audit_hsi_integrity(
     rf_nets: set[str] | None = None,
 ) -> tuple[dict, list[tuple[str, str, str]]]:
     """Audit HSI diff-pairs & clocks for split-plane crossings, transition return vias, and 3W/5W crosstalk."""
-    from .geometry import seg_seg
+    from .geometry import point_seg, seg_seg
 
     c = dict(cfg or {})
     rc = dict(route_cfg or {})
@@ -779,6 +779,14 @@ def audit_hsi_integrity(
     for v in vias:
         if v.net:
             transitions_by_net.setdefault(v.net, []).append((v.start, v.width / 2))
+    # Own-net through-hole pads also punch antipads through every inner reference plane.
+    tht_pads_by_net: dict[str, list[tuple[tuple[float, float], float]]] = {}
+    for pad in board.all_pads():
+        pn = str(pad.get("net") or "")
+        if pn and pn in watched_nets and "*.Cu" in (pad.get("layers") or ()):
+            pr = max(float(pad.get("hw", 0.0)), float(pad.get("hh", 0.0)))
+            if pr > 0.0:
+                tht_pads_by_net.setdefault(pn, []).append(((float(pad["x"]), float(pad["y"])), pr))
     for z in board.zones():
         if len(z["outline"]) < 3:
             continue
@@ -839,14 +847,19 @@ def audit_hsi_integrity(
             if radius:
                 exempted_vias.add(point)
                 reference_line = reference_line.difference(Point(point).buffer(radius + clearance))
-        # Also exempt own-net via antipads when a tangent arc or trimmed segment
-        # endpoint sits directly inside that via's antipad clearance disk.
+        # Also exempt own-net via antipads when a tangent arc, trimmed segment
+        # endpoint, or interior segment passes through that via's antipad disk.
         for vp, vr in transitions_by_net.get(t.net, ()):
             if vp in exempted_vias:
                 continue
             r_ex = vr + clearance
-            if math.dist(t.start, vp) <= r_ex + 1e-6 or math.dist(t.end, vp) <= r_ex + 1e-6:
+            if point_seg(vp[0], vp[1], t.start, t.end) <= r_ex + 1e-6:
                 reference_line = reference_line.difference(Point(vp).buffer(r_ex))
+        # Exempt own-net through-hole pad antipads (e.g., RJ45/connector launch pins).
+        for pp, pr in tht_pads_by_net.get(t.net, ()):
+            r_ex = pr + clearance
+            if math.dist(t.start, pp) <= r_ex + 1e-6 or math.dist(t.end, pp) <= r_ex + 1e-6:
+                reference_line = reference_line.difference(Point(pp).buffer(r_ex))
         tx0, tx1 = (t.start[0], t.end[0]) if t.start[0] <= t.end[0] else (t.end[0], t.start[0])
         ty0, ty1 = (t.start[1], t.end[1]) if t.start[1] <= t.end[1] else (t.end[1], t.start[1])
         t_half = t.width / 2.0

@@ -126,3 +126,31 @@ def test_thermal_export_includes_outline_poly_and_sinks(tmp_path):
     assert len(prob["outline_polys"]) == 1
     assert len(prob["thermal_sinks"]) == 1
     assert prob["parts"][0]["layer"] == 0
+
+
+def test_hsi_exempts_interior_own_via_and_tht_pad_antipad(tmp_path):
+    from edaloop import hdi
+    from edaloop.pcbfile import Board
+
+    pcb = tmp_path / "antipad.kicad_pcb"
+    pcb.write_text(
+        '(kicad_pcb (version 20240108)\n'
+        '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal))\n'
+        '  (net 0 "") (net 1 "GND") (net 2 "SYS_CLK")\n'
+        '  (footprint "CONN" (layer "F.Cu") (at 5 10)\n'
+        '    (property "Reference" "J1")\n'
+        '    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.6) (layers "*.Cu" "*.Mask") (net 2 "SYS_CLK")))\n'
+        '  (segment (start 5 10) (end 15 10) (width 0.15) (layer "F.Cu") (net 2))\n'
+        '  (via (at 10 10) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net 2))\n'
+        '  (via (at 10 10.7) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net 1))\n'
+        '  (zone (net "GND") (layer "In1.Cu")\n'
+        '    (filled_polygon (layer "In1.Cu") (pts\n'
+        '      (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20) (xy 0 0)\n'
+        '      (xy 4.25 9.25) (xy 4.25 10.75) (xy 5.75 10.75) (xy 5.75 9.25) (xy 4.25 9.25)\n'
+        '      (xy 9.5 9.5) (xy 9.5 10.5) (xy 10.5 10.5) (xy 10.5 9.5) (xy 9.5 9.5)))))\n'
+    )
+    _, findings = hdi.audit_hsi_integrity(
+        Board(pcb),
+        {"hsi_clocks": ["SYS_CLK"], "ground_nets": ["GND"], "antipad_clearance_mm": 0.30},
+    )
+    assert not any("split_plane" in f[0] for f in findings)

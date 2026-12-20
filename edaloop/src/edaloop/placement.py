@@ -1187,10 +1187,11 @@ def smps_hot_loop_mm2(
     *,
     input_cap_prefix: str = "C",
 ) -> dict[str, float]:
-    """Estimate SMPS switching hot-loop bounding area (mm^2) across switch-node + adjacent input-cap pads."""
+    """Estimate SMPS switching hot-loop bounding area (mm^2) across switch-node + input-cap pads."""
     sw_set = {str(n) for n in switch_nets if n}
     if not sw_set:
         return {}
+    _AUX_SUFFIX_RE = re.compile(r"(?i)(?:_SS|_COMP|_ITH|_FB|_INT|_INTVCC|_RT|_BST|_BOOT|_SYNC|_EN|_PG|_MODE)$")
     pads = board.all_pads()
     by_ref: dict[str, list[dict]] = {}
     for p in pads:
@@ -1201,19 +1202,55 @@ def smps_hot_loop_mm2(
         sw_pads = [p for p in pads if p["net"] == net]
         if not sw_pads:
             continue
+        sw_refs = {p["name"].split(".", 1)[0] for p in sw_pads}
+        ic_refs = [
+            r for r in sw_refs
+            if re.match(r"^(?:U|Q|IC)", r, re.I)
+        ]
+        ic_rails: set[str] = set()
+        for r in ic_refs:
+            for p in by_ref.get(r, ()):
+                pn = str(p.get("net") or "")
+                if pn and pn != net and pn.upper() != "GND":
+                    ic_rails.add(pn)
+        # Prefer genuine power-rail nets over soft-start/comp/bootstrap auxiliary pins.
+        power_rails = {rn for rn in ic_rails if not _AUX_SUFFIX_RE.search(rn)} or ic_rails
+        if not ic_refs:
+            # Fallback for minimal synthetic boards without a U*/Q*/IC* switch ref:
+            # share any non-GND, non-SW net with parts on the switch node.
+            for r in sw_refs:
+                for p in by_ref.get(r, ()):
+                    pn = str(p.get("net") or "")
+                    if pn and pn != net and pn.upper() != "GND":
+                        power_rails.add(pn)
         pts = [(p["x"], p["y"]) for p in sw_pads]
-        # Pull in input decoupling capacitors sharing the regulator's power/GND vicinity (<= 10 mm).
         cx = sum(x for x, _ in pts) / len(pts)
         cy = sum(y for _, y in pts) / len(pts)
+        max_dist = 10.0 if ic_refs else 6.0
+        candidates: list[tuple[float, list[dict]]] = []
         for ref, rpads in by_ref.items():
             if not ref.startswith(input_cap_prefix):
                 continue
-            nets_on = {p["net"] for p in rpads}
-            if any(n.upper() == "GND" for n in nets_on) and len(nets_on) >= 2:
-                rx = sum(p["x"] for p in rpads) / len(rpads)
-                ry = sum(p["y"] for p in rpads) / len(rpads)
-                if math.hypot(rx - cx, ry - cy) <= 10.0:
-                    pts.extend((p["x"], p["y"]) for p in rpads)
+            nets_on = {str(p.get("net") or "") for p in rpads}
+            if not any(n.upper() == "GND" for n in nets_on):
+                continue
+            if not (nets_on & power_rails):
+                continue
+            rx = sum(p["x"] for p in rpads) / len(rpads)
+            ry = sum(p["y"] for p in rpads) / len(rpads)
+            d = math.hypot(rx - cx, ry - cy)
+            if d <= max_dist:
+                candidates.append((d, rpads))
+        # Include the nearest matching input-decoupling capacitor, plus a second parallel
+        # Cin cap only when it sits within +2.5 mm of the nearest cap (same local bank).
+        candidates.sort(key=lambda item: item[0])
+        if candidates:
+            d0 = candidates[0][0]
+            selected = [candidates[0]]
+            if len(candidates) > 1 and candidates[1][0] <= d0 + 2.5:
+                selected.append(candidates[1])
+            for _d, rpads in selected:
+                pts.extend((p["x"], p["y"]) for p in rpads)
         xs = [x for x, _ in pts]
         ys = [y for _, y in pts]
         out[net] = round(max(0.0, max(xs) - min(xs)) * max(0.0, max(ys) - min(ys)), 2)
