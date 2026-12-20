@@ -684,3 +684,60 @@ def test_dual_stripline_ref_planes_and_broadside_crosstalk(tmp_path):
     m_w, f_w = hdi.audit_hsi_integrity(Board(pcb_warn), {"hsi_clocks": ["SIG_C", "SIG_D"]})
     bs_w = [f for f in f_w if f[0].startswith("hsi:broadside_crosstalk:")]
     assert m_w["broadside_crosstalk_violations"] == 1 and len(bs_w) == 1 and bs_w[0][2] == "warning", bs_w
+
+
+def test_declared_vs_stackup_thickness_mismatch(tmp_path):
+    from edaloop import checks
+    from edaloop.pcbfile import Board
+    from edaloop.project import Project
+
+    def _write_board(path, declared: float, prepreg: float) -> None:
+        path.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            f'  (general (thickness {declared}))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (setup (stackup\n'
+            '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+            f'    (layer "dielectric 1" (type "core") (thickness {prepreg}) (epsilon_r 3.6))\n'
+            '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+            '  ))\n'
+            '  (gr_rect (start 25 25) (end 55 45) (stroke (width 0.1)) (layer "Edge.Cuts"))\n'
+            ')\n'
+        )
+
+    bad_dir = tmp_path / "bad_th"
+    bad_dir.mkdir()
+    bad_pcb = bad_dir / "board.kicad_pcb"
+    _write_board(bad_pcb, declared=1.80, prepreg=1.53)
+    b_bad = Board(bad_pcb)
+    assert b_bad.declared_thickness_mm() == pytest.approx(1.80)
+    assert b_bad.stackup_thickness_mm() == pytest.approx(1.60)
+    (bad_dir / "edaloop.yaml").write_text("board: board.kicad_pcb\n")
+    out_bad = checks.rules(Project(bad_dir))
+    assert any(f.id == "rules:thickness_mismatch" for f in out_bad.findings), out_bad.findings
+    assert out_bad.metrics["declared_thickness_mm"] == pytest.approx(1.80)
+    assert out_bad.metrics["stackup_thickness_mm"] == pytest.approx(1.60)
+
+    good_dir = tmp_path / "good_th"
+    good_dir.mkdir()
+    good_pcb = good_dir / "board.kicad_pcb"
+    _write_board(good_pcb, declared=1.60, prepreg=1.53)
+    (good_dir / "edaloop.yaml").write_text("board: board.kicad_pcb\n")
+    out_good = checks.rules(Project(good_dir))
+    assert not any(f.id == "rules:thickness_mismatch" for f in out_good.findings), out_good.findings
+
+
+def test_clean_gerber_dir_removes_protel_stale_layers(tmp_path):
+    from edaloop.export import clean_gerber_dir
+
+    gdir = tmp_path / "gerbers"
+    gdir.mkdir()
+    stale = ["b-In11_Cu.g11", "b-In12_Cu.g12", "b-F_Cu.gtl", "b-Edge_Cuts.gm1", "b.drl", "b-job.gbrjob", "b.gbr"]
+    for name in stale:
+        (gdir / name).write_text("x")
+    keep = gdir / "README.md"
+    keep.write_text("keep")
+
+    removed = clean_gerber_dir(gdir)
+    assert {p.name for p in removed} == set(stale)
+    assert [p.name for p in gdir.iterdir()] == ["README.md"]

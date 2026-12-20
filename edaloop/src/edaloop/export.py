@@ -1,6 +1,7 @@
 """Older and foreign formats for a finished board, for tools that can't read KiCad 10's files. These aren't fabrication files, and the gate doesn't hold them back."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from . import export_kicad6, toolchain
@@ -8,6 +9,27 @@ from .project import Project
 
 FORMATS = ("kicad6", "eagle")
 EAGLE = Path(__file__).with_name("export_eagle.py")
+
+_PROTEL_RE = re.compile(r"\.g\d+$", re.IGNORECASE)
+_GERBER_SUFFIXES = frozenset({
+    ".gbr", ".gbrjob", ".drl", ".xln",
+    ".gtl", ".gbl", ".gts", ".gbs", ".gto", ".gbo", ".gtp", ".gbp",
+})
+
+
+def clean_gerber_dir(gerber_dir: Path) -> list[Path]:
+    """Remove stale KiCad and Protel-named Gerber/drill files while preserving non-fab files."""
+    if not gerber_dir.exists():
+        return []
+    removed: list[Path] = []
+    for entry in sorted(gerber_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        suf = entry.suffix.lower()
+        if suf in _GERBER_SUFFIXES or suf.startswith(".gm") or _PROTEL_RE.search(suf):
+            entry.unlink()
+            removed.append(entry)
+    return removed
 
 
 def run(p: Project, formats: list[str] | None = None, out: Path | None = None) -> dict:

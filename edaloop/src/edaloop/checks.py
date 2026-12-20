@@ -1395,7 +1395,7 @@ def _rule_digest(p):
     return _digest([std, p.section("rules"), [sha_file(f) if f.is_file() else ABSENT for f in files]])
 
 
-@check("rules", "verify", version=6, tools=("kicad_cli", "ocp"))
+@check("rules", "verify", version=7, tools=("kicad_cli", "ocp"))
 def rules(p: Project) -> Outcome:
     """Fabricator limits, layout/silkscreen/3D/sheet hygiene, and RF routing rules from the rule pack, applied to the board."""
     from . import boardgen
@@ -1802,6 +1802,16 @@ def rules(p: Project) -> Outcome:
         findings.append(Finding("rules:pad_on_no_net",
                                 f"{len(floating)} numbered pad(s) on no net, so their pins may be missing from the schematic. "
                                 f"Check them against the datasheet: {', '.join(floating[:12])}{' and more' if len(floating) > 12 else ''}", "warning"))
+    declared_th = board.declared_thickness_mm()
+    stackup_th = board.stackup_thickness_mm()
+    if declared_th is not None and stackup_th is not None:
+        th_tol = float(rules_cfg.get("thickness_mismatch_tol_mm", 0.05))
+        if abs(declared_th - stackup_th) > th_tol + 1e-6:
+            findings.append(Finding(
+                "rules:thickness_mismatch",
+                f"board (general (thickness {declared_th:.3f})) disagrees with stackup layer sum "
+                f"{stackup_th:.3f} mm (delta {abs(declared_th - stackup_th):.3f} mm)",
+            ))
     stackup_confirmed = bool(rules_cfg.get("stackup_confirmed", False))
     metrics = {
         "pads_on_no_net": floating,
@@ -1819,6 +1829,8 @@ def rules(p: Project) -> Outcome:
         "hidden_references": sorted(hidden_refs),
         "missing_3d_models": missing_3d,
         "dangling_3d_models": dangling_3d,
+        "declared_thickness_mm": declared_th,
+        "stackup_thickness_mm": stackup_th,
         "stackup_confirmed": stackup_confirmed,
         "profile": std["manufacturer"]["name"],
         "hdi_profile": hdi_mode,
@@ -2936,9 +2948,12 @@ def _stage_release(p, rows, stage):
         if (not isinstance(proof, dict) or proof.get("board_sha256") != board_sha
                 or proof.get("role") != role or proof.get("status") != "pass" or not proof.get("reviewer")):
             return _blocked(f"Missing or stale {role} approval")
+    from .export import clean_gerber_dir
+
     out = stage / "release"
     cli = toolchain.paths()["kicad_cli"]
-    (out / "gerbers").mkdir(parents=True)
+    (out / "gerbers").mkdir(parents=True, exist_ok=True)
+    clean_gerber_dir(out / "gerbers")
     steps = [
         [cli, "pcb", "export", "gerbers", "-o", f"{out}/gerbers/", p.board],
         [cli, "pcb", "export", "drill", "-o", f"{out}/gerbers/", p.board],

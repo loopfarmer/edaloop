@@ -633,7 +633,7 @@ def _evaluate_mixed_terms(board: Board, by_net: dict, by_ref: dict, ground: set[
         clr = float(cfg.get("clearance_mm", 0.20))
         off = drill_r + float(weld_gap)
         all_pads = [p for pads in by_ref.values() for p in pads]
-        for ref, own in by_ref.items():
+        for _ref, own in by_ref.items():
             if len(own) != 2:
                 continue
             gnd_pads = [p for p in own if p.net in ground]

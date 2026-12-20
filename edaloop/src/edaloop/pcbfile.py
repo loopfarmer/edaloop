@@ -251,12 +251,25 @@ class Board:
                 out[layer[1]] = float(_val(layer, "thickness")) * 1000
         return out
 
-    def board_height_mm(self) -> float:
+    def declared_thickness_mm(self) -> float | None:
+        """Board thickness (mm) declared in `(general (thickness ...))`, or None if omitted."""
+        general = _child(self.tree, "general")
+        raw = _val(general, "thickness") if general else None
+        return float(raw) if raw is not None else None
+
+    def stackup_thickness_mm(self) -> float | None:
+        """Sum of layer thicknesses (mm) from `(setup (stackup ...))`, or None if absent."""
         setup = _child(self.tree, "setup")
         stackup = _child(setup, "stackup") if setup else None
-        total = sum(float(_val(x, "thickness")) for x in (stackup or [])
-                    if isinstance(x, list) and x[0] == "layer" and _val(x, "thickness"))
-        return total or 1.6
+        vals = [
+            float(_val(x, "thickness"))
+            for x in (stackup or [])
+            if isinstance(x, list) and x[0] == "layer" and _val(x, "thickness") is not None
+        ]
+        return round(sum(vals), 6) if vals else None
+
+    def board_height_mm(self) -> float:
+        return self.stackup_thickness_mm() or 1.6
 
     def copper_layers(self) -> list[str]:
         """Ordered copper layer names from the board's `(layers ...)` declaration."""
