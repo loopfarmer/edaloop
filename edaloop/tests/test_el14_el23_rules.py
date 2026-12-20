@@ -516,3 +516,110 @@ def test_el23_port_esd_protection_and_bias_t_vrwm_margin(tmp_path):
     _, find_bad = rf_rules.audit_port_esd_protection(pads, parts, cfg_bad)
     fids = {f[0] for f in find_bad}
     assert {"rf:port_esd_protection", "rf:bias_t_vrwm_margin"} <= fids
+
+
+def test_arc_track_length_skew_and_route_grid_exemption(tmp_path):
+    import math
+
+    from edaloop import hdi, layout_contracts
+    from edaloop.pcbfile import Board, BoardEditor
+
+    r = 1.0
+    # Quarter circle from (0, 1) through (sqrt(2)/2, sqrt(2)/2) to (1, 0): length = pi/2 * 1.0
+    xm = r * math.sqrt(0.5)
+    pcb_path = tmp_path / "arc_dp.kicad_pcb"
+    pcb_path.write_text(
+        '(kicad_pcb (version 20240108) (paper "A4") (net 0 "") (net 1 "DP_P") (net 2 "DP_N")\n'
+        '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))\n'
+        '  (segment (start 0 0) (end 1 0) (width 0.12) (layer "In1.Cu") (net 1))\n'
+        '  (segment (start 0 0) (end 1 0) (width 0.12) (layer "In1.Cu") (net 2))\n'
+        ')\n'
+    )
+    ed = BoardEditor(pcb_path)
+    ed.add_arcs([{"net": "DP_P", "layer": "In1.Cu", "start": (0.0, 1.0), "mid": (xm, xm), "end": (1.0, 0.0), "width": 0.12}])
+    ed.save()
+
+    brd = Board(pcb_path)
+    arcs = [t for t in brd.tracks if t.kind == "arc"]
+    assert len(arcs) == 1
+    assert abs(arcs[0].length_mm() - (math.pi * 0.5 * r)) < 1e-4
+
+    # Straight DP_N is 1.0 mm; DP_P is 1.0 + pi/2 mm -> audit_diff_pairs uses exact arc length.
+    m_dp, _ = hdi.audit_diff_pairs(brd, {"auto_discover": True, "max_skew_mm": 0.5})
+    assert abs(m_dp["pairs"]["DP"]["pos_mm"] - (1.0 + math.pi * 0.5)) < 1e-3
+    assert abs(m_dp["pairs"]["DP"]["skew_mm"] - (math.pi * 0.5)) < 1e-3
+
+    # Arc endpoints on tangent-trimmed straight segments are exempt from route:off_grid.
+    pcb_grid = tmp_path / "arc_grid.kicad_pcb"
+    t_off = round(0.5 * math.tan(math.radians(22.5)), 4)
+    p1 = (round(2.0 - t_off, 4), 1.0)
+    p2 = (round(2.0 + t_off * math.sqrt(0.5), 4), round(1.0 + t_off * math.sqrt(0.5), 4))
+    pcb_grid.write_text(
+        '(kicad_pcb (version 20240108) (net 0 "") (net 1 "SIG")\n'
+        '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))\n'
+        f'  (segment (start 0.0 1.0) (end {p1[0]:.4f} {p1[1]:.4f}) (width 0.12) (layer "In1.Cu") (net 1))\n'
+        f'  (arc (start {p1[0]:.4f} {p1[1]:.4f}) (mid 2.0 1.08) (end {p2[0]:.4f} {p2[1]:.4f}) (width 0.12) (layer "In1.Cu") (net 1))\n'
+        f'  (segment (start {p2[0]:.4f} {p2[1]:.4f}) (end 3.0 2.0) (width 0.12) (layer "In1.Cu") (net 1))\n'
+        ')\n'
+    )
+    mg, fg = layout_contracts.audit_route_geometry(Board(pcb_grid), {"grid_mm": 0.025, "nets": ["SIG"]})
+    assert mg["off_grid"] == 0, fg
+
+
+def test_hsi_antipad_trimmed_segment_empty_not_split_plane(tmp_path):
+    from edaloop import hdi
+    from edaloop.pcbfile import Board
+
+    # Via at (5, 5) size=0.41 (r=0.205) + antipad_clearance_mm=0.165 -> exempt disk r=0.370.
+    # Segment (5.0, 5.0)->(5.30, 5.0) is fully inside the exempt disk (difference is EMPTY) -> no split_plane!
+    # Segment (5.0, 5.0)->(6.50, 5.0) exits past the antipad over a void in In1.Cu -> must flag split_plane.
+    pcb_path = tmp_path / "hsi_empty_ref.kicad_pcb"
+    pcb_path.write_text(
+        '(kicad_pcb (version 20240108) (net 0 "") (net 1 "GND") (net 2 "SIG_SHORT") (net 3 "SIG_LONG")\n'
+        '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))\n'
+        '  (via (at 5.0 5.0) (size 0.41) (drill 0.205) (layers "F.Cu" "B.Cu") (net 2))\n'
+        '  (segment (start 5.0 5.0) (end 5.30 5.0) (width 0.12) (layer "In2.Cu") (net 2))\n'
+        '  (via (at 15.0 5.0) (size 0.41) (drill 0.205) (layers "F.Cu" "B.Cu") (net 3))\n'
+        '  (segment (start 15.0 5.0) (end 16.50 5.0) (width 0.12) (layer "In2.Cu") (net 3))\n'
+        '  (zone (net 1) (net_name "GND") (layer "In1.Cu")\n'
+        '    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10)))\n'
+        '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 4 0) (xy 4 10) (xy 0 10))))\n'
+        ')\n'
+    )
+    _, findings = hdi.audit_hsi_integrity(
+        Board(pcb_path),
+        {
+            "reference_planes": {"In2.Cu": ["In1.Cu"]},
+            "antipad_clearance_mm": 0.165,
+            "hsi_clocks": ["SIG_SHORT", "SIG_LONG"],
+        },
+    )
+    sp_ids = {f[0] for f in findings if f[0].startswith("hsi:split_plane:")}
+    assert "hsi:split_plane:SIG_SHORT" not in sp_ids
+    assert "hsi:split_plane:SIG_LONG" in sp_ids
+
+    # Tangent arc starting 0.305 mm from its own-net via (inside r=0.205+0.165=0.370 mm antipad)
+    # whose remainder lies over filled In1.Cu GND copper must NOT flag hsi:split_plane.
+    pcb_arc = tmp_path / "hsi_tangent_arc.kicad_pcb"
+    pcb_arc.write_text(
+        '(kicad_pcb (version 20240108) (net 0 "") (net 1 "GND") (net 2 "SIG_ARC")\n'
+        '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))\n'
+        '  (via (at 5.0 5.0) (size 0.41) (drill 0.205) (layers "F.Cu" "B.Cu") (net 2))\n'
+        '  (segment (start 5.0 5.0) (end 5.0 5.305) (width 0.12) (layer "In2.Cu") (net 2))\n'
+        '  (arc (start 5.0 5.305) (mid 5.04 5.45) (end 5.1025 5.5525) (width 0.12) (layer "In2.Cu") (net 2))\n'
+        '  (zone (net 1) (net_name "GND") (layer "In1.Cu")\n'
+        '    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10)))\n'
+        '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 4.7 0) (xy 4.7 4.7) (xy 5.3 4.7) (xy 5.3 5.3) (xy 4.7 5.3) (xy 4.7 10) (xy 0 10)))\n'
+        '    (filled_polygon (layer "In1.Cu") (pts (xy 0 5.35) (xy 20 5.35) (xy 20 10) (xy 0 10)))\n'
+        '    (filled_polygon (layer "In1.Cu") (pts (xy 5.35 0) (xy 20 0) (xy 20 10) (xy 5.35 10))))\n'
+        ')\n'
+    )
+    _, f_arc = hdi.audit_hsi_integrity(
+        Board(pcb_arc),
+        {
+            "reference_planes": {"In2.Cu": ["In1.Cu"]},
+            "antipad_clearance_mm": 0.165,
+            "hsi_clocks": ["SIG_ARC"],
+        },
+    )
+    assert not any(f[0].startswith("hsi:split_plane:") for f in f_arc), f_arc

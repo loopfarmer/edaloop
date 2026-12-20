@@ -21,10 +21,14 @@ def _routes(groups, pads, cfg):
     for net in sorted(set(cfg["nets"]) - {net for net, _ in groups}):
         yield "route_missing", f"{net} has no straight track geometry to check"
     anchors = {(p["net"], p["x"], p["y"]) for p in pads.values()}
+    arc_anchors_by_net: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for _an, _ax, _ay in cfg.get("arc_anchors", ()):
+        arc_anchors_by_net[_an].append((float(_ax), float(_ay)))
     for (net, layer), tracks in groups.items():
         if net not in cfg["nets"]:
             continue
         off_grid = set()
+        net_arc_pts = arc_anchors_by_net.get(net, ())
         for t in tracks:
             dx, dy = t.end[0] - t.start[0], t.end[1] - t.start[1]
             angle = math.degrees(math.atan2(dy, dx))
@@ -32,6 +36,8 @@ def _routes(groups, pads, cfg):
                 yield "non_octilinear_angle", f"{net} on {layer} at {t.start} runs at {angle:.2f} degrees"
             for x, y in (t.start, t.end):
                 if (net, x, y) in anchors:
+                    continue
+                if net_arc_pts and any(math.hypot(x - ax, y - ay) <= 1e-3 for ax, ay in net_arc_pts):
                     continue
                 if max(abs(math.remainder(x-ox, pitch)), abs(math.remainder(y-oy, pitch))) > 1e-6:
                     off_grid.add((x, y))
@@ -379,10 +385,14 @@ def audit_route_geometry(board, cfg: dict | None = None) -> tuple[dict, list[tup
 
     groups: dict[tuple[str, str], list] = defaultdict(list)
     routed_nets: set[str] = set()
+    arc_anchors: list[tuple[str, float, float]] = []
     for track in board.tracks:
         if track.kind == "segment" and track.net:
             groups[track.net, track.layer].append(track)
             routed_nets.add(track.net)
+        elif track.kind == "arc" and track.net:
+            arc_anchors.append((track.net, track.start[0], track.start[1]))
+            arc_anchors.append((track.net, track.end[0], track.end[1]))
 
     nets = list(c["nets"]) if c.get("nets") is not None else sorted(routed_nets - ground_nets)
     explicit_exits = dict(c.get("pad_exits") or {})
@@ -395,6 +405,7 @@ def audit_route_geometry(board, cfg: dict | None = None) -> tuple[dict, list[tup
         "nets": nets,
         "tuned_nets": tuned_nets,
         "pad_exits": explicit_exits,
+        "arc_anchors": arc_anchors,
     }
     findings: list[tuple[str, str, str]] = []
     counts = defaultdict(int)

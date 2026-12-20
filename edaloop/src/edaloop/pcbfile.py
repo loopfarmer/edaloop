@@ -76,6 +76,30 @@ def _val(node, name, default=None):
     return c[1] if c and len(c) > 1 else default
 
 
+def _arc_length_mm(start: tuple, mid: tuple, end: tuple) -> float:
+    """Return exact circular arc length passing through start -> mid -> end."""
+    x1, y1 = float(start[0]), float(start[1])
+    x2, y2 = float(mid[0]), float(mid[1])
+    x3, y3 = float(end[0]), float(end[1])
+    det = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(det) < 1e-12:
+        return math.dist((x1, y1), (x2, y2)) + math.dist((x2, y2), (x3, y3))
+    s1 = x1 * x1 + y1 * y1
+    s2 = x2 * x2 + y2 * y2
+    s3 = x3 * x3 + y3 * y3
+    cx = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / det
+    cy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / det
+    r = math.hypot(x1 - cx, y1 - cy)
+    tau = 2.0 * math.pi
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    am = math.atan2(y2 - cy, x2 - cx)
+    a3 = math.atan2(y3 - cy, x3 - cx)
+    ccw_mid = (am - a1) % tau
+    ccw_end = (a3 - a1) % tau
+    sweep = ccw_end if ccw_mid < ccw_end else (tau - ccw_end)
+    return r * sweep
+
+
 @dataclass(frozen=True)
 class Track:
     kind: str                # segment | arc | via
@@ -88,6 +112,15 @@ class Track:
     locked: bool
     via_type: str = "through"    # through | blind | micro
     layers: tuple = ()
+    mid: tuple | None = None
+
+    def length_mm(self) -> float:
+        """Exact routed copper length (0.0 for via, R*theta for arc, Euclidean for segment)."""
+        if self.kind == "via":
+            return 0.0
+        if self.kind == "arc" and self.mid is not None:
+            return _arc_length_mm(self.start, self.mid, self.end)
+        return math.dist(self.start, self.end)
 
 
 class Board:
@@ -114,11 +147,13 @@ class Board:
                                          float(_val(node, "size", 0)), float(_val(node, "drill", 0)),
                                          _val(node, "locked") == "yes", vtype, layer_pair))
             else:
+                _mid_node = _child(node, "mid") if node[0] == "arc" else None
+                mid = tuple(float(v) for v in _mid_node[1:3]) if _mid_node else None
                 self.tracks.append(Track(node[0], net, _val(node, "layer", ""),
                                          tuple(float(v) for v in _child(node, "start")[1:3]),
                                          tuple(float(v) for v in _child(node, "end")[1:3]),
                                          float(_val(node, "width", 0)), 0.0,
-                                         _val(node, "locked") == "yes"))
+                                         _val(node, "locked") == "yes", mid=mid))
 
     def net_names(self) -> set[str]:
         names = set()
@@ -294,7 +329,7 @@ class Board:
     def stats(self) -> dict:
         segs = [t for t in self.tracks if t.kind != "via"]
         return {"segments": len(segs), "vias": sum(t.kind == "via" for t in self.tracks),
-                "track_mm": round(sum(math.dist(t.start, t.end) for t in segs), 2),
+                "track_mm": round(sum(t.length_mm() for t in segs), 2),
                 "locked": sum(t.locked for t in self.tracks),
                 "nets": len(self.net_names())}
 
@@ -306,7 +341,10 @@ class Board:
     def copper_items(self, nets) -> dict[str, list]:
         """Copper per net, rounded to 0.1 um because a pcbnew save perturbs coordinates by about 1 nm."""
         def item(t):
-            pts = [round(v, 4) for v in (*t.start, *t.end)]
+            if t.kind == "arc" and t.mid is not None:
+                pts = [round(v, 4) for v in (*t.start, *t.mid, *t.end)]
+            else:
+                pts = [round(v, 4) for v in (*t.start, *t.end)]
             return [t.kind, t.layer, *pts, round(t.width, 4), round(t.drill, 4)]
         return {n: sorted(item(t) for t in self.tracks if t.net == n) for n in nets}
 
@@ -423,6 +461,23 @@ class BoardEditor:
                 f'(layer "{lyr}"){lock_tok} (net {self._net_token(net)}) (uuid "{uid}"))'
             )
         return len(segments)
+
+    def add_arcs(self, arcs: list[dict], locked: bool = False) -> int:
+        """Queue `(arc ...)` blocks for atomic write on `save`."""
+        import uuid
+        for a in arcs:
+            (x1, y1), (xm, ym), (x2, y2) = a["start"], a["mid"], a["end"]
+            w = float(a["width"])
+            lyr = str(a["layer"])
+            net = str(a["net"])
+            is_locked = bool(a.get("locked", locked))
+            lock_tok = " (locked yes)" if is_locked else ""
+            uid = str(uuid.uuid4())
+            self._appends.append(
+                f'\t(arc (start {x1:.6f} {y1:.6f}) (mid {xm:.6f} {ym:.6f}) (end {x2:.6f} {y2:.6f}) '
+                f'(width {w:.4f}) (layer "{lyr}"){lock_tok} (net {self._net_token(net)}) (uuid "{uid}"))'
+            )
+        return len(arcs)
 
     def add_vias(self, vias: list[dict], locked: bool = False) -> int:
         """Queue `(via ...)` blocks for atomic write on `save`."""

@@ -214,8 +214,8 @@ def _path_delay_ps(tracks, rates, via_ps):
     for track in tracks:
         if track.kind == "via":
             delay = via_ps.get(track.via_type)
-        elif track.kind == "segment" and track.layer in rates:
-            delay = math.dist(track.start, track.end) * float(rates[track.layer])
+        elif track.kind in ("segment", "arc") and track.layer in rates:
+            delay = track.length_mm() * float(rates[track.layer])
         else:
             return None
         if delay is None or not math.isfinite(float(delay)) or float(delay) <= 0:
@@ -260,7 +260,7 @@ def audit_diff_pairs(board: Board, cfg: dict | None = None) -> tuple[dict, list[
                 if gap is not None:
                     net_len[t.net] = net_len.get(t.net, 0.0) + gap
         else:
-            net_len[t.net] = net_len.get(t.net, 0.0) + math.dist(t.start, t.end)
+            net_len[t.net] = net_len.get(t.net, 0.0) + t.length_mm()
 
     pairs = list(explicit)
     board_nets = board.net_names() | {t.net for t in board.tracks if t.net}
@@ -644,6 +644,10 @@ def audit_hsi_integrity(
             fills.setdefault(key, []).append(Polygon(fill["pts"]).buffer(0))
     planes = {key: unary_union(polys) for key, polys in fills.items()}
     transitions = {(v.net, v.start): v.width / 2 for v in vias}
+    transitions_by_net: dict[str, list[tuple[tuple[float, float], float]]] = {}
+    for v in vias:
+        if v.net:
+            transitions_by_net.setdefault(v.net, []).append((v.start, v.width / 2))
     for z in board.zones():
         if len(z["outline"]) < 3:
             continue
@@ -684,21 +688,31 @@ def audit_hsi_integrity(
         if t.net not in watched_nets or t.net in iso_nets:
             continue
         ref_layers = refs_map.get(t.layer, [])
-        t_line = LineString([t.start, t.end])
+        t_line = LineString([t.start, t.mid, t.end]) if (t.kind == "arc" and t.mid is not None) else LineString([t.start, t.end])
         # A signal via necessarily clears its reference plane. Limit the
         # exemption to the via landing and its declared antipad clearance.
         reference_line = t_line
+        clearance = float(c.get("antipad_clearance_mm", 0.0))
+        exempted_vias: set[tuple[float, float]] = set()
         for point in (t.start, t.end):
             radius = transitions.get((t.net, point))
             if radius:
-                clearance = float(c.get("antipad_clearance_mm", 0.0))
+                exempted_vias.add(point)
                 reference_line = reference_line.difference(Point(point).buffer(radius + clearance))
+        # Also exempt own-net via antipads when a tangent arc or trimmed segment
+        # endpoint sits directly inside that via's antipad clearance disk.
+        for vp, vr in transitions_by_net.get(t.net, ()):
+            if vp in exempted_vias:
+                continue
+            r_ex = vr + clearance
+            if math.dist(t.start, vp) <= r_ex + 1e-6 or math.dist(t.end, vp) <= r_ex + 1e-6:
+                reference_line = reference_line.difference(Point(vp).buffer(r_ex))
         for rl in ref_layers:
             copper = [poly for (net, layer), poly in planes.items() if layer == rl]
             if not copper:
                 add_finding(f"hsi:unverified_reference:{t.net}:{rl}",
                             f"{t.net} has no stored reference fill on {rl}. Refill and verify the board.", "error")
-            elif not any(poly.covers(reference_line) for poly in copper):
+            elif (not reference_line.is_empty) and not any(poly.covers(reference_line) for poly in copper):
                 split_crossings += 1
                 add_finding(f"hsi:split_plane:{t.net}",
                             f"{t.net} lacks continuous filled reference on {rl} from {t.start} to {t.end}", "error")
