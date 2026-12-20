@@ -623,3 +623,64 @@ def test_hsi_antipad_trimmed_segment_empty_not_split_plane(tmp_path):
         },
     )
     assert not any(f[0].startswith("hsi:split_plane:") for f in f_arc), f_arc
+
+
+def test_dual_stripline_ref_planes_and_broadside_crosstalk(tmp_path):
+    from edaloop import hdi
+    from edaloop.pcbfile import Board
+
+    pcb_path = tmp_path / "dual_strip.kicad_pcb"
+    pcb_path.write_text(
+        '(kicad_pcb (version 20240108) (net 0 "") (net 1 "GND") (net 2 "SIG_A") (net 3 "SIG_B") (net 4 "SIG_C") (net 5 "SIG_D")\n'
+        '  (layers (0 "F.Cu" signal) (2 "In1.Cu" power) (4 "In2.Cu" signal) (6 "In3.Cu" signal) (8 "In4.Cu" power) (31 "B.Cu" signal))\n'
+        '  (setup (stackup\n'
+        '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+        '    (layer "dielectric 1" (type "prepreg") (thickness 0.085) (epsilon_r 3.52))\n'
+        '    (layer "In1.Cu" (type "copper") (thickness 0.035))\n'
+        '    (layer "dielectric 2" (type "core") (thickness 0.076) (epsilon_r 3.58))\n'
+        '    (layer "In2.Cu" (type "copper") (thickness 0.018))\n'
+        '    (layer "dielectric 3" (type "prepreg") (thickness 0.232) (epsilon_r 3.58))\n'
+        '    (layer "In3.Cu" (type "copper") (thickness 0.018))\n'
+        '    (layer "dielectric 4" (type "core") (thickness 0.076) (epsilon_r 3.58))\n'
+        '    (layer "In4.Cu" (type "copper") (thickness 0.035))\n'
+        '    (layer "dielectric 5" (type "prepreg") (thickness 0.085) (epsilon_r 3.52))\n'
+        '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+        '  ))\n'
+        '  (zone (net 1) (net_name "GND") (layer "In1.Cu")\n'
+        '    (polygon (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30)))\n'
+        '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30))))\n'
+        '  (zone (net 1) (net_name "GND") (layer "In4.Cu")\n'
+        '    (polygon (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30)))\n'
+        '    (filled_polygon (layer "In4.Cu") (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30))))\n'
+        # Orthogonal crossing (0 violations): SIG_A horizontal on In2, SIG_B vertical on In3
+        '  (segment (start 2 5) (end 18 5) (width 0.1) (layer "In2.Cu") (net 2))\n'
+        '  (segment (start 10 1) (end 10 9) (width 0.1) (layer "In3.Cu") (net 3))\n'
+        # Long direct broadside overlap (12 mm >= 10 mm -> error): SIG_C on In2 over SIG_D on In3
+        '  (segment (start 2 20) (end 14 20) (width 0.1) (layer "In2.Cu") (net 4))\n'
+        '  (segment (start 2 20) (end 14 20) (width 0.1) (layer "In3.Cu") (net 5))\n'
+        ')\n'
+    )
+    brd = Board(pcb_path)
+    ltypes = brd.copper_layer_types()
+    assert ltypes["In1.Cu"] == "power" and ltypes["In2.Cu"] == "signal" and ltypes["In3.Cu"] == "signal"
+    assert brd.layer_distance_mm("In1.Cu", "In2.Cu") == pytest.approx(0.076)
+    assert brd.layer_distance_mm("In2.Cu", "In3.Cu") == pytest.approx(0.232)
+    assert brd.layer_distance_mm("In2.Cu", "In4.Cu") == pytest.approx(0.232 + 0.018 + 0.076)
+    refs = hdi._ref_planes_by_layer(brd)
+    assert refs["In2.Cu"] == ["In1.Cu", "In4.Cu"]
+    assert refs["In3.Cu"] == ["In1.Cu", "In4.Cu"]
+
+    metrics, findings = hdi.audit_hsi_integrity(brd, {"hsi_clocks": ["SIG_A", "SIG_B", "SIG_C", "SIG_D"]})
+    assert metrics["split_crossings"] == 0, findings
+    assert not any(f[0].startswith("hsi:unverified_reference") for f in findings), findings
+    bs = [f for f in findings if f[0].startswith("hsi:broadside_crosstalk:")]
+    assert len(bs) == 1 and bs[0][2] == "error", bs
+    assert "SIG_D" in bs[0][0] and "SIG_C" in bs[0][0]
+    assert metrics["broadside_crosstalk_violations"] == 1
+
+    # Shorten overlap to 6 mm -> warning, not error.
+    pcb_warn = tmp_path / "dual_strip_warn.kicad_pcb"
+    pcb_warn.write_text(pcb_path.read_text().replace("(end 14 20)", "(end 8 20)"))
+    m_w, f_w = hdi.audit_hsi_integrity(Board(pcb_warn), {"hsi_clocks": ["SIG_C", "SIG_D"]})
+    bs_w = [f for f in f_w if f[0].startswith("hsi:broadside_crosstalk:")]
+    assert m_w["broadside_crosstalk_violations"] == 1 and len(bs_w) == 1 and bs_w[0][2] == "warning", bs_w

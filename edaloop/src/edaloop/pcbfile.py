@@ -265,6 +265,17 @@ class Board:
             return []
         return [str(row[1]) for row in table[1:] if isinstance(row, list) and len(row) > 1 and str(row[1]).endswith(".Cu")]
 
+    def copper_layer_types(self) -> dict[str, str]:
+        """Mapping of copper layer name to its declared KiCad type (`signal`, `power`, `mixed`, etc.)."""
+        table = _child(self.tree, "layers")
+        if not table:
+            return {}
+        out: dict[str, str] = {}
+        for row in table[1:]:
+            if isinstance(row, list) and len(row) > 1 and str(row[1]).endswith(".Cu"):
+                out[str(row[1])] = str(row[2]).lower() if len(row) > 2 else "signal"
+        return out
+
     def dielectric_gaps_mm(self) -> dict[tuple[str, str], float]:
         """Dielectric thickness (mm) between adjacent copper layers from the board stackup."""
         setup = _child(self.tree, "setup")
@@ -287,6 +298,30 @@ class Board:
             elif prev_cu is not None and ("prepreg" in typ or "core" in typ or "dielectric" in typ):
                 acc += thick
         return gaps
+
+    def layer_distance_mm(self, a: str, b: str) -> float | None:
+        """Cumulative dielectric plus intervening copper distance (mm) between two copper layers."""
+        if a == b:
+            return 0.0
+        setup = _child(self.tree, "setup")
+        stackup = _child(setup, "stackup") if setup else None
+        if not stackup:
+            return self.dielectric_gaps_mm().get((a, b))
+        cu_positions: dict[str, tuple[float, float]] = {}
+        z = 0.0
+        for item in stackup:
+            if not (isinstance(item, list) and len(item) > 1 and item[0] == "layer"):
+                continue
+            typ = str(_val(item, "type", "")).lower()
+            thick = float(_val(item, "thickness", 0.0) or 0.0)
+            if typ == "copper":
+                cu_positions[str(item[1])] = (z, z + thick)
+            z += thick
+        if a not in cu_positions or b not in cu_positions:
+            return self.dielectric_gaps_mm().get((a, b))
+        a0, a1 = cu_positions[a]
+        b0, b1 = cu_positions[b]
+        return max(b0 - a1, a0 - b1, 0.0)
 
     def zones(self) -> list[dict]:
         """Top-level zones and keepouts with net, layer list, priority, outline points (mm), and fill count."""

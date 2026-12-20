@@ -421,8 +421,17 @@ def audit_zone_priorities(board: Board, cfg: dict | None = None) -> tuple[dict, 
     return {"copper_zones": len(zones), "collisions": collisions, "collision_count": len(collisions)}, findings
 
 
-def _ref_planes_by_layer(board: Board, route_cfg: dict | None = None) -> dict[str, list[str]]:
-    """Adjacent reference plane layer(s) for each copper layer on the board."""
+def _ref_planes_by_layer(
+    board: Board,
+    route_cfg: dict | None = None,
+    plane_layers: set[str] | None = None,
+) -> dict[str, list[str]]:
+    """Nearest reference plane layer(s) for each copper layer on the board.
+
+    On dual-stripline stackups where two inner signal layers sit between solid
+    plane layers, walks outward in both directions to the nearest plane layer
+    rather than treating the adjacent signal layer as a reference plane.
+    """
     layers = board.copper_layers() or ["F.Cu", "B.Cu"]
     explicit_top = list((route_cfg or {}).get("reference_layers") or [])
     refs: dict[str, list[str]] = {}
@@ -431,19 +440,32 @@ def _ref_planes_by_layer(board: Board, route_cfg: dict | None = None) -> dict[st
         refs[top] = explicit_top or [bot]
         refs[bot] = [top]
         return refs
+    if plane_layers is None:
+        ltypes = board.copper_layer_types()
+        plane_layers = {nm for nm, typ in ltypes.items() if typ == "power"}
     for i, lyr in enumerate(layers):
         if i == 0:
-            refs[lyr] = explicit_top or [layers[1]]
+            below = next((layers[j] for j in range(1, len(layers)) if layers[j] in plane_layers), layers[1])
+            refs[lyr] = explicit_top or [below]
         elif i == len(layers) - 1:
-            refs[lyr] = [layers[-2]]
+            above = next((layers[j] for j in range(len(layers) - 2, -1, -1) if layers[j] in plane_layers), layers[-2])
+            refs[lyr] = [above]
         else:
-            refs[lyr] = [layers[i - 1], layers[i + 1]]
+            above = next((layers[j] for j in range(i - 1, -1, -1) if layers[j] in plane_layers), layers[i - 1])
+            below = next((layers[j] for j in range(i + 1, len(layers)) if layers[j] in plane_layers), layers[i + 1])
+            refs[lyr] = [above] if above == below else [above, below]
     return refs
 
 
 def _ref_gap_mm(board: Board, layer: str, refs: list[str], default_mm: float = 0.2) -> float:
     gaps = board.dielectric_gaps_mm()
-    found = [gaps[(layer, r)] for r in refs if (layer, r) in gaps]
+    found: list[float] = []
+    for r in refs:
+        d = board.layer_distance_mm(layer, r) if hasattr(board, "layer_distance_mm") else gaps.get((layer, r))
+        if d is not None:
+            found.append(d)
+        elif (layer, r) in gaps:
+            found.append(gaps[(layer, r)])
     return min(found) if found else default_mm
 
 
@@ -632,8 +654,8 @@ def audit_hsi_integrity(
     from .thermal import _zones
 
     gnd_vias = [v for v in vias if v.net in ground_nets]
-    refs_map = _ref_planes_by_layer(board, rc)
     layers_list = board.copper_layers() or ["F.Cu", "B.Cu"]
+    layer_types = board.copper_layer_types() if hasattr(board, "copper_layer_types") else {}
 
     keepouts_by_layer: dict[str, list[Polygon]] = {}
     layer_idx = {layer: i for i, layer in enumerate(layers_list)}
@@ -643,6 +665,8 @@ def audit_hsi_integrity(
             key = (fill["net"], layers_list[fill["layer"]])
             fills.setdefault(key, []).append(Polygon(fill["pts"]).buffer(0))
     planes = {key: unary_union(polys) for key, polys in fills.items()}
+    plane_layers = {nm for nm, typ in layer_types.items() if typ == "power"} | {lyr for (_, lyr) in planes}
+    refs_map = _ref_planes_by_layer(board, rc, plane_layers=plane_layers)
     transitions = {(v.net, v.start): v.width / 2 for v in vias}
     transitions_by_net: dict[str, list[tuple[tuple[float, float], float]]] = {}
     for v in vias:
@@ -673,6 +697,7 @@ def audit_hsi_integrity(
     split_crossings = 0
     missing_return_vias = 0
     crosstalk_violations = 0
+    broadside_crosstalk_violations = 0
     findings: list[tuple[str, str, str]] = []
     seen_ids: set[str] = set()
 
@@ -792,6 +817,47 @@ def audit_hsi_integrity(
                     sev,
                 )
 
+    # 3b. Dual-stripline broadside parallel-run crosstalk check across adjacent inner signal layers
+    bs_min_run = float(c.get("broadside_min_run_mm", 5.0))
+    bs_err_run = float(c.get("broadside_error_run_mm", 10.0))
+    bs_guard_override = c.get("broadside_guard_mm")
+    for idx_l in range(1, len(layers_list) - 2):
+        la, lb = layers_list[idx_l], layers_list[idx_l + 1]
+        if la in plane_layers or lb in plane_layers:
+            continue
+        segs_a = segs_by_layer.get(la, [])
+        segs_b = segs_by_layer.get(lb, [])
+        if not segs_a or not segs_b:
+            continue
+        h_near = min(
+            _ref_gap_mm(board, la, refs_map.get(la, [])),
+            _ref_gap_mm(board, lb, refs_map.get(lb, [])),
+        )
+        bs_guard = float(bs_guard_override) if bs_guard_override is not None else max(1.0 * h_near, 0.10)
+        for vseg in segs_a:
+            if vseg.net in ground_nets:
+                continue
+            v_is_watched = vseg.net in watched_nets
+            mates_v = pair_mates.get(vseg.net, set())
+            for aseg in segs_b:
+                if aseg.net == vseg.net or aseg.net in mates_v or aseg.net in ground_nets:
+                    continue
+                if not (v_is_watched or aseg.net in watched_nets):
+                    continue
+                center_d = seg_seg(vseg.start, vseg.end, aseg.start, aseg.end)
+                edge_gap = center_d - (vseg.width + aseg.width) / 2.0
+                if edge_gap >= bs_guard:
+                    continue
+                ov = _parallel_overlap_mm(vseg.start, vseg.end, aseg.start, aseg.end)
+                if ov >= bs_min_run:
+                    broadside_crosstalk_violations += 1
+                    sev = "error" if (edge_gap <= 0.0 and ov >= bs_err_run) else "warning"
+                    add_finding(
+                        f"hsi:broadside_crosstalk:{aseg.net}:{vseg.net}",
+                        f"{aseg.net} ({lb}) runs {ov:.1f} mm parallel broadside to {vseg.net} ({la}) with {edge_gap:.2f} mm lateral gap (guard {bs_guard:.2f} mm)",
+                        sev,
+                    )
+
     # 4. 90-degree bend check on controlled-impedance HSI diff pairs & clocks (`high_speed_rules.yaml`)
     right_angle_bends = 0
     if bool(c.get("prohibit_90_degree", True)) and watched_nets:
@@ -810,6 +876,7 @@ def audit_hsi_integrity(
         "split_crossings": split_crossings,
         "missing_return_vias": missing_return_vias,
         "crosstalk_violations": crosstalk_violations,
+        "broadside_crosstalk_violations": broadside_crosstalk_violations,
         "right_angle_bends": right_angle_bends,
     }
     return metrics, findings
