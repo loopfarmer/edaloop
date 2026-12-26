@@ -381,3 +381,27 @@ def test_doctor_names_poppler_and_the_llm_extra(monkeypatch):
     names = {p.name: p for p in toolchain.doctor()}
     assert "poppler" in names and "anthropic" in names
     assert names["poppler"].fix.startswith("brew install poppler")
+
+
+def test_fetch_reads_a_page_in_a_python_that_has_not_imported_urllib_request(tmp_path):
+    """`edaloop rules build --fetch` downloads with urllib.request, which _get must import itself: `import urllib.error` doesn't
+    bring it, and the main suite only passed because another module had already imported it. A fresh Python, as the
+    weekly open-rulesets job runs, reads a page served from this machine."""
+    import http.server
+    import os
+    import subprocess
+    import sys
+    import threading
+    (tmp_path / "page.html").write_text("<html>ok</html>")
+    handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=str(tmp_path), **k)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/page.html"
+        code = f"import sys\nfrom edaloop.houserules import cli\nsys.stdout.write(cli._get('t', {url!r}, tries=1).decode())"
+        env = {**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=env)
+    finally:
+        server.shutdown()
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "<html>ok</html>"
