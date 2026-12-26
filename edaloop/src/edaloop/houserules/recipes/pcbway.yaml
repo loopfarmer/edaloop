@@ -1,0 +1,964 @@
+# Recipe for PCBWay: where each rule is printed on the house's own pages, with none of its numbers.
+# Build the package from your own saved copy of each page:
+#   edaloop rules build pcbway --source std=PAGE.html --source adv=PAGE.html --source hdi=PAGE.html
+# (or --fetch to download them from the URLs below).
+schema: edaloop.house-recipe/1
+id: pcbway
+name: PCBWay
+package_version: 2026.12.09
+kind: fabrication
+url: https://www.pcbway.com/
+summary: 'Prototype and production rigid boards: a standard service, an advanced service, and HDI.'
+tiers:
+  standard:
+    text: Standard PCB service
+  advanced:
+    text: Advanced PCB service, medium-difficulty column
+  hdi:
+    text: 'HDI PCB service: laser microvias, resin-filled vias, multi-step builds'
+tier_order:
+- standard
+- advanced
+- hdi
+default_tier: standard
+default_context:
+  copper_oz: 1
+ipc_classes:
+- 2
+default_class: 2
+coverage_note: PCBWay's tables don't split by IPC class. Class 2 is the selection label only.
+sources:
+  std:
+    title: PCB Capabilities (Standard)
+    publisher: PCBWay
+    kind: html
+    url: https://www.pcbway.com/capabilities.html
+    retrieved: '2026-12-09'
+  adv:
+    title: Advanced PCB Capabilities
+    publisher: PCBWay
+    kind: html
+    url: https://www.pcbway.com/capabilities.html
+    retrieved: '2026-12-09'
+    note: advanced table, numbered rows
+  hdi:
+    title: HDI PCB Manufacturing Capabilities
+    publisher: PCBWay
+    kind: html
+    url: https://www.pcbway.com/hdi-pcb.html
+    retrieved: '2026-12-09'
+review:
+  note: Recipe derived by `edaloop rules derive` from a curated package and the pages it cites, then checked by building from those pages. Locators marked `unplaced`
+    need a person to add one.
+open_items:
+- Advanced-table column mapping was inferred from text order; check the medium-column numbers against the page.
+- 'drill.mech.aspect_ratio (advanced): the row prints a figure per difficulty column; the normal column is kept.'
+- The standard table's trace/space disagrees with the advanced table's normal column; the standard table is used for the standard tier.
+rules:
+  board.layer_count:
+    tiers:
+      standard:
+        cite:
+          source: std
+          label: Number of Layers
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 0
+          nth_hi: 1
+      advanced:
+        status: needs_review
+        cite:
+          source: adv
+          label: '#1 Multilayer PCB Layers'
+          column: medium
+        extract:
+          find: Multilayer PCB Layers (?P<lo>\d+)L≤Layers≤\d+L \d+L≤Layers≤(?P<hi>\d+)L
+      hdi:
+        note: 'as printed: {row}'
+        cite:
+          source: hdi
+          label: Number of layers
+        extract:
+          occurrence: 1
+          span: 8
+          nth_lo: 24
+          nth_hi: 1
+  board.thickness:
+    tiers:
+      standard:
+        unit: mm
+        cite:
+          source: std
+          label: Board Thickness
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 0
+          nth_hi: 14
+      advanced:
+        unit: mm
+        status: needs_review
+        cite:
+          source: adv
+          label: '#26/#27 board thickness'
+          column: medium
+        extract:
+          find: Maximum board thickness Double PCB [\d.]+MM (?P<hi>[\d.]+)MM.*?Minimum board thickness.*?≥[\d.]+mm (?P<lo>[\d.]+)mm
+      hdi:
+        unit: mm
+        note: 'as printed: {row}'
+        cite:
+          source: hdi
+          label: PCB thickness
+        extract:
+          occurrence: 1
+          span: 0
+          nth_lo: 2
+          nth_hi: 3
+  board.thickness_tolerance:
+    note: 'as printed: {row}'
+    cite:
+      source: std
+      label: Board Thickness Tolerance(t>=1.0mm)
+    extract:
+      label: ^\s*Board\s*Thickness\s*Tolerance\(t≥1\.0mm\)
+      occurrence: 1
+      span: 0
+      nth: 0
+  board.outline_tolerance:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: std
+      label: Board Size Tolerance(Outline)
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  board.max_size:
+    cite:
+      source: std
+      label: Maximum PCB Size(Dimension)
+    extract:
+      kind: text
+      occurrence: 1
+    status: needs_review
+  impedance.tolerance:
+    note: 'as printed: {row}'
+    cite:
+      source: adv
+      label: '#35 Impedance control tolerance'
+      column: normal
+    extract:
+      label: ^\s*35
+      occurrence: 1
+      span: 0
+      nth: 0
+  copper.outer.weight_oz:
+    unit: oz
+    cite:
+      source: std
+      label: Finished Copper (outer)
+    extract:
+      unplaced: true
+  copper.inner.weight_oz:
+    unit: oz
+    cite:
+      source: std
+      label: Finished Copper (inner)
+    extract:
+      unplaced: true
+  copper.outer.min_width:
+    tiers:
+      standard:
+        unit: mm
+        cite:
+          source: std
+          label: Min Trace
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+      advanced:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 0.5
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#15 outer layer width/spacing, 18um'
+            column: medium
+          extract:
+            label: ^\s*17
+            occurrence: 1
+            span: 0
+            nth: 2
+        - when:
+            copper_oz:
+            - 0.51
+            - 1
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#15 outer layer width/spacing, 35um'
+            column: medium
+          extract:
+            label: ^\s*17
+            occurrence: 1
+            span: 0
+            nth: 1
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#15 outer layer width/spacing, 70um'
+            column: medium
+          extract:
+            label: ^\s*17
+            occurrence: 1
+            span: 1
+            nth: 5
+        - when:
+            copper_oz:
+            - 2.01
+            - 3
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#15 outer layer width/spacing, 105um'
+            column: medium
+          extract:
+            label: ^\s*17
+            occurrence: 1
+            span: 1
+            nth: 4
+      hdi:
+        unit: mm
+        cite:
+          source: hdi
+          label: Min trace/spacing
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  copper.outer.min_space:
+    tiers:
+      standard:
+        unit: mm
+        cite:
+          source: std
+          label: Min Spacing
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 1
+      advanced:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 0.5
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#15 outer layer width/spacing, 18um'
+            column: medium
+          extract:
+            label: ^\s*17
+            occurrence: 1
+            span: 0
+            nth: 2
+        - when:
+            copper_oz:
+            - 0.51
+            - 1
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#15 outer layer width/spacing, 35um'
+            column: medium
+          extract:
+            label: ^\s*17
+            occurrence: 1
+            span: 0
+            nth: 1
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#15 outer layer width/spacing, 70um'
+            column: medium
+          extract:
+            label: ^\s*The\s*distance\s*between\s*minimum\s*hole\s*in\s*Inner\s*layer\s*and\s*circuit
+            occurrence: 1
+            span: 0
+            nth: 1
+        - when:
+            copper_oz:
+            - 2.01
+            - 3
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#15 outer layer width/spacing, 105um'
+            column: medium
+          extract:
+            label: ^\s*Outer\s*Layer\s*Copper\s*Thickness
+            occurrence: 1
+            span: 1
+            nth: 44
+      hdi:
+        unit: mm
+        cite:
+          source: hdi
+          label: Min trace/spacing
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  copper.inner.min_width:
+    tiers:
+      standard:
+        unit: mm
+        cite:
+          source: std
+          label: Min Trace
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+      advanced:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 0.5
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#14 inner layer width/spacing, 18um'
+            column: medium
+          extract:
+            label: ^\s*Inner\s*Layer\s*Copper\s*Thickness
+            occurrence: 1
+            span: 0
+            nth: 10
+        - when:
+            copper_oz:
+            - 0.51
+            - 1
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#14 inner layer width/spacing, 35um'
+            column: medium
+          extract:
+            label: ^\s*Inner\s*Layer\s*Copper\s*Thickness
+            occurrence: 1
+            span: 0
+            nth: 10
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#14 inner layer width/spacing, 70um'
+            column: medium
+          extract:
+            label: ^\s*The\s*distance\s*between\s*minimum\s*hole\s*in\s*Inner\s*layer\s*and\s*circuit
+            occurrence: 1
+            span: 0
+            nth: 2
+        - when:
+            copper_oz:
+            - 2.01
+            - 3
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#14 inner layer width/spacing, 105um'
+            column: medium
+          extract:
+            label: ^\s*The\s*distance\s*between\s*minimum\s*hole\s*in\s*Inner\s*layer\s*and\s*circuit
+            occurrence: 1
+            span: 1
+            nth: 14
+      hdi:
+        unit: mm
+        cite:
+          source: hdi
+          label: Min trace/spacing
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  copper.inner.min_space:
+    tiers:
+      standard:
+        unit: mm
+        cite:
+          source: std
+          label: Min Spacing
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 1
+      advanced:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 0.5
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#14 inner layer width/spacing, 18um'
+            column: medium
+          extract:
+            label: ^\s*15
+            occurrence: 1
+            span: 0
+            nth: 3
+        - when:
+            copper_oz:
+            - 0.51
+            - 1
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#14 inner layer width/spacing, 35um'
+            column: medium
+          extract:
+            label: ^\s*Inner\s*Layer\s*Copper\s*Thickness
+            occurrence: 1
+            span: 0
+            nth: 10
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#14 inner layer width/spacing, 70um'
+            column: medium
+          extract:
+            label: ^\s*The\s*distance\s*between\s*minimum\s*hole\s*in\s*Inner\s*layer\s*and\s*circuit
+            occurrence: 1
+            span: 0
+            nth: 1
+        - when:
+            copper_oz:
+            - 2.01
+            - 3
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#14 inner layer width/spacing, 105um'
+            column: medium
+          extract:
+            label: ^\s*Inner\s*Layer\s*Copper\s*Thickness
+            occurrence: 1
+            span: 0
+            nth: 11
+      hdi:
+        unit: mm
+        cite:
+          source: hdi
+          label: Min trace/spacing
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  copper.width_tolerance:
+    cite:
+      source: adv
+      label: '#18 width tolerance'
+      column: normal
+    extract:
+      label: ^\s*18
+      occurrence: 1
+      span: 0
+      nth: 0
+  copper.to_edge:
+    tiers:
+      standard:
+        unit: mm
+        status: needs_review
+        note: the standard table is silent; normal column of the advanced table
+        cite:
+          source: adv
+          label: '#19 Line to board edge distance (CNC milling)'
+          column: normal
+        extract:
+          label: ^\s*19
+          occurrence: 1
+          span: 0
+          nth: 0
+      advanced:
+        unit: mm
+        status: needs_review
+        cite:
+          source: adv
+          label: '#19 Line to board edge distance (CNC milling)'
+          column: medium
+        extract:
+          label: ^\s*19
+          occurrence: 1
+          span: 0
+          nth: 1
+  drill.mech.min:
+    tiers:
+      standard:
+        unit: mm
+        status: needs_review
+        note: 'as printed: {row}'
+        cite:
+          source: std
+          label: Drill Sizes (CNC)
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+      hdi:
+        unit: mm
+        cite:
+          source: hdi
+          label: Min. mechanical drilling
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  drill.mech.aspect_ratio:
+    tiers:
+      standard:
+        status: needs_review
+        cite:
+          source: adv
+          label: '#6 Thickness to diameter ratio'
+          column: normal
+        extract:
+          label: ^\s*6
+          occurrence: 1
+          span: 0
+          nth: 0
+      advanced:
+        status: ambiguous
+        note: 'as printed: {row}'
+        cite:
+          source: adv
+          label: '#6 Thickness to diameter ratio'
+          column: medium
+        extract:
+          label: ^\s*6
+          occurrence: 1
+          span: 0
+          nth: 0
+      hdi:
+        cite:
+          source: hdi
+          label: Aspect ratio
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  drill.laser.min:
+    tiers:
+      hdi:
+        unit: mil
+        note: 'as printed: {row}'
+        cite:
+          source: hdi
+          label: Min. laser drilling
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  drill.laser.max:
+    tiers:
+      hdi:
+        unit: mil
+        note: 'as printed: {row}'
+        cite:
+          source: hdi
+          label: Max. laser drilling
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  drill.pth_tolerance:
+    unit: mm
+    cite:
+      source: std
+      label: Finished Hole Size Tolerance(CNC)
+    extract:
+      find: 'Finished Hole Size Tolerance\(CNC\) - PTH: \+/-(?P<v>[\d.]+mm)'
+  drill.npth_tolerance:
+    unit: mm
+    cite:
+      source: std
+      label: Finished Hole Size Tolerance(CNC)
+    extract:
+      find: 'Finished Hole Size Tolerance\(CNC\) - PTH: \+/-[\d.]+mm, NPTH: \+/-(?P<v>[\d.]+mm)'
+  drill.hole_to_hole:
+    tiers:
+      advanced:
+        unit: mil
+        status: needs_review
+        note: 'as printed: {row}'
+        cite:
+          source: adv
+          label: '#10 hole-to-hole spacing'
+          column: medium
+        extract:
+          label: ^\s*10
+          occurrence: 1
+          span: 1
+          nth: 7
+  drill.to_copper:
+    tiers:
+      advanced:
+        cases:
+        - when:
+            layer_count:
+            - 1
+            - 4
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#13 Minimum isolation ring of inner layer, 4L'
+            column: medium
+          extract:
+            label: ^\s*13
+            occurrence: 1
+            span: 1
+            nth: 2
+        - when:
+            layer_count:
+            - 5
+            - 6
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#13 Minimum isolation ring of inner layer, 6L'
+            column: medium
+          extract:
+            label: ^\s*13
+            occurrence: 1
+            span: 2
+            nth: 15
+        - when:
+            layer_count:
+            - 7
+            - 8
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#13 Minimum isolation ring of inner layer, 8L'
+            column: medium
+          extract:
+            label: ^\s*13
+            occurrence: 1
+            span: 1
+            nth: 1
+        - when:
+            layer_count:
+            - 9
+            - null
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#13 Minimum isolation ring of inner layer, >=10L'
+            column: medium
+          extract:
+            label: ^\s*13
+            occurrence: 1
+            span: 2
+            nth: 14
+  ring.mech.min:
+    tiers:
+      standard:
+        unit: mm
+        note: 'as printed: {row}'
+        cite:
+          source: std
+          label: Min Width of Annular Ring
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+      advanced:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 1
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#17 Minimum weld ring (outer layer), via'
+            column: medium
+          extract:
+            label: ^\s*17
+            occurrence: 1
+            span: 0
+            nth: 2
+        - when:
+            copper_oz:
+            - 1.01
+            - 3
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#17 Minimum weld ring (outer layer), via'
+            column: medium
+          extract:
+            label: ^\s*17
+            occurrence: 1
+            span: 1
+            nth: 5
+  ring.component.min:
+    tiers:
+      advanced:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 0.5
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#17 Minimum weld ring, component hole'
+            column: medium
+          extract:
+            label: ^\s*component\s*hole
+            occurrence: 1
+            span: 0
+            nth: 1
+        - when:
+            copper_oz:
+            - 0.51
+            - 1
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#17 Minimum weld ring, component hole'
+            column: medium
+          extract:
+            label: ^\s*component\s*hole
+            occurrence: 1
+            span: 0
+            nth: 0
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#17 Minimum weld ring, component hole'
+            column: medium
+          extract:
+            label: ^\s*component\s*hole
+            occurrence: 1
+            span: 2
+            nth: 7
+        - when:
+            copper_oz:
+            - 2.01
+            - 3
+          unit: mil
+          status: needs_review
+          cite:
+            source: adv
+            label: '#17 Minimum weld ring, component hole'
+            column: medium
+          extract:
+            label: ^\s*component\s*hole
+            occurrence: 1
+            span: 4
+            nth: 14
+  via.blind:
+    tiers:
+      standard:
+        status: needs_review
+        cite:
+          source: adv
+          label: '#2 Blind and Buried Vias'
+        extract:
+          given: true
+        value: false
+      advanced:
+        cite:
+          source: adv
+          label: '#2 Blind and Buried Vias'
+        extract:
+          kind: present
+          label: ^.*?Blind and Buried Vias
+  via.buried:
+    tiers:
+      standard:
+        status: needs_review
+        cite:
+          source: adv
+          label: '#2 Blind and Buried Vias'
+        extract:
+          given: true
+        value: false
+      advanced:
+        cite:
+          source: adv
+          label: '#2 Blind and Buried Vias'
+        extract:
+          kind: present
+          label: ^.*?Blind and Buried Vias
+  via.micro:
+    tiers:
+      standard:
+        status: needs_review
+        note: laser microvias appear only on the HDI page; the standard service lists through vias only
+        cite:
+          source: hdi
+          label: Via Types
+        extract:
+          given: true
+        value: false
+      hdi:
+        cite:
+          source: hdi
+          label: Min. laser drilling
+        extract:
+          kind: present
+  via.fill.min_drill:
+    tiers:
+      hdi:
+        unit: mm
+        cite:
+          source: hdi
+          label: Diameter range of resin-filled vias
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  via.castellation.min_drill:
+    unit: mm
+    cite:
+      source: std
+      label: Minimum Diameter of Plated Half Holes
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  mask.min_clearance:
+    tiers:
+      standard:
+        unit: mil
+        status: needs_review
+        cite:
+          source: adv
+          label: '#23 green solder mask opening'
+          column: normal
+        extract:
+          label: ^\s*solder\s*mask
+          occurrence: 4
+          span: 0
+          nth: 1
+      advanced:
+        unit: mil
+        status: needs_review
+        cite:
+          source: adv
+          label: '#23 green solder mask opening'
+          column: medium
+        extract:
+          label: ^\s*solder\s*mask
+          occurrence: 4
+          span: 0
+          nth: 2
+  mask.min_web:
+    tiers:
+      standard:
+        unit: mil
+        note: 'as printed: {row}'
+        cite:
+          source: adv
+          label: '#23 green solder mask Bridge'
+          column: normal
+        extract:
+          label: ^\s*green\s*solder\s*mask\s*Bridge（mil）
+          occurrence: 1
+          span: 0
+          nth: 1
+      hdi:
+        unit: mil
+        note: 'as printed: {row}'
+        cite:
+          source: hdi
+          label: Min. solder mask bridge
+        extract:
+          occurrence: 1
+          span: 0
+          nth: 0
+  silk.min_line_width:
+    unit: mm
+    cite:
+      source: std
+      label: Minimum Character Width(Legend)
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  silk.min_text_height:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: std
+      label: Minimum Character Height (Legend)
+    extract:
+      occurrence: 1
+      span: 0
+      nth: 0
+  finish.options:
+    cite:
+      source: std
+      label: Surface Finish
+    extract:
+      kind: text
+      occurrence: 1
+    status: needs_review

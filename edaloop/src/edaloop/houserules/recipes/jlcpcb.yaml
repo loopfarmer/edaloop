@@ -1,0 +1,895 @@
+# Recipe for JLCPCB: where each rule is printed on the house's own pages, with none of its numbers.
+# Build the package from your own saved copy of each page:
+#   edaloop rules build jlcpcb --source cap=PAGE.html
+# (or --fetch to download them from the URLs below).
+schema: edaloop.house-recipe/1
+id: jlcpcb
+name: JLCPCB
+aliases:
+- jlc
+package_version: 2026.12.09
+kind: fabrication
+url: https://jlcpcb.com/
+summary: Low-cost quick-turn rigid boards, with a separate HDI service.
+tiers:
+  standard:
+    text: Standard rigid FR-4 service
+  hdi:
+    text: 'HDI service: laser blind vias, filled and capped buried vias, multi-step builds'
+tier_order:
+- standard
+- hdi
+default_tier: standard
+default_context:
+  copper_oz: 1
+ipc_classes:
+- 2
+default_class: 2
+coverage_note: JLCPCB does not split its limits by IPC class. Class 2 is the selection label only; Class 3 is not offered here.
+sources:
+  cap:
+    title: Rigid PCB Manufacturing Capabilities
+    publisher: JLCPCB
+    kind: html
+    url: https://jlcpcb.com/capabilities/pcb-capabilities
+    retrieved: '2026-12-09'
+    note: No last-updated date on the page.
+review:
+  note: Recipe derived by `edaloop rules derive` from a curated package and the pages it cites, then checked by building from those pages. Locators marked `unplaced`
+    need a person to add one.
+open_items:
+- 'board.thickness: the capability table and the page''s FAQ print different ranges (the thickest boards only for high layer counts). The table is used.'
+- The page gives no separate inner-layer trace/space; the multilayer numbers are used for inner layers.
+- No through-hole aspect ratio is published; the via-hole limits, which tighten for thin boards, stand in for it.
+rules:
+  board.layer_count:
+    tiers:
+      standard:
+        cite:
+          source: cap
+          section: PCB Specifications
+          label: Layer count
+        extract:
+          occurrence: 1
+          span: 1
+          nth_lo: 0
+          nth_hi: 1
+  board.thickness:
+    unit: mm
+    status: ambiguous
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: PCB Specifications
+      label: Thickness
+    extract:
+      occurrence: 1
+      span: 1
+      nth_lo: 0
+      nth_hi: 1
+  board.thickness_tolerance:
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: PCB Specifications
+      label: Thickness Tolerance
+    extract:
+      occurrence: 1
+      span: 2
+      nth: 1
+  board.outline_tolerance:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Outline
+      label: Routed
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  board.min_size:
+    cite:
+      source: cap
+      section: PCB Specifications
+      label: Minimum Dimensions
+    extract:
+      kind: text
+      occurrence: 1
+    status: needs_review
+  board.max_size:
+    cite:
+      source: cap
+      section: PCB Specifications
+      label: Maximum Dimensions
+    extract:
+      kind: text
+      occurrence: 1
+    status: needs_review
+  impedance.tolerance:
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: PCB Specifications
+      label: Impedance Tolerance
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  copper.outer.weight_oz:
+    cases:
+    - when:
+        layer_count:
+        - 1
+        - 2
+      unit: oz
+      cite:
+        source: cap
+        section: PCB Specifications
+        label: Finished Outer Layer Copper
+      extract:
+        occurrence: 1
+        span: 1
+        nth_lo: 1
+        nth_hi: 5
+    - when:
+        layer_count:
+        - 3
+        - null
+      unit: oz
+      cite:
+        source: cap
+        section: PCB Specifications
+        label: Finished Outer Layer Copper
+      extract:
+        occurrence: 1
+        span: 1
+        nth_lo: 1
+        nth_hi: 0
+  copper.inner.weight_oz:
+    unit: oz
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: PCB Specifications
+      label: Finished Inner Layer Copper
+    extract:
+      occurrence: 1
+      span: 1
+      nth_lo: 0
+      nth_hi: 2
+  copper.outer.min_width:
+    tiers:
+      standard:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 1
+            layer_count:
+            - 1
+            - 2
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (1 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 0
+        - when:
+            copper_oz:
+            - 0
+            - 1
+            layer_count:
+            - 3
+            - null
+          unit: mm
+          note: 'as printed: {row}'
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (1 oz)
+          extract:
+            occurrence: 1
+            span: 3
+            nth: 10
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+            layer_count:
+            - 1
+            - 2
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (2 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 0
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+            layer_count:
+            - 3
+            - null
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (2 oz)
+          extract:
+            occurrence: 1
+            span: 3
+            nth: 9
+        - when:
+            copper_oz:
+            - 2.01
+            - 2.5
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (2.5 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 1
+        - when:
+            copper_oz:
+            - 2.51
+            - 3.5
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (3.5 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 1
+        - when:
+            copper_oz:
+            - 3.51
+            - 4.5
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (4.5 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 1
+      hdi:
+        unit: mil
+        note: 'as printed: {row}'
+        cite:
+          source: cap
+          section: HDI
+          label: Min trace/space
+        extract:
+          find: 'Minimum trace width / space: (?P<v>[\d.]+ ?mil)'
+  copper.outer.min_space:
+    tiers:
+      standard:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 1
+            layer_count:
+            - 1
+            - 2
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (1 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 0
+        - when:
+            copper_oz:
+            - 0
+            - 1
+            layer_count:
+            - 3
+            - null
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (1 oz)
+          extract:
+            occurrence: 1
+            span: 3
+            nth: 10
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+            layer_count:
+            - 1
+            - 2
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (2 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 0
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+            layer_count:
+            - 3
+            - null
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (2 oz)
+          extract:
+            occurrence: 1
+            span: 3
+            nth: 9
+        - when:
+            copper_oz:
+            - 2.01
+            - 2.5
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (2.5 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 1
+        - when:
+            copper_oz:
+            - 2.51
+            - 3.5
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (3.5 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 1
+        - when:
+            copper_oz:
+            - 3.51
+            - 4.5
+          unit: mm
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (4.5 oz)
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 1
+      hdi:
+        unit: mil
+        cite:
+          source: cap
+          section: HDI
+          label: Min trace/space
+        extract:
+          find: 'Minimum trace width / space: (?P<v>[\d.]+ ?mil)'
+  copper.inner.min_width:
+    tiers:
+      standard:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 1
+          unit: mm
+          status: needs_review
+          note: 'as printed: {row}'
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (1 oz)
+          extract:
+            occurrence: 1
+            span: 3
+            nth: 10
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+          unit: mm
+          status: needs_review
+          note: 'as printed: {row}'
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (2 oz)
+          extract:
+            occurrence: 1
+            span: 3
+            nth: 9
+      hdi:
+        unit: mil
+        cite:
+          source: cap
+          section: HDI
+          label: Min trace/space
+        extract:
+          find: 'Minimum trace width / space: (?P<v>[\d.]+ ?mil)'
+  copper.inner.min_space:
+    tiers:
+      standard:
+        cases:
+        - when:
+            copper_oz:
+            - 0
+            - 1
+          unit: mm
+          status: needs_review
+          note: 'as printed: {row}'
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (1 oz)
+          extract:
+            occurrence: 1
+            span: 3
+            nth: 10
+        - when:
+            copper_oz:
+            - 1.01
+            - 2
+          unit: mm
+          status: needs_review
+          note: 'as printed: {row}'
+          cite:
+            source: cap
+            section: Traces
+            label: Min. track width and spacing (2 oz)
+          extract:
+            occurrence: 1
+            span: 3
+            nth: 9
+      hdi:
+        unit: mil
+        cite:
+          source: cap
+          section: HDI
+          label: Min trace/space
+        extract:
+          find: 'Minimum trace width / space: (?P<v>[\d.]+ ?mil)'
+  copper.width_tolerance:
+    cite:
+      source: cap
+      section: Traces
+      label: Track width tolerance
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  copper.to_edge:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Outline
+      label: Routed
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  copper.to_edge_vscore:
+    unit: mm
+    cite:
+      source: cap
+      section: Outline
+      label: V-Cut
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  copper.to_npth:
+    unit: mm
+    cite:
+      source: cap
+      section: Traces
+      label: NPTH to Track
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  drill.mech.min:
+    tiers:
+      standard:
+        cases:
+        - when:
+            layer_count:
+            - 1
+            - 1
+          unit: mm
+          cite:
+            source: cap
+            section: Drilling
+            label: Drill Diameter
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 1
+        - when:
+            layer_count:
+            - 2
+            - null
+          unit: mm
+          note: 'as printed: {row}'
+          cite:
+            source: cap
+            section: Drilling
+            label: Min. Via hole size/diameter
+          extract:
+            occurrence: 1
+            span: 1
+            nth: 0
+      hdi:
+        unit: mm
+        note: 'as printed: {row}'
+        cite:
+          source: cap
+          section: HDI
+          label: Buried via
+        extract:
+          label: ^.*?Buried\s*via
+          occurrence: 1
+          span: 1
+          nth: 0
+  drill.blind_buried.min:
+    tiers:
+      hdi:
+        unit: mm
+        note: buried, mechanically drilled, epoxy filled and capped
+        cite:
+          source: cap
+          section: HDI
+          label: Buried via
+        extract:
+          label: ^.*?Buried\s*via
+          occurrence: 1
+          span: 1
+          nth: 0
+  drill.laser.min:
+    tiers:
+      hdi:
+        unit: mm
+        note: laser blind vias are copper filled
+        cite:
+          source: cap
+          section: HDI
+          label: Blind via diameter
+        extract:
+          label: ^.*?Blind\s*via\s*diameter
+          occurrence: 1
+          span: 0
+          nth: 0
+  drill.laser.max:
+    tiers:
+      hdi:
+        unit: mm
+        cite:
+          source: cap
+          section: HDI
+          label: Blind via diameter
+        extract:
+          label: ^.*?Blind\s*via\s*diameter
+          occurrence: 1
+          span: 2
+          nth: 2
+  drill.npth.min:
+    unit: mm
+    cite:
+      source: cap
+      section: Drilling
+      label: Min. Non-plated holes
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  drill.pth_tolerance:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Drilling
+      label: Hole size Tolerance
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  drill.hole_to_hole:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Drilling
+      label: Via Hole-to-Hole Spacing
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  drill.to_copper:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Traces
+      label: Inner layer via hole to copper clearance
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  ring.mech.min:
+    tiers:
+      standard:
+        unit: mm
+        note: 'half the difference of a printed hole and pad; as printed: {row}'
+        cite:
+          source: cap
+          section: Drilling
+          label: Min. Via hole size/diameter
+        extract:
+          occurrence: 1
+          span: 1
+          nth:
+          - 0
+          - 1
+  ring.component.min:
+    cases:
+    - when:
+        layer_count:
+        - 1
+        - 2
+        copper_oz:
+        - 0
+        - 1
+      unit: mm
+      note: 'as printed: {row}'
+      cite:
+        source: cap
+        section: Traces
+        label: PTH annular ring
+      extract:
+        occurrence: 1
+        span: 3
+        nth: 4
+    - when:
+        layer_count:
+        - 3
+        - null
+        copper_oz:
+        - 0
+        - 1
+      unit: mm
+      note: 'as printed: {row}'
+      cite:
+        source: cap
+        section: Traces
+        label: PTH annular ring
+      extract:
+        occurrence: 1
+        span: 6
+        nth: 9
+    - when:
+        copper_oz:
+        - 1.01
+        - 2
+      unit: mm
+      cite:
+        source: cap
+        section: Traces
+        label: PTH annular ring
+      extract:
+        occurrence: 1
+        span: 4
+        nth: 6
+  ring.npth.min:
+    unit: mm
+    cite:
+      source: cap
+      section: Traces
+      label: NPTH pad annular ring
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  via.blind:
+    tiers:
+      standard:
+        status: needs_review
+        note: blind vias only in the HDI service
+        cite:
+          source: cap
+          section: HDI
+          label: HDI
+        extract:
+          given: true
+        value: false
+      hdi:
+        cite:
+          source: cap
+          section: HDI
+          label: HDI
+        extract:
+          kind: present
+  via.buried:
+    tiers:
+      standard:
+        status: needs_review
+        note: buried vias only in the HDI service
+        cite:
+          source: cap
+          section: HDI
+          label: HDI
+        extract:
+          given: true
+        value: false
+      hdi:
+        cite:
+          source: cap
+          section: HDI
+          label: Buried via
+        extract:
+          label: ^.*?Buried\s*via
+          kind: present
+          occurrence: 1
+  via.micro:
+    tiers:
+      standard:
+        status: needs_review
+        cite:
+          source: cap
+          section: HDI
+          label: HDI
+        extract:
+          given: true
+        value: false
+      hdi:
+        cite:
+          source: cap
+          section: HDI
+          label: Blind via diameter
+        extract:
+          label: ^.*?Blind\s*via\s*diameter
+          kind: present
+  via.in_pad:
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Soldermask
+      label: Epoxy Filled & Capped
+    extract:
+      kind: present
+  via.fill.min_drill:
+    unit: mm
+    cite:
+      source: cap
+      section: Soldermask
+      label: Epoxy Filled & Capped
+    extract:
+      occurrence: 1
+      span: 5
+      nth: 1
+  via.plugged.max_drill:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Soldermask
+      label: Plugged vias
+    extract:
+      occurrence: 1
+      span: 5
+      nth: 1
+  via.castellation:
+    cite:
+      source: cap
+      section: Drilling
+      label: Min. Castellated Holes
+    extract:
+      kind: present
+  via.castellation.min_drill:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Drilling
+      label: Min. Castellated Holes
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  mask.min_clearance:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Soldermask
+      label: Soldermask Expansion
+    extract:
+      find: Soldermask Expansion (?P<v>1:1)
+      value_if_match: 0
+  mask.min_web:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Soldermask
+      label: Soldermask bridge
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  mask.min_thickness:
+    unit: um
+    cite:
+      source: cap
+      section: Soldermask
+      label: Solder mask ink thickness
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  silk.min_line_width:
+    unit: mm
+    cite:
+      source: cap
+      section: Legend
+      label: Minimum Line Width
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  silk.min_text_height:
+    unit: mm
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: Legend
+      label: Minimum text height
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 1
+  silk.to_pad:
+    unit: mm
+    cite:
+      source: cap
+      section: Legend
+      label: Pad To Silkscreen
+    extract:
+      occurrence: 1
+      span: 1
+      nth: 0
+  finish.options:
+    note: 'as printed: {row}'
+    cite:
+      source: cap
+      section: PCB Specifications
+      label: Surface Finish
+    extract:
+      kind: text
+      occurrence: 1
+    status: needs_review

@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://edaloop.dev/schema/house-rules-1.json",
+  "title": "edaloop house rules package, version 1",
+  "description": "A fabricator's or assembler's published design rules, normalised and cited. Keys come from edaloop.houserules.keys; custom keys start with x-.",
+  "type": "object",
+  "required": ["schema", "id", "name", "sources", "rules"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "edaloop.house-rules/1"},
+    "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$"},
+    "name": {"type": "string"},
+    "aliases": {"type": "array", "items": {"type": "string"}},
+    "package_version": {"type": "string"},
+    "url": {"type": "string"},
+    "kind": {"enum": ["fabrication", "assembly", "fabrication+assembly"]},
+    "summary": {"type": "string"},
+    "tiers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {"text": {"type": "string"}, "cost": {"type": "string"}},
+        "additionalProperties": false
+      }
+    },
+    "tier_order": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "tier_aliases": {"type": "object", "additionalProperties": {"type": "string"}},
+    "default_tier": {"type": "string"},
+    "ipc_classes": {"type": "array", "items": {"enum": [1, 2, 3, "1", "2", "3", "3A"]}},
+    "default_class": {"type": ["integer", "string"]},
+    "default_process": {"type": "string"},
+    "default_status": {"$ref": "#/$defs/status"},
+    "coverage_note": {"type": "string"},
+    "default_context": {
+      "type": "object",
+      "description": "Board facts assumed when a selection doesn't give them, such as the house's default copper weight.",
+      "additionalProperties": false,
+      "properties": {"copper_oz": {"type": "number"}, "layer_count": {"type": "integer"}, "thickness_mm": {"type": "number"},
+                     "inner_copper_oz": {"type": "number"}, "outer_copper_oz": {"type": "number"}}
+    },
+    "sources": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {"$ref": "#/$defs/source"}
+    },
+    "rules": {"$ref": "#/$defs/ruleMap"},
+    "processes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["rules"],
+        "additionalProperties": false,
+        "properties": {"text": {"type": "string"}, "rules": {"$ref": "#/$defs/ruleMap"}}
+      }
+    },
+    "review": {
+      "type": "object",
+      "description": "Who checked the package against its sources, and when. A package nobody has reviewed is a draft.",
+      "properties": {
+        "by": {"type": "string"},
+        "date": {"type": "string"},
+        "note": {"type": "string"},
+        "signoffs": {
+          "type": "array",
+          "description": "Each time a person confirmed draft values (`edaloop rules signoff`), against which copies of the sources.",
+          "items": {"type": "object", "required": ["by", "date"], "properties": {
+            "by": {"type": "string"}, "date": {"type": "string"}, "keys": {}, "confirmed": {"type": "integer"},
+            "sources": {"type": "object"}}, "additionalProperties": false}
+        }
+      },
+      "additionalProperties": false
+    },
+    "open_items": {"type": "array", "items": {"type": "string"}},
+    "built": {
+      "type": "object",
+      "description": "Set by `edaloop rules build`: the recipe and the digest of each source copy the numbers came from.",
+      "properties": {"recipe": {"type": "string"}, "date": {"type": "string"}, "sources": {"type": "object"}},
+      "additionalProperties": false
+    }
+  },
+  "$defs": {
+    "status": {"enum": ["confirmed", "draft", "needs_review", "ambiguous", "conflict", "class_missing", "not_published"]},
+    "source": {
+      "type": "object",
+      "required": ["title"],
+      "additionalProperties": false,
+      "properties": {
+        "title": {"type": "string"},
+        "publisher": {"type": "string"},
+        "document_id": {"type": "string"},
+        "revision": {"type": "string"},
+        "date": {"type": "string"},
+        "retrieved": {"type": "string"},
+        "kind": {"enum": ["pdf", "html", "xlsx", "csv", "email", "quote", "yaml", "other"]},
+        "url": {"type": "string"},
+        "pages": {"type": "integer"},
+        "sha256": {"type": "string", "description": "Digest of the user's copy, so the ingester can tell it has the same document. The document itself is never stored."},
+        "marking": {"type": "string", "description": "Distribution marking printed on the source, such as Confidential."},
+        "note": {"type": "string"}
+      }
+    },
+    "citation": {
+      "type": "object",
+      "required": ["source"],
+      "additionalProperties": false,
+      "properties": {
+        "source": {"type": "string"},
+        "page": {"type": ["integer", "string"]},
+        "section": {"type": "string"},
+        "label": {"type": "string"},
+        "column": {"type": "string"},
+        "url": {"type": "string"},
+        "raw": {"type": "string", "description": "The cell or sentence as printed, at most a short phrase."}
+      }
+    },
+    "scalar": {"type": ["number", "string", "boolean", "integer", "array"]},
+    "leaf": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "value": {"$ref": "#/$defs/scalar"},
+        "low": {"type": ["number", "string", "null"]},
+        "high": {"type": ["number", "string", "null"]},
+        "unit": {"enum": ["mm", "um", "in", "mil", "thou", "uin", "oz", "cm"]},
+        "qualifier": {"enum": ["<", "<=", ">", ">=", "~"]},
+        "cite": {"$ref": "#/$defs/citation"},
+        "status": {"$ref": "#/$defs/status"},
+        "note": {"type": "string"},
+        "raw": {"type": "string"}
+      },
+      "anyOf": [{"required": ["value"]}, {"required": ["low"]}, {"required": ["high"]}, {"properties": {"status": {"const": "not_published"}}, "required": ["status"]}]
+    },
+    "case": {
+      "type": "object",
+      "required": ["when"],
+      "properties": {
+        "when": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "copper_oz": {"$ref": "#/$defs/caseValue"},
+            "layer_count": {"$ref": "#/$defs/caseValue"},
+            "thickness_mm": {"$ref": "#/$defs/caseValue"},
+            "inner_copper_oz": {"$ref": "#/$defs/caseValue"},
+            "outer_copper_oz": {"$ref": "#/$defs/caseValue"}
+          }
+        }
+      }
+    },
+    "caseValue": {
+      "oneOf": [
+        {"type": "number"},
+        {"type": "array", "items": {"type": ["number", "null"]}, "minItems": 2, "maxItems": 2}
+      ]
+    },
+    "spec": {
+      "oneOf": [
+        {"$ref": "#/$defs/leaf"},
+        {
+          "type": "object", "required": ["tiers"], "additionalProperties": false,
+          "properties": {"tiers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/spec"}}}
+        },
+        {
+          "type": "object", "required": ["classes"], "additionalProperties": false,
+          "properties": {"classes": {"type": "object", "additionalProperties": {"$ref": "#/$defs/spec"}}}
+        },
+        {
+          "type": "object", "required": ["cases"], "additionalProperties": false,
+          "properties": {"cases": {"type": "array", "items": {"allOf": [{"$ref": "#/$defs/case"}]}}}
+        }
+      ]
+    },
+    "ruleMap": {
+      "type": "object",
+      "propertyNames": {"pattern": "^(x-)?[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$"},
+      "additionalProperties": {"$ref": "#/$defs/spec"}
+    }
+  }
+}

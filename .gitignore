@@ -33,3 +33,11 @@ sym-lib-table
 # Local tool state
 .claude/
 .DS_Store
+
+# House rules hold numbers copied from a fab or assembly house's own documents. edaloop ships recipes
+# (where each number is printed, never the number); `edaloop rules build` makes the package from the
+# user's own copy, into ~/.config/edaloop/house-rules. Neither the documents nor the packages are committed.
+edaloop/src/edaloop/houserules/packages/
+*.house-rules.yaml
+house-docs/
+*.pdf
