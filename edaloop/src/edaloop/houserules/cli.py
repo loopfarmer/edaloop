@@ -52,6 +52,7 @@ class FetchError(RuntimeError):
 def _get(sid: str, url: str, tries: int = 3) -> bytes:
     import time
     import urllib.error
+    import urllib.request
     why = ""
     for i in range(tries):
         try:
