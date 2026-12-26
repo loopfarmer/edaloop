@@ -510,8 +510,7 @@ def board_footprint(fp, nets, uuid_of, path, sheetname, sheetfile, mpn, dnp):
             at = next((c for c in node[3] if c[0] == "at"), None)
             if at is not None:
                 edits.append((at[1], at[2], _turned_at(text, at, rot)))
-            if tag == "property":
-                props.append(node)
+            props.append(node)
         elif tag == "pad":
             at = next(c for c in node[3] if c[0] == "at")
             edits.append((at[1], at[2], _turned_at(text, at, rot)))
@@ -528,15 +527,26 @@ def board_footprint(fp, nets, uuid_of, path, sheetname, sheetfile, mpn, dnp):
                 edits.append((xy[1], xy[2], "(xy %s %s)" % (_mm(bx), _mm(by))))
         elif tag == "attr" and dnp:
             edits.append((node[2] - 1, node[2] - 1, " dnp"))
-    # Reference and Value say this part's; the fields pcbnew's build_board adds follow the library's own.
+    # Reference and Value say this part's; the fields pcbnew's build_board adds follow the library's own. A library older than
+    # KiCad 8 holds them as fp_text reference and value, which KiCad reads as the same two fields.
+    named = set()
     for node in props:
-        m = re.match(r'\(property\s+("(?:[^"\\]|\\.)*")\s+("(?:[^"\\]|\\.)*")', text[node[1]:node[2]])
-        name = m.group(1)[1:-1]
+        m = (re.match(r'\(property\s+("(?:[^"\\]|\\.)*")\s+("(?:[^"\\]|\\.)*")', text[node[1]:node[2]])
+             or re.match(r'\(fp_text\s+(reference|value)\s+("(?:[^"\\]|\\.)*")', text[node[1]:node[2]]))
+        if m is None:
+            continue
+        name = {"reference": "Reference", "value": "Value"}.get(m.group(1), m.group(1).strip('"'))
         if name in ("Reference", "Value"):
+            named.add(name)
             start = node[1] + m.start(2)
             edits.append((start, start + len(m.group(2)), _quote(fp.reference if name == "Reference" else fp.value)))
     after = props[-1][2] if props else next(n for n in root[3] if n[0] == "layer")[2]
-    added = ('\n\t\t(property "MPN" %s (at %s %s) (layer "F.Fab") (hide yes) (uuid "%s") (effects (font (size 1 1) (thickness 0.15))))'
+    # A footprint with neither, as one converted from EAGLE can be, gets them as pcbnew's SetReference and SetValue make them:
+    # at the board's origin, turned with the part, Reference on the silkscreen and Value on the fabrication layer.
+    made = "".join('\n\t\t(property "%s" %s (at 0 0%s) (layer "%s") (uuid "%s") (effects (font (size 1.27 1.27))))'
+                   % (name, _quote(fp.reference if name == "Reference" else fp.value), _deg(rot), layer, uuid_of())
+                   for name, layer in (("Reference", "F.SilkS"), ("Value", "F.Fab")) if name not in named)
+    added = made + ('\n\t\t(property "MPN" %s (at %s %s) (layer "F.Fab") (hide yes) (uuid "%s") (effects (font (size 1 1) (thickness 0.15))))'
              '\n\t\t(path %s)\n\t\t(sheetname %s)\n\t\t(sheetfile %s)') % (_quote(mpn), _mm(fp.x * 0), _mm(fp.y * 0), uuid_of(),
                                                                         _quote(path), _quote(sheetname), _quote(sheetfile))
     if dnp and not any(n[0] == "attr" for n in root[3]):

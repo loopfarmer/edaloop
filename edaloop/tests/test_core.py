@@ -565,6 +565,17 @@ def _footprint_board(path, name):
     path.write_text(_re.sub(r'\(footprint "Lib:(\w+)"', lambda m: f'(footprint "{name or m.group(1)}"', path.read_text()))
 
 
+def _edits_boards() -> bool:
+    """Whether edaloop can build and edit a board here: kicad-cli, with pcbnew where board edits go through it (KiCad 10), or
+    with an api-server and kicad-python where they go through the IPC API (KiCad 11)."""
+    p = toolchain.paths()
+    if not shutil.which(str(p["kicad_cli"])):
+        return False
+    if toolchain.kicad_backend() == "swig":
+        return Path(p["kicad_python"]).exists()
+    return toolchain.has_api_server(str(p["kicad_cli"])) and toolchain._imports(p["ipc_python"], "kipy")
+
+
 def test_describe_copies_a_boards_footprints_when_they_dont_resolve(tmp_path):
     import re
 
@@ -572,7 +583,7 @@ def test_describe_copies_a_boards_footprints_when_they_dont_resolve(tmp_path):
 
     from edaloop import boardgen, testbench
     from edaloop.cli import main
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     boardgen.build(testbench.BENCHES / "gain_block_demo.yaml", tmp_path / "a", [])
     # Bare footprint names, as an EAGLE import gives.
@@ -631,7 +642,7 @@ def test_describe_takes_the_spacing_between_rf_parts_from_the_board(tmp_path):
 
     from edaloop import boardgen, testbench
     from edaloop import describe as described
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     bench = yaml.safe_load((testbench.BENCHES / "gain_block_demo.yaml").read_text())
     found = {}
@@ -1190,7 +1201,7 @@ def test_ground_vias_meet_the_fabricators_preferred_drill():
 
 def _built(name, tmp_path, footprints=()):
     from edaloop import boardgen, testbench
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     return boardgen.build(testbench.BENCHES / f"{name}.yaml", tmp_path / "board", list(footprints))
 
@@ -1224,7 +1235,7 @@ def test_a_part_with_its_rf_pads_on_one_side_sends_its_output_out_sideways(tmp_p
 
     from edaloop import boardgen, checks, testbench
     from edaloop.scripts.kicad_pcb import Board as GeometryBoard
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     b = yaml.safe_load((testbench.BENCHES / "gain_block_demo.yaml").read_text())
     fp = b["layout"]["footprints"]
@@ -1298,7 +1309,7 @@ def test_a_row_that_returns_to_its_first_part_is_placed_between_its_ports(tmp_pa
     once. A row too long for the gap is refused with both lengths, not searched for 500 mm along the line."""
     from edaloop import boardgen
     from edaloop.scripts.kicad_pcb import Board as GeometryBoard
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     # The drawn schematic of a loop-through needs #60 to match its description; placement is what's tested here.
     monkeypatch.setattr(boardgen.drawing, "check_netlist", lambda netlist, bench: [])
@@ -1356,7 +1367,7 @@ def test_a_row_too_long_for_its_ports_folds_into_a_u(tmp_path, monkeypatch):
 
     from edaloop import boardgen
     from edaloop.scripts.kicad_pcb import Board as GeometryBoard
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     monkeypatch.setattr(boardgen.drawing, "check_netlist", lambda netlist, bench: [])
     built = boardgen.build(_fold_bench(tmp_path, 12.0), tmp_path / "b", [tmp_path])
@@ -1382,7 +1393,7 @@ def test_a_fold_sets_taps_beside_the_line_only_when_it_needs_to(tmp_path, monkey
     import yaml
 
     from edaloop import boardgen
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     monkeypatch.setattr(boardgen.drawing, "check_netlist", lambda netlist, bench: [])
     built = boardgen.build(_fold_bench(tmp_path, 12.0, ("L1", "L2")), tmp_path / "b", [tmp_path])
@@ -1398,7 +1409,7 @@ def test_a_folded_row_moves_across_to_stay_on_the_board(tmp_path, monkeypatch):
     layout.line, never comes near. The row moves down onto the board instead of failing the outline."""
     from edaloop import boardgen
     from edaloop.scripts.kicad_pcb import Board as GeometryBoard
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     monkeypatch.setattr(boardgen.drawing, "check_netlist", lambda netlist, bench: [])
     boardgen.build(_fold_bench(tmp_path, 12.0, ("L1", "L2", "L3"), ("N1", "N2", "N5")), tmp_path / "b", [tmp_path])
@@ -1412,7 +1423,7 @@ def test_taps_beside_a_folded_line_join_it_at_a_pad(tmp_path, monkeypatch):
     """Chokes on the first three hops. Each stub is the shortest that clears the next part, rounded up: rounded down, the choke on
     the first hop touched C2 by 0.005 mm, couldn't hang off C2's input pad, and stopped partway along the hop, 8% over its floor."""
     from edaloop import boardgen
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     monkeypatch.setattr(boardgen.drawing, "check_netlist", lambda netlist, bench: [])
     built = boardgen.build(_fold_bench(tmp_path, 12.0, ("L1", "L2", "L3"), ("N1", "N2", "N3")), tmp_path / "b", [tmp_path])
@@ -1426,7 +1437,7 @@ def test_a_tap_beside_a_folded_line_tries_the_other_side_of_the_next_pad(tmp_pat
     there and hangs straight off the pad. Without that try, it slid 2 mm back along the hop, short of the pad."""
     from edaloop import boardgen
     from edaloop.scripts.kicad_pcb import Board as GeometryBoard
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     monkeypatch.setattr(boardgen.drawing, "check_netlist", lambda netlist, bench: [])
     built = boardgen.build(_fold_bench(tmp_path, 12.0, ("L1",), ("N3",)), tmp_path / "b", [tmp_path])
@@ -1520,7 +1531,7 @@ def test_a_row_too_long_for_its_outline_folds_to_fit_it(tmp_path):
     starts from, and the critic finds no hop over. On a 26 x 14 mm outline no fold fits, and the refusal says so."""
     from edaloop import boardgen
     from edaloop.scripts.kicad_pcb import Board as GeometryBoard
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     built = boardgen.build(_outline_bench(tmp_path, [26, 26]), tmp_path / "b", [])
     assert built["outline_mm"] == [26, 26] and len(built["folds"]) == 1
@@ -1574,7 +1585,7 @@ def test_parts_off_the_rows_pack_round_them_into_the_outline(tmp_path, monkeypat
     shelved as a 50 mm block too. With no outline they now pack beside and below the row into a board about as wide as it is
     tall, and a 62 x 62 mm outline holds them. The cover sits over the parts, centred, and sizes nothing."""
     from edaloop import boardgen
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     monkeypatch.setattr(boardgen.drawing, "check_netlist", lambda netlist, bench: [])
     built = boardgen.build(_crowded_bench(tmp_path / "open", None), tmp_path / "a", [tmp_path / "open"])
@@ -1597,7 +1608,7 @@ def test_tap_stub_mm_can_name_the_taps_it_sets_beside_the_line(tmp_path):
     import yaml
 
     from edaloop import boardgen, ground, testbench
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     bench = yaml.safe_load((testbench.BENCHES / "gain_block_demo.yaml").read_text())
     bench["project"]["rf_layout"] = {"tap_stub_mm": {"L1": 0.1}}
@@ -1646,7 +1657,7 @@ def test_layout_place_moves_a_part_from_where_placement_put_it(tmp_path):
     import yaml
 
     from edaloop import boardgen, testbench
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     bench = yaml.safe_load((testbench.BENCHES / "gain_block_demo.yaml").read_text())
     before = boardgen.build(testbench.BENCHES / "gain_block_demo.yaml", tmp_path / "a", [])["positions"]
@@ -1667,7 +1678,7 @@ def test_demo_board_puts_its_chokes_beside_the_line_when_asked(tmp_path):
     import yaml
 
     from edaloop import boardgen, ground, testbench
-    if not shutil.which(str(toolchain.paths()["kicad_cli"])) or not Path(toolchain.paths()["kicad_python"]).exists():
+    if not _edits_boards():
         pytest.skip("needs KiCad")
     bench = yaml.safe_load((testbench.BENCHES / "gain_block_demo.yaml").read_text())
     bench["project"]["rf_layout"] = {"tap_stub_mm": 0.1}
@@ -5660,6 +5671,33 @@ def test_a_placed_footprint_is_written_where_the_model_put_it(tmp_path):
     assert "(at 1 0.25)" in text and "(at 0 -1.5 270)" in text
     # The footprint's own keepout is moved into the board's frame.
     assert "(xy 12 7)" in text and "(xy 13 7.5)" in text
+
+
+def test_a_placed_footprint_gets_its_reference_and_value_however_its_library_holds_them(tmp_path):
+    """A footprint converted from EAGLE can have no Reference or Value field, and one older than KiCad 8 holds them as fp_text.
+    Either way the board names the part, as pcbnew's SetReference and SetValue do: KiCad 11's build_board reads every part
+    back by its reference, and a footprint written with none was read as a part called ""."""
+    fm = _fpmodel()
+    bare = re.sub(r'\n  \(property "(Reference|Value)"[^\n]*', "", _LIB_FP)
+    old = _LIB_FP.replace('(property "Reference" "REF**"', '(fp_text reference "REF**"').replace('(property "Value" "T"', '(fp_text value "T"')
+    for lib, kind in ((bare, "property"), (old, "fp_text")):
+        fp = fm.FOOTPRINT("Lib", "T", lib)
+        fp.SetReference("P1")
+        fp.SetValue("SMA kit")
+        fp.SetPosition(fm.VECTOR2I(fm.FromMM(12.5), fm.FromMM(7)))
+        fp.SetOrientationDegrees(180)
+        ids = iter("u%d" % i for i in range(9))
+        text = fm.board_footprint(fp, {"1": "RF_IN", "2": "GND"}, lambda ids=ids: next(ids), "/abc", "/", "x.kicad_sch", "", False)
+        if kind == "fp_text":
+            # KiCad reads these as the Reference and Value fields when it loads the board, before anything reads it back.
+            assert '(fp_text reference "P1"' in text and '(fp_text value "SMA kit"' in text and "REF**" not in text
+            assert '(property "Reference"' not in text
+            continue
+        assert '(property "Reference" "P1" (at 0 0 180) (layer "F.SilkS")' in text
+        assert '(property "Value" "SMA kit" (at 0 0 180) (layer "F.Fab")' in text
+        board = tmp_path / "b.kicad_pcb"
+        board.write_text('(kicad_pcb (version 20260206) (generator "edaloop")\n' + text + "\n)\n")
+        assert {q["name"] for q in Board(board).all_pads()} == {"P1.1", "P1.2"}
 
 
 def test_set_properties_changes_a_reference_and_nothing_else():
